@@ -11,6 +11,7 @@ from .web_search import search_web, sources_as_context
 from .workspace_tools import list_workspace, read_text, run_powershell, run_python, save_bytes, save_text
 from .office_toolchain import apply_template, extract_template_text, parse_replacement_json, render_preview
 from .llm_client import behavior_instruction, create_completion
+from .conversation_store import load_state, save_state
 
 
 def _json_object(text: str) -> dict:
@@ -37,8 +38,38 @@ def _model(client: OpenAI, model: str, messages: list[dict], reasoning: str = "�
     return response.choices[0].message.content or ""
 
 
-def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path, workspace: Path, full_access: bool = False, request_timeout: float = 1800) -> None:
+def render_agent_workbench(
+    base_url: str,
+    api_key: str,
+    model: str,
+    kb_dir: Path,
+    workspace: Path,
+    full_access: bool = False,
+    request_timeout: float = 1800,
+    state_dir: Path | None = None,
+) -> None:
     workspace.mkdir(parents=True, exist_ok=True)
+    state_dir = state_dir or workspace / ".bdbu_state"
+    if not st.session_state.get("agent_workbench_loaded"):
+        saved_plan = load_state(state_dir, "agent_plan")
+        saved_fidelity = load_state(state_dir, "fidelity_result")
+        saved_python = load_state(state_dir, "python_result")
+        saved_terminal = load_state(state_dir, "terminal_result")
+        if isinstance(saved_plan, dict):
+            st.session_state.agent_plan = saved_plan
+            st.session_state.agent_goal = saved_plan.get("task", saved_plan.get("goal", ""))
+        if isinstance(saved_fidelity, dict):
+            st.session_state.fidelity_result = saved_fidelity
+            st.session_state.fidelity_request = saved_fidelity.get("request", "")
+        if isinstance(saved_python, dict):
+            st.session_state.python_result = saved_python
+        if "agent_code" not in st.session_state:
+            st.session_state.agent_code = saved_python.get("code", "print('Hello from BDBU Agent')") if isinstance(saved_python, dict) else "print('Hello from BDBU Agent')"
+        if isinstance(saved_terminal, dict):
+            st.session_state.terminal_result = saved_terminal
+        if "terminal_command" not in st.session_state:
+            st.session_state.terminal_command = saved_terminal.get("command", "") if isinstance(saved_terminal, dict) else ""
+        st.session_state.agent_workbench_loaded = True
     client = OpenAI(base_url=base_url, api_key=api_key, timeout=request_timeout, max_retries=2)
     st.title("🛠️ BDBU Agent 工作台")
     access_label = "完整存取" if full_access else "工作區限制"
@@ -51,6 +82,7 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
 
     with agent_tab:
         task = st.text_area("任務目標", placeholder="描述最終成果、限制、資料來源與希望交付的檔案…", height=140, key="agent_goal")
+        st.caption("任務會自動保存；修改目標後可重新建立計畫與回答。")
         cols = st.columns(2)
         use_kb = cols[0].toggle("使用知識庫", value=True)
         use_web = cols[1].toggle("搜尋網路", value=False)
@@ -60,7 +92,7 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
                 save_uploaded_file(upload, workspace / "inputs")
             st.caption(f"已放入工作區 inputs：{len(uploads)} 個檔案")
 
-        if st.button("建立執行計畫", type="primary", disabled=not task, use_container_width=True):
+        if st.button("建立／重新建立執行計畫", type="primary", disabled=not task, use_container_width=True):
             prompt = f"""你是 BDBU Agent 的任務規劃器。請把任務拆成 2 至 8 個可驗證步驟。
 只回傳 JSON：{{"goal":"...","steps":[{{"title":"...","description":"...","deliverable":"內容或檔名"}}]}}
 任務：{task}"""
@@ -71,7 +103,9 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
                     step["result"] = ""
                     step["artifacts"] = []
                     step["sources"] = []
+                plan["task"] = task
                 st.session_state.agent_plan = plan
+                save_state(state_dir, "agent_plan", plan)
             except Exception as exc:
                 st.error(f"建立計畫失敗：{exc}")
 
@@ -93,6 +127,7 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
                                 st.markdown(f"[{source_index}] [{source['title']}]({source['url']})")
                     if st.button("執行此步驟", key=f"run_step_{index}"):
                         step["status"] = "running"
+                        save_state(state_dir, "agent_plan", plan)
                         try:
                             kb_context = _knowledge_context(kb_dir, task + " " + step.get("description", "")) if use_kb else ""
                             sources = search_web(task + " " + step.get("title", ""), None) if use_web else []
@@ -118,13 +153,16 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
                             step["artifacts"] = artifacts
                             step["sources"] = sources
                             step["status"] = "complete"
+                            save_state(state_dir, "agent_plan", plan)
                             st.rerun()
                         except Exception as exc:
                             step["status"] = "failed"
                             step["result"] = str(exc)
+                            save_state(state_dir, "agent_plan", plan)
                             st.rerun()
             if st.button("清除計畫"):
                 st.session_state.pop("agent_plan", None)
+                save_state(state_dir, "agent_plan", None)
                 st.rerun()
 
     with document_tab:
@@ -133,6 +171,7 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
         template = st.file_uploader("上傳範本", type=["docx", "pptx", "xlsx", "pdf"], key="fidelity_template")
         document_request = st.text_area(
             "修改需求", placeholder="例如：將專案名稱改為 BDBU Agent，日期更新為 2026-08-14，其他格式保持不變。", height=120,
+            key="fidelity_request",
         )
         override_json = st.text_area(
             "進階：指定精確替換 JSON（選用）", value="{}", height=110,
@@ -161,7 +200,9 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
                 st.session_state.fidelity_result = {
                     "data": output_data, "name": output_name, "audit": audit,
                     "preview": preview, "replacements": replacements, "path": str(output_path),
+                    "request": document_request,
                 }
+                save_state(state_dir, "fidelity_result", st.session_state.fidelity_result)
             except Exception as exc:
                 st.error(f"文件工具鏈執行失敗：{exc}")
 
@@ -180,6 +221,10 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
                 st.warning(preview["message"])
             if preview.get("pdf"):
                 st.download_button("下載 QA PDF", preview["pdf"], f"{Path(fidelity['name']).stem}_QA.pdf", "application/pdf")
+            if st.button("清除高保真文件紀錄"):
+                st.session_state.pop("fidelity_result", None)
+                save_state(state_dir, "fidelity_result", None)
+                st.rerun()
 
     with files_tab:
         st.subheader("Agent 工作區")
@@ -225,15 +270,25 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
             else:
                 st.error("工作目錄不存在，將不允許執行。")
         st.warning(f"程式以 {python_root} 為工作目錄，但不是作業系統沙箱。請先檢查程式碼；執行逾時會在 60 秒停止。")
-        code = st.text_area("Python 程式碼", value="print('Hello from BDBU Agent')", height=360, key="agent_code")
+        code = st.text_area("Python 程式碼", height=360, key="agent_code")
         python_ready = python_root.is_absolute() and python_root.is_dir()
         if st.button("▶ 執行 Python", type="primary", disabled=not python_ready):
             result = run_python(python_root, code)
+            st.session_state.python_result = {"code": code, "workdir": str(python_root), "result": result}
+            save_state(state_dir, "python_result", st.session_state.python_result)
+        python_state = st.session_state.get("python_result")
+        if python_state:
+            result = python_state["result"]
+            st.caption(f"上一次執行目錄：{python_state['workdir']}｜結果已自動保存")
             st.metric("Exit code", result["exit_code"])
             if result["stdout"]:
                 st.code(result["stdout"], language="text")
             if result["stderr"]:
                 st.error(result["stderr"])
+            if st.button("清除 Python 執行紀錄"):
+                st.session_state.pop("python_result", None)
+                save_state(state_dir, "python_result", None)
+                st.rerun()
 
     with terminal_tab:
         st.subheader("PowerShell 終端機")
@@ -245,13 +300,23 @@ def render_agent_workbench(base_url: str, api_key: str, model: str, kb_dir: Path
             terminal_ready = terminal_root.is_absolute() and terminal_root.is_dir()
             if not terminal_ready:
                 st.error("請輸入已存在的絕對資料夾路徑。")
-            command = st.text_area("PowerShell 命令", placeholder="例如：Get-ChildItem", height=180)
+            command = st.text_area("PowerShell 命令", placeholder="例如：Get-ChildItem", height=180, key="terminal_command")
             st.error("完整存取命令可能修改或刪除電腦資料。只有在你已閱讀並理解命令時才執行。")
             confirm_command = st.checkbox("我已檢查這次命令並同意執行", key="confirm_shell")
             if st.button("▶ 執行 PowerShell", type="primary", disabled=not (terminal_ready and command and confirm_command)):
                 result = run_powershell(terminal_root, command)
+                st.session_state.terminal_result = {"command": command, "workdir": str(terminal_root), "result": result}
+                save_state(state_dir, "terminal_result", st.session_state.terminal_result)
+            terminal_state = st.session_state.get("terminal_result")
+            if terminal_state:
+                result = terminal_state["result"]
+                st.caption(f"上一次執行目錄：{terminal_state['workdir']}｜結果已自動保存")
                 st.metric("Exit code", result["exit_code"])
                 if result["stdout"]:
                     st.code(result["stdout"], language="text")
                 if result["stderr"]:
                     st.error(result["stderr"])
+                if st.button("清除 PowerShell 執行紀錄"):
+                    st.session_state.pop("terminal_result", None)
+                    save_state(state_dir, "terminal_result", None)
+                    st.rerun()

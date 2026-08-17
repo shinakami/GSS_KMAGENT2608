@@ -3,6 +3,7 @@
 __pycache__/
 *.pyc
 .streamlit/
+.bdbu_data/
 knowledge_base/*
 !knowledge_base/.gitkeep
 agent_workspace/*

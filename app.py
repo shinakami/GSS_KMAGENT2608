@@ -1,6 +1,7 @@
 import base64
 import mimetypes
 import os
+import uuid
 from pathlib import Path
 
 import streamlit as st
@@ -8,13 +9,15 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from src.bdbu_agent.agent_workbench import render_agent_workbench
-from src.bdbu_agent.artifact_builder import FORMAT_INFO, build_artifact, infer_format, parse_file_blocks, wants_artifact, without_file_markers
+from src.bdbu_agent.artifact_builder import FORMAT_INFO, wants_artifact
 from src.bdbu_agent.document_loader import SUPPORTED_TYPES, extract_text, extract_text_from_bytes, make_chunks, retrieve, save_uploaded_file
 from src.bdbu_agent.web_search import search_web, sources_as_context
 from src.bdbu_agent.workspace_tools import run_powershell
-from src.bdbu_agent.office_toolchain import apply_template, extract_template_text, parse_replacement_json, render_preview
-from src.bdbu_agent.llm_client import behavior_instruction, create_completion
+from src.bdbu_agent.llm_client import behavior_instruction
 from src.bdbu_agent.model_keepalive import start_keepalive
+from src.bdbu_agent.conversation_store import append_job_result, as_model_messages, load_conversation, save_conversation
+from src.bdbu_agent.chat_jobs import cancel_chat_job, forget_chat_job, get_chat_job, start_chat_job
+from src.bdbu_agent.chat_response import generate_response
 
 
 load_dotenv()
@@ -31,6 +34,7 @@ KB_DIR = Path(__file__).parent / "knowledge_base"
 KB_DIR.mkdir(exist_ok=True)
 AGENT_WORKSPACE = Path(__file__).parent / "agent_workspace"
 AGENT_WORKSPACE.mkdir(exist_ok=True)
+CONVERSATION_DIR = Path(__file__).parent / ".bdbu_data" / "conversations"
 
 st.set_page_config(page_title="BDBU AI 助理", page_icon="💬", layout="wide")
 st.markdown("<style>.block-container{max-width:1100px;padding-top:1.5rem}[data-testid=stChatMessage]{border:1px solid rgba(128,128,128,.18);border-radius:14px;padding:.4rem}</style>", unsafe_allow_html=True)
@@ -44,10 +48,10 @@ def discover_models(base_url: str, api_key: str) -> list[str]:
     except Exception:
         return []
 
-if "chat_messages" not in st.session_state:
-    st.session_state.chat_messages = []
-if "knowledge_messages" not in st.session_state:
-    st.session_state.knowledge_messages = []
+if not st.session_state.get("conversations_loaded"):
+    st.session_state.chat_messages = load_conversation(CONVERSATION_DIR, "chat_messages")
+    st.session_state.knowledge_messages = load_conversation(CONVERSATION_DIR, "knowledge_messages")
+    st.session_state.conversations_loaded = True
 if "uploader_version" not in st.session_state:
     st.session_state.uploader_version = 0
 
@@ -94,11 +98,29 @@ with st.sidebar:
         st.warning("模型暖機失敗，送出訊息時會再次嘗試連線。")
 
 if mode == "🛠️ Agent 工作台":
-    render_agent_workbench(BASE_URL, API_KEY, active_model, KB_DIR, AGENT_WORKSPACE, full_access=full_access, request_timeout=REQUEST_TIMEOUT)
+    render_agent_workbench(
+        BASE_URL,
+        API_KEY,
+        active_model,
+        KB_DIR,
+        AGENT_WORKSPACE,
+        full_access=full_access,
+        request_timeout=REQUEST_TIMEOUT,
+        state_dir=CONVERSATION_DIR,
+    )
     st.stop()
 
 is_chat = mode == "💬 一般聊天"
 message_key = "chat_messages" if is_chat else "knowledge_messages"
+job_state_key = f"active_job_{message_key}"
+active_job_id = st.session_state.get(job_state_key)
+active_job = get_chat_job(active_job_id)
+if active_job and active_job["status"] in {"complete", "cancelled"}:
+    st.session_state[message_key] = load_conversation(CONVERSATION_DIR, message_key)
+    forget_chat_job(active_job_id)
+    st.session_state.pop(job_state_key, None)
+    active_job_id = None
+    active_job = None
 messages = st.session_state[message_key]
 
 if is_chat:
@@ -153,7 +175,11 @@ with st.sidebar:
     if not is_chat:
         top_k = st.slider("擷取知識片段數", 3, 30, 12)
     if st.button("清除本模式對話", use_container_width=True, key=f"clear_{message_key}"):
+        old_job_id = st.session_state.pop(job_state_key, None)
+        cancel_chat_job(old_job_id)
+        forget_chat_job(old_job_id)
         st.session_state[message_key] = []
+        save_conversation(CONVERSATION_DIR, message_key, [])
         st.rerun()
 
     local_paths = []
@@ -184,7 +210,7 @@ with st.sidebar:
                 st.session_state[f"tool_context_{message_key}"] = ""
                 st.rerun()
 
-for message in messages:
+for message_index, message in enumerate(messages):
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
         if message.get("artifact"):
@@ -202,6 +228,66 @@ for message in messages:
             with st.expander(f"🌐 網路來源（{len(message['sources'])}）"):
                 for index, source in enumerate(message["sources"], 1):
                     st.markdown(f"**[{index}] [{source['title']}]({source['url']})**  \n{source['snippet']}")
+        if message["role"] == "user":
+            with st.expander("✏️ 編輯已送出的訊息"):
+                edited_prompt = st.text_area(
+                    "訊息內容",
+                    value=message.get("prompt", message["content"]),
+                    key=f"edit_text_{message_key}_{message_index}",
+                )
+                if st.button("儲存並重新回答", key=f"edit_submit_{message_key}_{message_index}", type="primary"):
+                    if edited_prompt.strip():
+                        old_job_id = st.session_state.pop(job_state_key, None)
+                        cancel_chat_job(old_job_id)
+                        forget_chat_job(old_job_id)
+                        messages[:] = messages[:message_index]
+                        save_conversation(CONVERSATION_DIR, message_key, messages)
+                        st.session_state[f"pending_edit_{message_key}"] = edited_prompt.strip()
+                        st.rerun()
+                    else:
+                        st.warning("訊息內容不能是空白。")
+
+
+@st.fragment(run_every=1.0)
+def render_active_response() -> None:
+    job_id = st.session_state.get(job_state_key)
+    snapshot = get_chat_job(job_id)
+    if not snapshot:
+        return
+    if snapshot["status"] in {"running", "cancelling"}:
+        with st.chat_message("assistant"):
+            if snapshot["partial_text"]:
+                st.markdown(snapshot["partial_text"] + " ▌")
+            else:
+                st.info("模型正在背景處理；切換工作區不會中斷。")
+            if snapshot["status"] == "running":
+                if st.button("⏹️ 停止生成", key=f"stop_{message_key}_{job_id}", type="secondary"):
+                    cancel_chat_job(job_id)
+                    st.rerun()
+            else:
+                st.warning("正在中斷模型連線…")
+        return
+    if snapshot["status"] in {"complete", "cancelled"}:
+        st.session_state[message_key] = load_conversation(CONVERSATION_DIR, message_key)
+        forget_chat_job(job_id)
+        st.session_state.pop(job_state_key, None)
+        st.rerun()
+    if snapshot["status"] == "failed":
+        with st.chat_message("assistant"):
+            st.error(f"連線或模型回應失敗：{snapshot['error']}")
+            if st.button("重新產生回答", key=f"retry_{message_key}_{job_id}"):
+                current_messages = st.session_state[message_key]
+                failed_user = current_messages[-1] if current_messages and current_messages[-1].get("job_id") == job_id else None
+                if failed_user:
+                    current_messages.pop()
+                    save_conversation(CONVERSATION_DIR, message_key, current_messages)
+                    st.session_state[f"pending_edit_{message_key}"] = failed_user.get("prompt", failed_user["content"])
+                forget_chat_job(job_id)
+                st.session_state.pop(job_state_key, None)
+                st.rerun()
+
+
+render_active_response()
 
 if is_chat:
     task_files = st.file_uploader(
@@ -219,14 +305,18 @@ else:
     format_choice = st.selectbox("交付格式", ["自動判斷"] + list(FORMAT_INFO), help="自動判斷會依照任務敘述中的檔案格式關鍵字選擇。")
 
 placeholder = "輸入訊息，按 Enter 傳送…" if is_chat else "描述要產出的內容、格式、語氣與限制，按 Enter 傳送…"
-if prompt := st.chat_input(placeholder):
+pending_edit_prompt = st.session_state.pop(f"pending_edit_{message_key}", None)
+submitted_prompt = st.chat_input(placeholder, disabled=bool(get_chat_job(st.session_state.get(job_state_key))))
+prompt = pending_edit_prompt if pending_edit_prompt is not None else submitted_prompt
+if prompt:
     display_prompt = prompt
     if task_files:
         display_prompt += "\n\n附件：" + "、".join(file.name for file in task_files)
     valid_local_paths = [path for path in local_paths if path.is_file()]
     if valid_local_paths:
         display_prompt += "\n\n本機附件：" + "、".join(path.name for path in valid_local_paths)
-    messages.append({"role": "user", "content": display_prompt})
+    messages.append({"role": "user", "content": display_prompt, "prompt": prompt, "id": len(messages)})
+    save_conversation(CONVERSATION_DIR, message_key, messages)
     with st.chat_message("user"):
         st.markdown(display_prompt)
 
@@ -297,7 +387,7 @@ if prompt := st.chat_input(placeholder):
             current_text = grounded_prompt
         current_content = ([{"type": "text", "text": current_text}, *image_parts] if image_parts else current_text)
         history_size = {"快速": 6, "平衡": 12, "完整": 20}[response_speed]
-        request_messages = [{"role": "system", "content": effective_system_prompt}, *messages[-history_size:-1], {"role": "user", "content": current_content}]
+        request_messages = [{"role": "system", "content": effective_system_prompt}, *as_model_messages(messages[-history_size:-1]), {"role": "user", "content": current_content}]
     else:
         all_chunks = []
         knowledge_image_parts = []
@@ -370,104 +460,42 @@ if prompt := st.chat_input(placeholder):
             context += "\n凡使用網路資料的陳述，必須在句末用 [1]、[2] 格式標註來源編號；不得杜撰來源或網址。"
         knowledge_content = ([{"type": "text", "text": context}, *knowledge_image_parts] if knowledge_image_parts else context)
         history_size = {"快速": 4, "平衡": 8, "完整": 12}[response_speed]
-        request_messages = [{"role": "system", "content": effective_system_prompt}, *messages[-history_size:-1], {"role": "user", "content": knowledge_content}]
+        request_messages = [{"role": "system", "content": effective_system_prompt}, *as_model_messages(messages[-history_size:-1]), {"role": "user", "content": knowledge_content}]
 
-    with st.chat_message("assistant"):
-        if load_errors:
-            st.warning("部分檔案無法讀取：\n" + "\n".join(load_errors))
-        try:
-            client = OpenAI(base_url=BASE_URL, api_key=API_KEY, timeout=REQUEST_TIMEOUT, max_retries=2)
-            should_build_file = (not is_chat) or wants_artifact(prompt)
-            if should_build_file:
-                with st.spinner("正在撰寫內容並建立檔案…"):
-                    response = create_completion(client, reasoning_level,
-                        model=active_model, messages=request_messages, temperature=temperature,
-                        stream=False,
-                    )
-                raw_answer = response.choices[0].message.content or ""
-                answer = without_file_markers(raw_answer)
-                st.markdown(answer)
-            else:
-                stream = create_completion(client, reasoning_level,
-                    model=active_model, messages=request_messages, temperature=temperature,
-                    stream=True,
-                )
+    job_id = str(uuid.uuid4())
+    messages[-1]["job_id"] = job_id
+    save_conversation(CONVERSATION_DIR, message_key, messages)
+    should_build_file = (not is_chat) or wants_artifact(prompt)
+    background_templates = [
+        {"name": uploaded.name, "data": uploaded.getvalue()}
+        for uploaded in task_files or []
+        if Path(uploaded.name).suffix.lower() == ".docx"
+    ]
 
-                def chunks():
-                    for event in stream:
-                        text = event.choices[0].delta.content
-                        if text:
-                            yield text
+    def generate_in_background(report, cancelled, register_cancel_handler):
+        return generate_response(
+            base_url=BASE_URL,
+            api_key=API_KEY,
+            request_timeout=REQUEST_TIMEOUT,
+            model=active_model,
+            reasoning_level=reasoning_level,
+            request_messages=request_messages,
+            temperature=temperature,
+            prompt=prompt,
+            should_build_file=should_build_file,
+            format_choice=format_choice,
+            sources=web_sources,
+            docx_templates=background_templates,
+            report=report,
+            cancelled=cancelled,
+            register_cancel_handler=register_cancel_handler,
+        )
 
-                raw_answer = st.write_stream(chunks())
-                answer = raw_answer
-            assistant_message = {"role": "assistant", "content": answer, "id": len(messages)}
-            if web_sources:
-                assistant_message["sources"] = web_sources
-                with st.expander(f"🌐 網路來源（{len(web_sources)}）", expanded=True):
-                    for index, source in enumerate(web_sources, 1):
-                        st.markdown(f"**[{index}] [{source['title']}]({source['url']})**  \n{source['snippet']}")
-            if should_build_file:
-                file_blocks = parse_file_blocks(raw_answer)
-                artifacts = []
-                docx_templates = [uploaded for uploaded in task_files or [] if Path(uploaded.name).suffix.lower() == ".docx"]
+    def persist_background_result(assistant_message):
+        append_job_result(CONVERSATION_DIR, message_key, job_id, assistant_message)
 
-                def create_artifact(content: str, output_format: str, requested_name: str, artifact_index: int = 0):
-                    if output_format == "Word 文件 (.docx)" and docx_templates:
-                        template = docx_templates[min(artifact_index, len(docx_templates) - 1)]
-                        template_data = template.getvalue()
-                        source_text = extract_template_text(template_data, template.name)
-                        mapping_request = f"""你是 Word 範本原位編輯器。請把『新文件完整內容』對應到原始範本中的既有文字槽位。
-只回傳 JSON：{{"replacements":{{"範本中完全相同的原文字":"應替換的新文字"}}}}。
-必須保留封面、公司資訊、章節結構、頁首頁尾、表格及未指定內容。鍵必須逐字存在於範本文字；不要用章節名稱當模糊鍵。
-
-原始範本文字：
-{source_text}
-
-新文件完整內容：
-{content}"""
-                        mapping_response = create_completion(client, reasoning_level,
-                            model=active_model,
-                            messages=[{"role": "system", "content": "只輸出有效 JSON，不要加 Markdown。"}, {"role": "user", "content": mapping_request}],
-                            temperature=0.0,
-                            stream=False,
-                        )
-                        replacements = parse_replacement_json(mapping_response.choices[0].message.content or "{}")
-                        template_output, audit = apply_template(template_data, template.name, replacements)
-                        if audit.get("changed_nodes", 0) == 0:
-                            raise ValueError(f"範本 {template.name} 沒有成功對應任何文字槽位")
-                        template_name = f"{Path(template.name).stem}_產出.docx"
-                        return template_output, template_name, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", audit
-                    data, generated_name, mime = build_artifact(content, output_format, Path(requested_name).stem)
-                    return data, requested_name or generated_name, mime, None
-
-                if file_blocks:
-                    for block_index, block in enumerate(file_blocks):
-                        data, final_name, mime, audit = create_artifact(block["content"], block["format"], block["name"], block_index)
-                        artifact = {"data": data, "name": final_name, "mime": mime}
-                        if audit:
-                            artifact["template_audit"] = audit
-                        artifacts.append(artifact)
-                        st.download_button(
-                            f"⬇️ 下載 {final_name}", data=data, file_name=final_name,
-                            mime=mime, key=f"download_new_{len(messages)}_{block_index}",
-                        )
-                    st.caption(f"已產生 {len(artifacts)} 份檔案")
-                    assistant_message["artifacts"] = artifacts
-                else:
-                    final_format = infer_format(prompt) if format_choice == "自動判斷" else format_choice
-                    artifact_data, artifact_name, artifact_mime, template_audit = create_artifact(answer, final_format, "knowledge_output." + FORMAT_INFO[final_format][0])
-                    st.download_button(
-                        f"⬇️ 下載 {artifact_name}", data=artifact_data, file_name=artifact_name,
-                        mime=artifact_mime, key=f"download_new_{len(messages)}",
-                    )
-                    st.caption(f"已依任務產生：{final_format}")
-                    assistant_message["artifact"] = {"data": artifact_data, "name": artifact_name, "mime": artifact_mime}
-                    if template_audit:
-                        assistant_message["artifact"]["template_audit"] = template_audit
-                        st.success(f"已使用原始 Word 範本原位套版，修改 {template_audit['changed_nodes']} 個文字節點。")
-            if task_files:
-                st.session_state.uploader_version += 1
-            messages.append(assistant_message)
-        except Exception as exc:
-            st.error(f"連線或模型回應失敗：{exc}")
+    start_chat_job(job_id, generate_in_background, persist_background_result)
+    st.session_state[job_state_key] = job_id
+    if task_files:
+        st.session_state.uploader_version += 1
+    st.rerun()
