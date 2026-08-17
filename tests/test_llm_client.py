@@ -1,4 +1,4 @@
-from llm_client import behavior_instruction, create_completion
+from src.bdbu_agent.llm_client import behavior_instruction, create_completion
 
 
 class _Completions:

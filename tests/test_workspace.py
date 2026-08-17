@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from workspace_tools import list_workspace, read_text, resolve_inside, run_powershell, run_python, save_text
+from src.bdbu_agent.workspace_tools import list_workspace, read_text, resolve_inside, run_powershell, run_python, save_text
 
 
 def test_workspace_file_operations(tmp_path: Path):

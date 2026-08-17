@@ -1,3 +1,4 @@
 #!/bin/bash
-exec "$(cd "$(dirname "$0")" && pwd)/啟動聊天介面.command"
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+exec "$SCRIPT_DIR/啟動聊天介面.command"

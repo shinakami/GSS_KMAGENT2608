@@ -5,7 +5,7 @@ from zipfile import ZipFile
 from docx import Document
 from openpyxl import Workbook, load_workbook
 
-from office_toolchain import apply_template, extract_template_text, render_preview
+from src.bdbu_agent.office_toolchain import apply_template, extract_template_text, render_preview
 
 
 def test_docx_replacement_preserves_package_and_cross_run_text():
@@ -23,6 +23,20 @@ def test_docx_replacement_preserves_package_and_cross_run_text():
     assert audit["changed_nodes"] >= 1
     with ZipFile(BytesIO(source.getvalue())) as before, ZipFile(BytesIO(output)) as after:
         assert before.read("word/styles.xml") == after.read("word/styles.xml")
+
+
+def test_docx_replacement_does_not_join_separate_paragraphs():
+    document = Document()
+    document.add_paragraph("{{PRO")
+    document.add_paragraph("JECT}}")
+    source = BytesIO()
+    document.save(source)
+
+    output, audit = apply_template(source.getvalue(), "template.docx", {"{{PROJECT}}": "BDBU"})
+    result = Document(BytesIO(output))
+
+    assert [paragraph.text for paragraph in result.paragraphs] == ["{{PRO", "JECT}}"]
+    assert audit["changed_nodes"] == 0
 
 
 def test_xlsx_replacement_preserves_formula_and_format():

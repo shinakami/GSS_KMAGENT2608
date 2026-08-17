@@ -33,4 +33,3 @@ def create_completion(client, reasoning: str, **kwargs):
         if not unsupported:
             raise
         return client.chat.completions.create(**kwargs)
-

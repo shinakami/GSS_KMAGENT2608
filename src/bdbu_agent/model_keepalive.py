@@ -3,7 +3,7 @@ import time
 
 from openai import OpenAI
 
-from llm_client import create_completion
+from .llm_client import create_completion
 
 
 _instances: dict[str, dict] = {}
@@ -44,4 +44,3 @@ def start_keepalive(base_url: str, api_key: str, model: str, interval_seconds: i
 
     threading.Thread(target=worker, name="bdbu-model-keepalive", daemon=True).start()
     return state
-

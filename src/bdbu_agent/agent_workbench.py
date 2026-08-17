@@ -5,12 +5,12 @@ from pathlib import Path
 import streamlit as st
 from openai import OpenAI
 
-from artifact_builder import build_artifact, parse_file_blocks
-from document_loader import extract_text, make_chunks, retrieve, save_uploaded_file
-from web_search import search_web, sources_as_context
-from workspace_tools import list_workspace, read_text, run_powershell, run_python, save_bytes, save_text
-from office_toolchain import apply_template, extract_template_text, parse_replacement_json, render_preview
-from llm_client import behavior_instruction, create_completion
+from .artifact_builder import build_artifact, parse_file_blocks
+from .document_loader import extract_text, make_chunks, retrieve, save_uploaded_file
+from .web_search import search_web, sources_as_context
+from .workspace_tools import list_workspace, read_text, run_powershell, run_python, save_bytes, save_text
+from .office_toolchain import apply_template, extract_template_text, parse_replacement_json, render_preview
+from .llm_client import behavior_instruction, create_completion
 
 
 def _json_object(text: str) -> dict:

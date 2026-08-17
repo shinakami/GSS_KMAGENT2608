@@ -104,4 +104,3 @@ def retrieve(chunks: list[dict], query: str, top_k: int = 12, max_chars: int = 6
         selected.append(chunk)
         total += len(chunk["text"])
     return selected
-

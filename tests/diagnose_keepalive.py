@@ -3,7 +3,7 @@ import time
 
 from dotenv import load_dotenv
 
-from model_keepalive import start_keepalive
+from src.bdbu_agent.model_keepalive import start_keepalive
 
 
 load_dotenv()

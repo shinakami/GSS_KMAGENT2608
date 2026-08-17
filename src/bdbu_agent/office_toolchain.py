@@ -22,6 +22,15 @@ XML_TEXT_TAGS = {
     },
 }
 
+XML_CONTAINER_TAGS = {
+    ".docx": {"{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"},
+    ".pptx": {"{http://schemas.openxmlformats.org/drawingml/2006/main}p"},
+    ".xlsx": {
+        "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}c",
+        "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}si",
+    },
+}
+
 
 def _find_tool(name: str, candidates: list[str]) -> str | None:
     discovered = shutil.which(name)
@@ -36,8 +45,7 @@ def _tool_command(executable: str, arguments: list[str]) -> list[str]:
     return [executable, *arguments]
 
 
-def _replace_in_text_nodes(root: ET.Element, replacements: dict[str, str], allowed_tags: set[str]) -> int:
-    nodes = [node for node in root.iter() if node.tag in allowed_tags and node.text]
+def _replace_node_group(nodes: list[ET.Element], replacements: dict[str, str]) -> int:
     changed = 0
     for node in nodes:
         original = node.text or ""
@@ -77,6 +85,36 @@ def _replace_in_text_nodes(root: ET.Element, replacements: dict[str, str], allow
     return changed
 
 
+def _replace_in_text_nodes(
+    root: ET.Element,
+    replacements: dict[str, str],
+    allowed_tags: set[str],
+    container_tags: set[str],
+) -> int:
+    """Replace split placeholders only inside one paragraph or spreadsheet cell.
+
+    Concatenating every text node in an XML part can accidentally join text from
+    separate paragraphs, slides, or cells and replace content across boundaries.
+    """
+    changed = 0
+    handled: set[int] = set()
+    for container in root.iter():
+        if container.tag not in container_tags:
+            continue
+        nodes = [node for node in container.iter() if node.tag in allowed_tags and node.text]
+        if not nodes:
+            continue
+        changed += _replace_node_group(nodes, replacements)
+        handled.update(map(id, nodes))
+
+    # Some valid OOXML text nodes may not use the common containers above. They
+    # still support ordinary in-node replacement, but never cross-node joining.
+    for node in root.iter():
+        if node.tag in allowed_tags and node.text and id(node) not in handled:
+            changed += _replace_node_group([node], replacements)
+    return changed
+
+
 def apply_ooxml_template(data: bytes, suffix: str, replacements: dict[str, str]) -> tuple[bytes, dict]:
     suffix = suffix.lower()
     if suffix not in XML_TEXT_TAGS:
@@ -95,7 +133,12 @@ def apply_ooxml_template(data: bytes, suffix: str, replacements: dict[str, str])
             if should_edit:
                 try:
                     root = ET.fromstring(payload)
-                    count = _replace_in_text_nodes(root, replacements, XML_TEXT_TAGS[suffix])
+                    count = _replace_in_text_nodes(
+                        root,
+                        replacements,
+                        XML_TEXT_TAGS[suffix],
+                        XML_CONTAINER_TAGS[suffix],
+                    )
                     if count:
                         payload = ET.tostring(root, encoding="utf-8", xml_declaration=True)
                         changed_parts.append(item.filename)

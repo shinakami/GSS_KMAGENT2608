@@ -7,14 +7,14 @@ import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from agent_workbench import render_agent_workbench
-from artifact_builder import FORMAT_INFO, build_artifact, infer_format, parse_file_blocks, wants_artifact, without_file_markers
-from document_loader import SUPPORTED_TYPES, extract_text, extract_text_from_bytes, make_chunks, retrieve, save_uploaded_file
-from web_search import search_web, sources_as_context
-from workspace_tools import run_powershell
-from office_toolchain import apply_template, extract_template_text, parse_replacement_json, render_preview
-from llm_client import behavior_instruction, create_completion
-from model_keepalive import start_keepalive
+from src.bdbu_agent.agent_workbench import render_agent_workbench
+from src.bdbu_agent.artifact_builder import FORMAT_INFO, build_artifact, infer_format, parse_file_blocks, wants_artifact, without_file_markers
+from src.bdbu_agent.document_loader import SUPPORTED_TYPES, extract_text, extract_text_from_bytes, make_chunks, retrieve, save_uploaded_file
+from src.bdbu_agent.web_search import search_web, sources_as_context
+from src.bdbu_agent.workspace_tools import run_powershell
+from src.bdbu_agent.office_toolchain import apply_template, extract_template_text, parse_replacement_json, render_preview
+from src.bdbu_agent.llm_client import behavior_instruction, create_completion
+from src.bdbu_agent.model_keepalive import start_keepalive
 
 
 load_dotenv()
