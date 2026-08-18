@@ -15,6 +15,7 @@ MODE_DEFAULTS = {
         "computer_use_requested": False,
         "computer_use_max_steps": 8,
         "top_k": 12,
+        "document_strategy": "完整內容優先",
         "local_paths": "",
     },
     "knowledge_content": {
@@ -28,6 +29,7 @@ MODE_DEFAULTS = {
         "computer_use_requested": False,
         "computer_use_max_steps": 8,
         "top_k": 12,
+        "document_strategy": "完整內容優先",
         "local_paths": "",
     },
 }
@@ -51,6 +53,8 @@ def normalize_mode_settings(scope: str, value: object, available_models: list[st
     settings["agent_max_rounds"] = max(1, min(12, int(settings["agent_max_rounds"])))
     settings["computer_use_max_steps"] = max(1, min(30, int(settings["computer_use_max_steps"])))
     settings["top_k"] = max(3, min(30, int(settings["top_k"])))
+    if settings["document_strategy"] not in {"完整內容優先", "版面優先", "摘要優先"}:
+        settings["document_strategy"] = "完整內容優先"
     if settings["response_speed"] not in {"快速", "平衡", "完整"}:
         settings["response_speed"] = "平衡"
     if settings["reasoning_level"] not in {"低", "中", "高"}:

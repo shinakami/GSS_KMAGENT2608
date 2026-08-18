@@ -22,6 +22,7 @@ def test_invalid_persisted_values_are_normalized():
     assert result["temperature"] == 2.0
     assert result["agent_max_rounds"] == 12
     assert result["top_k"] == 3
+    assert result["document_strategy"] == "完整內容優先"
 
 
 def test_blank_system_prompt_is_repaired_to_mode_default():

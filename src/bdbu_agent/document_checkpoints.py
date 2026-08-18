@@ -8,10 +8,16 @@ import sqlite3
 from pathlib import Path
 
 
-def document_run_key(prompt: str, model: str, templates: list[dict]) -> str:
+def document_run_key(
+    prompt: str,
+    model: str,
+    templates: list[dict],
+    document_strategy: str = "完整內容優先",
+) -> str:
     identity = {
         "prompt": prompt,
         "model": model,
+        "document_strategy": document_strategy,
         "templates": [
             {"sha256": hashlib.sha256(item["data"]).hexdigest()}
             for item in templates

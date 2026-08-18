@@ -2,7 +2,10 @@ from io import BytesIO
 from copy import copy
 from zipfile import ZipFile
 
+import pytest
 from docx import Document
+from docx.shared import RGBColor
+from PIL import Image
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from openpyxl import Workbook, load_workbook
@@ -13,6 +16,9 @@ from src.bdbu_agent.office_toolchain import (
     apply_template,
     convert_docx_to_pdf,
     extract_docx_section_map,
+    extract_docx_template_schema,
+    insert_document_assets,
+    audit_document_navigation,
     extract_template_text,
     render_preview,
     validate_docx_package,
@@ -102,11 +108,11 @@ def test_local_generated_content_fill_preserves_docx_layout_and_needs_no_model_m
     assert result.paragraphs[0].style.name.startswith("Heading")
     assert result.paragraphs[0].runs[0].bold is True
     assert result.paragraphs[1].text == "新說明"
-    assert result.tables[0].cell(0, 0).text == "欄位"
-    assert result.tables[0].cell(0, 1).text == "內容"
+    assert result.tables[0].cell(0, 0).text == "舊欄位"
+    assert result.tables[0].cell(0, 1).text == "舊內容"
     assert audit["mode"] == "local_structured_fill"
     assert audit["model_calls"] == 0
-    assert audit["content_blocks"] == 4
+    assert audit["content_blocks"] == 2
     assert audit["cleared_slots"] == 0
     with ZipFile(BytesIO(source.getvalue())) as before, ZipFile(BytesIO(output)) as after:
         assert before.read("word/styles.xml") == after.read("word/styles.xml")
@@ -161,6 +167,122 @@ def test_explicit_section_update_preserves_every_unmatched_section():
     assert audit["preserved_slots"] == 2
 
 
+def test_localized_numeric_heading_styles_and_missing_markers_are_safely_repaired():
+    document = Document()
+    document.add_heading("系統架構", level=1)
+    document.add_paragraph("舊的架構內容")
+    document.add_heading("受保護章節", level=1)
+    document.add_paragraph("不得變更")
+    source = BytesIO()
+    document.save(source)
+
+    # Reproduce localized Word files whose visible "Heading 1" style uses the
+    # numeric internal ID "1" instead of "Heading1".
+    localized = BytesIO()
+    with ZipFile(BytesIO(source.getvalue()), "r") as zin, ZipFile(localized, "w") as zout:
+        for item in zin.infolist():
+            payload = zin.read(item.filename)
+            if item.filename in {"word/document.xml", "word/styles.xml"}:
+                payload = payload.replace(b'Heading1', b'1')
+            zout.writestr(item, payload)
+
+    section_map = extract_docx_section_map(localized.getvalue())
+    assert [item["title"] for item in section_map] == ["系統架構", "受保護章節"]
+
+    output, audit = apply_generated_content_to_docx(
+        localized.getvalue(),
+        "### 1. 系統架構\n新的架構內容",
+    )
+    result = Document(BytesIO(output))
+
+    assert [paragraph.text for paragraph in result.paragraphs] == [
+        "1. 系統架構", "新的架構內容", "受保護章節", "不得變更"
+    ]
+    assert audit["inferred_heading_sections"] == 1
+    assert audit["inferred_blocks"] == 2
+    assert audit["preserved_slots"] == 2
+    assert validate_docx_package(output)["status"] == "valid"
+
+
+def test_inferred_match_skips_unsafe_overflow_but_explicit_marker_stays_strict():
+    document = Document()
+    document.add_heading("Only heading", level=1)
+    source = BytesIO()
+    document.save(source)
+
+    output, audit = apply_generated_content_to_docx(
+        source.getvalue(), "# Only heading\nThere is no body slot"
+    )
+    assert [item.text for item in Document(BytesIO(output)).paragraphs] == [
+        "Only heading", "There is no body slot"
+    ]
+    assert audit["ignored_inferred_blocks"] == 0
+    assert audit["inserted_paragraphs"] == 1
+    assert audit["omitted_targeted_blocks"] == 0
+
+    explicit_output, explicit_audit = apply_generated_content_to_docx(
+        source.getvalue(), "[[SECTION:onlyheading]]\n# Only heading\nThere is no body slot"
+    )
+    assert validate_docx_package(explicit_output)["status"] == "valid"
+    assert explicit_audit["inserted_paragraphs"] == 1
+    assert explicit_audit["omitted_targeted_blocks"] == 0
+
+    with pytest.raises(ValueError, match="Word"):
+        apply_generated_content_to_docx(
+            source.getvalue(), "[[SECTION:missingsection]]\n# Missing\nUnsafe body"
+        )
+
+
+def test_word_fill_normalizes_markdown_and_latex_before_render_qa():
+    document = Document()
+    document.add_heading("Flow", level=1)
+    instruction = document.add_paragraph()
+    instruction_run = instruction.add_run("old body 1")
+    instruction_run.font.color.rgb = RGBColor(0, 0, 255)
+    document.add_paragraph("old body 2")
+    document.add_paragraph("old body 3")
+    source = BytesIO()
+    document.save(source)
+
+    output, _audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        "[[SECTION:flow]]\n# Flow\n| **Category** | Route |\n|---|---|\n"
+        "Drug $\\rightarrow$ Factory and `inline code` with \\begin{itemize} text \\end{itemize}\n"
+        "Drug \\xrightarrow{HAS_LICENSE} License\n---",
+    )
+    text = "\n".join(paragraph.text for paragraph in Document(BytesIO(output)).paragraphs)
+
+    assert "**" not in text
+    assert "\\rightarrow" not in text
+    assert "\\begin" not in text
+    assert "`" not in text
+    assert "Drug → Factory" in text
+    assert "Drug —HAS_LICENSE→ License" in text
+    assert "---" not in text
+    assert Document(BytesIO(output)).paragraphs[1].runs[0].font.color.rgb != RGBColor(0, 0, 255)
+
+
+def test_word_fill_expands_overflow_with_cloned_template_paragraphs():
+    document = Document()
+    document.add_heading("Overview", level=1)
+    document.add_paragraph("one body slot")
+    source = BytesIO()
+    document.save(source)
+
+    output, audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        "[[SECTION:overview]]\n# Overview\nfirst body\nsecond body\nthird body",
+    )
+    result = Document(BytesIO(output))
+
+    assert [paragraph.text for paragraph in result.paragraphs] == [
+        "Overview", "first body", "second body", "third body"
+    ]
+    assert audit["overflow_blocks"] == 2
+    assert audit["inserted_paragraphs"] == 2
+    assert audit["omitted_targeted_blocks"] == 0
+
+
 def test_docx_to_pdf_conversion_uses_office_layout_engine():
     document = Document()
     document.add_heading("Template-preserving PDF", level=1)
@@ -179,3 +301,131 @@ def test_docx_to_pdf_conversion_uses_office_layout_engine():
     assert audit["engine"] == "libreoffice"
     assert "ReportLab" not in str(reader.metadata.producer or "")
     assert "Template-preserving PDF" in (reader.pages[0].extract_text() or "")
+
+
+def test_semantic_table_mapping_writes_each_field_to_its_column_and_expands_rows():
+    document = Document()
+    document.add_heading("需求清單", level=1)
+    document.add_paragraph("舊說明")
+    table = document.add_table(rows=2, cols=4)
+    for column, value in enumerate(["需求編號", "功能模組", "需求說明", "備註"]):
+        table.cell(0, column).text = value
+    for column in range(4):
+        table.cell(1, column).text = "舊值"
+    source = BytesIO()
+    document.save(source)
+    schema = extract_docx_template_schema(source.getvalue())
+    table_id = schema["tables"][0]["table_id"]
+
+    output, audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        f"[[TABLE:{table_id}]]\n"
+        "| requirement_id | module | description | notes |\n"
+        "|---|---|---|---|\n"
+        "| R-001 | 庫存 | 低庫存預警 | 第一筆 |\n"
+        "| R-002 | 採購 | 自動補貨 | 第二筆 |\n"
+        "[[END_TABLE]]",
+    )
+    result = Document(BytesIO(output))
+
+    assert len(result.tables[0].rows) == 3
+    assert [cell.text for cell in result.tables[0].rows[1].cells] == [
+        "R-001", "庫存", "低庫存預警", "第一筆"
+    ]
+    assert [cell.text for cell in result.tables[0].rows[2].cells] == [
+        "R-002", "採購", "自動補貨", "第二筆"
+    ]
+    assert audit["table_mapping"]["unmatched_fields"] == []
+    assert audit["permanent_ids"]["tables"] == 1
+    assert validate_docx_package(output)["status"] == "valid"
+
+
+def test_document_strategies_have_distinct_overflow_behavior():
+    document = Document()
+    document.add_heading("Overview", level=1)
+    document.add_paragraph("one body slot")
+    source = BytesIO()
+    document.save(source)
+    content = "[[SECTION:overview]]\n# Overview\nfirst\nsecond\nthird"
+
+    complete, complete_audit = apply_generated_content_to_docx(
+        source.getvalue(), content, document_strategy="完整內容優先"
+    )
+    layout, layout_audit = apply_generated_content_to_docx(
+        source.getvalue(), content, document_strategy="版面優先"
+    )
+    summary, summary_audit = apply_generated_content_to_docx(
+        source.getvalue(), content + ("\n" + "很長內容" * 100), document_strategy="摘要優先"
+    )
+
+    assert len(Document(BytesIO(complete)).paragraphs) == 4
+    assert len(Document(BytesIO(layout)).paragraphs) == 2
+    assert "second" in Document(BytesIO(layout)).paragraphs[1].text
+    assert len(Document(BytesIO(summary)).paragraphs[1].text) <= 320
+    assert complete_audit["inserted_paragraphs"] == 2
+    assert layout_audit["strategy_condensed_blocks"] == 2
+    assert summary_audit["strategy_condensed_blocks"] >= 3
+
+
+def test_key_value_form_table_maps_fields_by_row_without_treating_it_as_records():
+    document = Document()
+    document.add_heading("封面資料", level=1)
+    document.add_paragraph("舊說明")
+    table = document.add_table(rows=2, cols=4)
+    values = [
+        ["產品代號", "", "版本", ""],
+        ["系統名稱", "", "負責單位", ""],
+    ]
+    for row_index, row in enumerate(values):
+        for column, value in enumerate(row):
+            table.cell(row_index, column).text = value
+    source = BytesIO()
+    document.save(source)
+    schema = extract_docx_template_schema(source.getvalue())
+    contract = schema["tables"][0]
+
+    output, audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n"
+        "| 產品代號 | 版本 | 系統名稱 | 負責單位 |\n"
+        "|---|---|---|---|\n"
+        "| P001 | 5.2 | 智慧監測 | BDBU |\n"
+        "[[END_TABLE]]",
+    )
+    result = Document(BytesIO(output)).tables[0]
+
+    assert contract["layout"] == "form"
+    assert [cell.text for cell in result.rows[0].cells] == ["產品代號", "P001", "版本", "5.2"]
+    assert [cell.text for cell in result.rows[1].cells] == ["系統名稱", "智慧監測", "負責單位", "BDBU"]
+    assert audit["table_mapping"]["unmatched_fields"] == []
+
+
+def test_image_asset_protocol_inserts_caption_and_resolves_cross_reference():
+    document = Document()
+    document.add_heading("Architecture", level=1)
+    document.add_paragraph("old body")
+    source = BytesIO()
+    document.save(source)
+    section_id = extract_docx_section_map(source.getvalue())[0]["section_id"]
+    png = BytesIO()
+    Image.new("RGB", (160, 90), "navy").save(png, format="PNG")
+    content = (
+        f"[[SECTION:{section_id}]]\n# Architecture\n"
+        f"系統架構如 [[REF:architecture.png]] 所示。\n"
+        f"[[IMAGE:{section_id}|architecture.png|系統架構圖]]"
+    )
+
+    with_image, transformed, image_audit = insert_document_assets(
+        source.getvalue(), content,
+        [{"name": "architecture.png", "data": png.getvalue(), "mime": "image/png"}],
+    )
+    output, _ = apply_generated_content_to_docx(with_image, transformed)
+    navigation = audit_document_navigation(output)
+    result = Document(BytesIO(output))
+
+    assert image_audit["inserted"] == 1
+    assert image_audit["resolved_references"] == 1
+    assert any("圖 1" in paragraph.text for paragraph in result.paragraphs)
+    assert navigation["figures"] == 1
+    assert navigation["captions"] == 1
+    assert navigation["unresolved_image_markers"] == 0

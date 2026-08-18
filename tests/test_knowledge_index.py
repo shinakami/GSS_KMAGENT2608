@@ -14,6 +14,8 @@ def test_knowledge_index_only_reindexes_changed_files(tmp_path):
     assert first["changed"] == 1
     assert second["changed"] == 0
     assert index.search("庫存預警", top_k=3)[0]["source"] == "policy.txt"
+    assert index.search("庫存預警", top_k=3)[0]["knowledge_id"].startswith("K")
+    assert len(index.search("庫存預警", top_k=3)[0]["knowledge_id"]) == 13
 
 
 def test_knowledge_index_removes_deleted_sources(tmp_path):

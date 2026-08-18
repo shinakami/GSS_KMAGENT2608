@@ -6,6 +6,27 @@ from docx import Document
 from src.bdbu_agent import chat_response
 
 
+def test_chapter_output_filters_nested_files_and_unrequested_sections():
+    polluted = """<<<FILE:wrong.pdf>>>
+[[SECTION:other]]
+must not leak
+[[SECTION:target]] Target title
+kept body
+<<<END_FILE>>>
+[[SECTION:second]]
+second body
+"""
+
+    result = chat_response._sanitize_chapter_output(polluted, ["target", "second"])
+
+    assert result == (
+        "[[SECTION:target]]\nkept body\n\n"
+        "[[SECTION:second]]\nsecond body"
+    )
+    assert "FILE" not in result
+    assert "must not leak" not in result
+
+
 def test_template_document_uses_one_model_call_and_local_word_fill(monkeypatch, tmp_path):
     template = Document()
     template.add_heading("Original heading", level=1)

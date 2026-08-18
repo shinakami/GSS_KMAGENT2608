@@ -40,6 +40,12 @@ def _cosine(left: dict[str, float], right: dict[str, float]) -> float:
     return sum(value * right.get(key, 0.0) for key, value in left.items())
 
 
+def _knowledge_id(path: str, chunk_no: int) -> str:
+    """Return a stable, human-citable ID for one indexed knowledge chunk."""
+    digest = hashlib.sha256(f"{Path(path).resolve()}\0{chunk_no}".encode("utf-8")).hexdigest()
+    return "K" + digest[:12].upper()
+
+
 class KnowledgeIndex:
     def __init__(self, database: Path):
         self.database = Path(database)
@@ -187,7 +193,13 @@ class KnowledgeIndex:
             lexical_score = fts_scores.get((path, chunk_no), 0.0)
             phrase_bonus = 0.15 if query.casefold() in text.casefold() else 0.0
             score = 0.55 * lexical_score + 0.45 * vector_score + phrase_bonus
-            scored.append((score, -row_index, {"source": source, "text": text, "score": round(score, 4)}))
+            scored.append((score, -row_index, {
+                "knowledge_id": _knowledge_id(path, chunk_no),
+                "chunk_no": chunk_no,
+                "source": source,
+                "text": text,
+                "score": round(score, 4),
+            }))
         scored.sort(reverse=True, key=lambda item: (item[0], item[1]))
         selected, total = [], 0
         for _, _, chunk in scored:

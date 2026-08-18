@@ -39,6 +39,7 @@ from src.bdbu_agent.chat_response import generate_response
 from src.bdbu_agent.task_router import route_task
 from src.bdbu_agent.chat_settings import MODE_DEFAULTS, normalize_mode_settings
 from src.bdbu_agent.knowledge_index import KnowledgeIndex
+from src.bdbu_agent.knowledge_grounding import knowledge_context
 from src.bdbu_agent.source_registry import register_sources
 from src.bdbu_agent.office_toolchain import extract_docx_section_map
 
@@ -339,6 +340,7 @@ kb_files = sorted(path for path in KB_DIR.iterdir() if path.is_file())
 task_files = []
 format_choice = "自動判斷"
 top_k = int(saved_mode_settings["top_k"])
+document_strategy = saved_mode_settings["document_strategy"]
 computer_use_enabled = False
 computer_use_max_steps = int(saved_mode_settings["computer_use_max_steps"])
 agent_tools_enabled = bool(saved_mode_settings["agent_tools_enabled"])
@@ -420,6 +422,12 @@ with st.sidebar:
         st.caption("將滑鼠移到螢幕左上角可觸發 PyAutoGUI 緊急停止；回答區也會提供停止生成按鈕。")
     if not is_chat:
         top_k = st.slider("擷取知識片段數", 3, 30, key=f"top_k_{settings_scope}")
+        document_strategy = st.selectbox(
+            "文件產製策略",
+            ["完整內容優先", "版面優先", "摘要優先"],
+            key=f"document_strategy_{settings_scope}",
+            help="完整內容優先會增頁保留全部內容；版面優先會盡量維持範本頁數；摘要優先只保留每章重點。",
+        )
     if st.button("清除本模式對話", use_container_width=True, key=f"clear_{message_key}"):
         old_job_id = st.session_state.pop(job_state_key, None)
         cancel_chat_job(old_job_id)
@@ -472,6 +480,7 @@ with st.sidebar:
             "computer_use_requested": computer_use_requested,
             "computer_use_max_steps": computer_use_max_steps,
             "top_k": top_k,
+            "document_strategy": document_strategy,
             "local_paths": local_path_text,
         },
     )
@@ -497,6 +506,29 @@ for message_index, message in enumerate(messages):
                         f"`{timestamp}` **{event.get('progress', 0)}%｜{event.get('stage', '')}**  \n"
                         f"{event.get('detail', '')}"
                     )
+        if message.get("knowledge_audit"):
+            audit = message["knowledge_audit"]
+            coverage = audit.get("coverage_ratio")
+            status_label = "通過" if audit.get("status") == "pass" else "需要檢查"
+            coverage_label = "不適用" if coverage is None else f"{float(coverage):.0%}"
+            with st.expander(f"📚 知識覆蓋報告：{status_label}｜{coverage_label}"):
+                st.write(f"已引用知識片段：{audit.get('cited_chunks', 0)} / {audit.get('available_chunks', 0)}")
+                st.write(f"有知識依據的段落：{audit.get('supported_claims', 0)}")
+                st.write(f"未附知識引用的事實段落：{audit.get('uncited_claims', 0)}")
+                if audit.get("missing_sections"):
+                    st.warning("缺少章節：" + "、".join(audit["missing_sections"]))
+                if audit.get("invalid_citations"):
+                    invalid_ids = sorted({
+                        item
+                        for detail in audit.get("details", [])
+                        for item in detail.get("missing_ids", [])
+                    })
+                    st.error(
+                        f"無效知識引用共 {audit['invalid_citations']} 段"
+                        + (("：" + "、".join(invalid_ids)) if invalid_ids else "")
+                    )
+                if audit.get("details"):
+                    st.dataframe(audit["details"], use_container_width=True, hide_index=True)
         if message.get("artifact"):
             artifact = message["artifact"]
             render_artifact_download(
@@ -615,7 +647,7 @@ def render_active_response() -> None:
         st.rerun()
     if snapshot["status"] == "failed":
         with st.chat_message("assistant"):
-            st.error(f"連線或模型回應失敗：{snapshot['error']}")
+            st.error(f"任務執行失敗：{snapshot['error']}")
             if snapshot.get("events"):
                 with st.expander("⚙️ 失敗前的工作流紀錄", expanded=True):
                     for event in snapshot["events"]:
@@ -747,8 +779,21 @@ if prompt:
         for template in template_section_maps:
             section_lines.append(f"Template: {template['name']}")
             section_lines.extend(
-                f"- [[SECTION:{item['section_id']}]] {item['title']} ({item['source']})"
+                line
                 for item in template["sections"]
+                for line in [
+                    f"- [[SECTION:{item['section_id']}]] {item['title']} ({item['source']}; permanent={item.get('permanent_id', '')})",
+                    *[
+                        "  - [[TABLE:{table_id}]] fields: {fields} [[END_TABLE]]".format(
+                            table_id=table["table_id"],
+                            fields=" | ".join(
+                                f"{field['field_id']}={field['title']}" for field in table.get("fields", [])
+                            ),
+                        )
+                        for table in item.get("tables", [])
+                        if table.get("fields")
+                    ],
+                ]
             )
         section_instruction = (
             "\nWhen producing each DOCX FILE block, place the matching "
@@ -846,7 +891,7 @@ if prompt:
                 except Exception as exc:
                     load_errors.append(f"{path}: {exc}")
         selected = KNOWLEDGE_INDEX.search(prompt, top_k=top_k)
-        knowledge_text = "\n\n".join(f"### 知識來源：{item['source']}\n{item['text']}" for item in selected)
+        knowledge_text = knowledge_context(selected)
         attachments_text = "\n\n".join(attachment_sections)
         template_names = [uploaded.name for uploaded in task_files or []]
         multi_file_instruction = ""
@@ -902,6 +947,24 @@ if prompt:
         if path.suffix.lower() == ".docx"
         and not any(uploaded.name == path.name for uploaded in task_files or [])
     ]
+    document_assets = [
+        {
+            "name": uploaded.name,
+            "data": uploaded.getvalue(),
+            "mime": mimetypes.guess_type(uploaded.name)[0] or "application/octet-stream",
+        }
+        for uploaded in task_files or []
+        if Path(uploaded.name).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+    ] + [
+        {
+            "name": path.name,
+            "data": path.read_bytes(),
+            "mime": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+        }
+        for path in valid_local_paths
+        if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+        and not any(uploaded.name == path.name for uploaded in task_files or [])
+    ]
 
     def generate_in_background(report, cancelled, register_cancel_handler):
         return generate_response(
@@ -936,6 +999,9 @@ if prompt:
                 Path(__file__).parent / ".bdbu_data" / "sources.sqlite3", message_key, items
             ),
             checkpoint_database=Path(__file__).parent / ".bdbu_data" / "document_checkpoints.sqlite3",
+            knowledge_chunks=selected if not is_chat else [],
+            document_strategy=document_strategy,
+            document_assets=document_assets,
         )
 
     def persist_background_result(assistant_message):

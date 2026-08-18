@@ -1,4 +1,5 @@
 import json
+import hashlib
 import os
 import re
 import shutil
@@ -6,9 +7,12 @@ import subprocess
 import tempfile
 import uuid
 import zipfile
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 from lxml import etree as ET
+from docx import Document
+from docx.shared import Inches
 
 from pypdf import PdfReader, PdfWriter
 
@@ -33,6 +37,7 @@ XML_CONTAINER_TAGS = {
 }
 
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+WORD_2010_NS = "http://schemas.microsoft.com/office/word/2010/wordml"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 COMPATIBILITY_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 KNOWN_WORD_PREFIXES = {
@@ -221,16 +226,25 @@ def validate_docx_package(data: bytes) -> dict:
 
 
 def audit_docx_template_fidelity(reference: bytes, output: bytes) -> dict:
-    """Prove that a template fill changed text in document.xml only."""
+    """Prove that template structure was preserved, allowing approved enrichments."""
     with zipfile.ZipFile(BytesIO(reference), "r") as before, zipfile.ZipFile(BytesIO(output), "r") as after:
         before_names = set(before.namelist())
         after_names = set(after.namelist())
-        if before_names != after_names:
-            raise ValueError("DOCX template package parts were added or removed")
+        removed_parts = sorted(before_names - after_names)
+        added_parts = sorted(after_names - before_names)
+        unexpected_added = [name for name in added_parts if not name.startswith("word/media/")]
+        if removed_parts or unexpected_added:
+            raise ValueError(
+                f"DOCX template package parts changed unexpectedly: removed={removed_parts}, added={unexpected_added}"
+            )
         changed_parts = sorted(
-            name for name in before_names if before.read(name) != after.read(name)
+            name for name in before_names & after_names if before.read(name) != after.read(name)
         )
-        unexpected = [name for name in changed_parts if name != "word/document.xml"]
+        approved_parts = {
+            "word/document.xml", "word/settings.xml", "word/_rels/document.xml.rels",
+            "[Content_Types].xml",
+        }
+        unexpected = [name for name in changed_parts if name not in approved_parts]
         if unexpected:
             raise ValueError(f"DOCX template preserve-only parts changed: {unexpected}")
         before_root = ET.fromstring(before.read("word/document.xml"))
@@ -246,10 +260,18 @@ def audit_docx_template_fidelity(reference: bytes, output: bytes) -> dict:
     for label, tag in structural_tags.items():
         before_count = sum(1 for _ in before_root.iter(tag))
         after_count = sum(1 for _ in after_root.iter(tag))
+        if label == "drawings" and after_count >= before_count:
+            structures[label] = after_count
+            continue
         if before_count != after_count:
             raise ValueError(f"DOCX template {label} changed: {before_count} -> {after_count}")
         structures[label] = before_count
-    return {"status": "preserved", "changed_parts": changed_parts, "structures": structures}
+    return {
+        "status": "preserved",
+        "changed_parts": changed_parts,
+        "added_parts": added_parts,
+        "structures": structures,
+    }
 
 
 def repair_docx_compatibility_namespaces(data: bytes) -> tuple[bytes, dict]:
@@ -286,6 +308,23 @@ def repair_docx_compatibility_namespaces(data: bytes) -> tuple[bytes, dict]:
     return repaired, {"repaired_parts": repaired_parts, "validation": validation}
 
 
+def _plain_word_text(value: str) -> str:
+    """Convert common model-authored Markdown/LaTeX inline syntax to plain Word text."""
+    text = str(value)
+    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
+    text = re.sub(r"__(.*?)__", r"\1", text)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"\\xrightarrow\s*\{([^{}]*)\}", r"—\1→", text)
+    text = re.sub(r"\\xleftarrow\s*\{([^{}]*)\}", r"←\1—", text)
+    text = re.sub(r"\\rightarrow\b", "→", text)
+    text = re.sub(r"\\leftarrow\b", "←", text)
+    text = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}", "", text)
+    text = re.sub(r"\\[A-Za-z]+\s*\{([^{}]*)\}", r"\1", text)
+    text = re.sub(r"\\[A-Za-z]+\b", "", text)
+    text = re.sub(r"\$([^$]+)\$", r"\1", text)
+    return text.replace("**", "").replace("__", "").strip()
+
+
 def _generated_content_blocks(content: str) -> list[str]:
     """Turn model-authored Markdown into blocks suitable for existing Word slots."""
     blocks: list[str] = []
@@ -293,17 +332,16 @@ def _generated_content_blocks(content: str) -> list[str]:
         line = raw_line.strip()
         if not line or line.startswith(("<<<FILE:", "<<<END_FILE>>>", "```")):
             continue
-        if re.fullmatch(r"\|?(?:\s*:?-{3,}:?\s*\|)+\s*", line):
+        if re.fullmatch(r"-{3,}", line) or re.fullmatch(r"\|?(?:\s*:?-{3,}:?\s*\|)+\s*", line):
             continue
         if line.startswith("|") and line.endswith("|"):
             cells = [cell.strip() for cell in line.strip("|").split("|")]
-            blocks.extend(cell for cell in cells if cell)
+            blocks.extend(_plain_word_text(cell) for cell in cells if cell)
             continue
         line = re.sub(r"^#{1,6}\s+", "", line)
         line = re.sub(r"^[-*+]\s+", "", line)
         line = re.sub(r"^\d+[.)]\s+", "", line)
-        line = re.sub(r"\*\*(.*?)\*\*", r"\1", line)
-        line = re.sub(r"__(.*?)__", r"\1", line)
+        line = _plain_word_text(line)
         if line:
             blocks.append(line)
     return blocks
@@ -314,19 +352,31 @@ def _generated_structured_blocks(content: str) -> list[dict]:
     current_section = ""
     explicit_section = ""
     current_explicit = False
+    in_table = False
     for raw_line in content.replace("\r\n", "\n").split("\n"):
         line = raw_line.strip()
         if not line or line.startswith(("<<<FILE:", "<<<END_FILE>>>", "```")):
             continue
+        if re.fullmatch(r"\[\[TABLE:[^\]]+\]\]", line, re.IGNORECASE):
+            in_table = True
+            continue
+        if re.fullmatch(r"\[\[END_TABLE\]\]", line, re.IGNORECASE):
+            in_table = False
+            continue
+        if re.fullmatch(r"\[\[(?:FIELD|IMAGE):[^\]]+\]\](?:\s+.*)?", line, re.IGNORECASE):
+            continue
         section_marker = re.fullmatch(r"\[\[SECTION:([^\]]+)\]\]", line, re.IGNORECASE)
         if section_marker:
+            in_table = False
             explicit_section = _normalize_slot_id(section_marker.group(1))
             current_section = explicit_section
             current_explicit = True
             continue
+        if in_table:
+            continue
         heading = re.match(r"^(#{1,6})\s+(.*)$", line)
         if heading:
-            text = re.sub(r"\*\*(.*?)\*\*", r"\1", heading.group(2)).strip()
+            text = _plain_word_text(heading.group(2))
             used_explicit_marker = bool(explicit_section)
             current_section = explicit_section or _normalize_slot_id(text)
             current_explicit = used_explicit_marker
@@ -336,20 +386,16 @@ def _generated_structured_blocks(content: str) -> list[dict]:
                 "section_id": current_section, "explicit_target": current_explicit,
             })
             continue
-        if re.fullmatch(r"\|?(?:\s*:?-{3,}:?\s*\|)+\s*", line):
+        if re.fullmatch(r"-{3,}", line) or re.fullmatch(r"\|?(?:\s*:?-{3,}:?\s*\|)+\s*", line):
             continue
         if line.startswith("|") and line.endswith("|"):
-            for cell in (cell.strip() for cell in line.strip("|").split("|")):
-                if cell:
-                    structured.append({
-                        "text": cell, "kind": "body", "level": None,
-                        "section_id": current_section, "explicit_target": current_explicit,
-                    })
+            # Tables are writable only through [[TABLE:id]] / [[FIELD:id.field]].
+            # Treating an uncontracted Markdown row as prose can overwrite a
+            # visually unrelated Word table cell.
             continue
         line = re.sub(r"^[-*+]\s+", "", line)
         line = re.sub(r"^\d+[.)]\s+", "", line)
-        line = re.sub(r"\*\*(.*?)\*\*", r"\1", line)
-        line = re.sub(r"__(.*?)__", r"\1", line)
+        line = _plain_word_text(line)
         if line:
             structured.append({
                 "text": line, "kind": "body", "level": None,
@@ -358,8 +404,296 @@ def _generated_structured_blocks(content: str) -> list[dict]:
     return structured
 
 
+def _split_markdown_row(line: str) -> list[str]:
+    return [_plain_word_text(cell.strip()) for cell in line.strip().strip("|").split("|")]
+
+
+def _generated_table_blocks(content: str) -> list[dict]:
+    """Parse explicit table and field markers emitted by the chapter protocol."""
+    tables: list[dict] = []
+    active: dict | None = None
+    for raw_line in str(content).replace("\r\n", "\n").split("\n"):
+        line = raw_line.strip()
+        table_marker = re.fullmatch(r"\[\[TABLE:([^\]]+)\]\]", line, re.IGNORECASE)
+        if table_marker:
+            if active:
+                tables.append(active)
+            active = {"table_id": _normalize_slot_id(table_marker.group(1)), "headers": [], "rows": []}
+            continue
+        if re.fullmatch(r"\[\[END_TABLE\]\]", line, re.IGNORECASE):
+            if active:
+                tables.append(active)
+                active = None
+            continue
+        field_marker = re.fullmatch(r"\[\[FIELD:([^\.\]]+)\.([^\]]+)\]\]\s*(.*)", line, re.IGNORECASE)
+        if field_marker:
+            table_id = _normalize_slot_id(field_marker.group(1))
+            field_id = _normalize_slot_id(field_marker.group(2))
+            target = next((item for item in tables if item["table_id"] == table_id), None)
+            if target is None:
+                target = {"table_id": table_id, "headers": [field_id], "rows": [{}]}
+                tables.append(target)
+            if not target["rows"]:
+                target["rows"].append({})
+            target["rows"][-1][field_id] = _plain_word_text(field_marker.group(3))
+            if field_id not in target["headers"]:
+                target["headers"].append(field_id)
+            continue
+        if active and line.startswith("|") and line.endswith("|"):
+            cells = _split_markdown_row(line)
+            if cells and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+                continue
+            if not active["headers"]:
+                active["headers"] = cells
+            else:
+                active["rows"].append(dict(zip(active["headers"], cells)))
+    if active:
+        tables.append(active)
+    return tables
+
+
 def _normalize_slot_id(value: str) -> str:
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(value).lower())
+
+
+_FIELD_ALIASES = {
+    "需求編號": "requirement_id", "需求代號": "requirement_id", "編號": "requirement_id",
+    "需求項次": "requirement_id", "模組": "module", "功能模組": "module", "類別": "module",
+    "需求說明": "description", "需求內容": "description", "說明": "description",
+    "功能代號": "function_id", "功能編號": "function_id", "功能代碼": "function_id",
+    "功能名稱": "function_name", "名稱": "function_name", "備註": "notes",
+    "需求項目": "requirement", "優先順序": "priority", "優先級": "priority",
+    "權限": "permission", "輸入": "input", "輸出": "output", "來源": "source",
+    "資料類別": "data_category", "來源系統": "source_system",
+    "預估初始筆數": "initial_volume", "預估年成長率": "annual_growth",
+}
+
+
+def _semantic_field_id(value: str, index: int = 0) -> str:
+    normalized = _normalize_slot_id(value)
+    canonical_ids = set(_FIELD_ALIASES.values())
+    canonical_match = next(
+        (field_id for field_id in canonical_ids if _normalize_slot_id(field_id) == normalized),
+        None,
+    )
+    if canonical_match:
+        return canonical_match
+    for label, field_id in sorted(_FIELD_ALIASES.items(), key=lambda item: len(item[0]), reverse=True):
+        if _normalize_slot_id(label) == normalized:
+            return field_id
+    return normalized or f"column_{index + 1}"
+
+
+def _xml_text(element: ET._Element) -> str:
+    return "".join(node.text or "" for node in element.iter(f"{{{WORD_NS}}}t")).strip()
+
+
+def _table_rows(table: ET._Element) -> list[list[ET._Element]]:
+    return [row.findall(f"{{{WORD_NS}}}tc") for row in table.findall(f"{{{WORD_NS}}}tr")]
+
+
+def _table_caption_id(table: ET._Element) -> str:
+    caption = table.find(f"{{{WORD_NS}}}tblPr/{{{WORD_NS}}}tblCaption")
+    value = "" if caption is None else caption.get(f"{{{WORD_NS}}}val", "")
+    return _normalize_slot_id(value.removeprefix("BDBU_TABLE:")) if value.startswith("BDBU_TABLE:") else ""
+
+
+def _table_schema(table: ET._Element, section_id: str, table_index: int) -> dict:
+    rows = _table_rows(table)
+    header_cells = rows[0] if rows else []
+    headers = [_xml_text(cell) for cell in header_cells]
+    signature = "|".join(_normalize_slot_id(item) for item in headers)
+    stable = _table_caption_id(table)
+    if not stable:
+        digest = hashlib.sha256(f"{section_id}|{table_index}|{signature}".encode("utf-8")).hexdigest()[:8]
+        stable = f"table_{section_id or 'document'}_{table_index + 1}_{digest}"
+    is_decorative = len(rows) == 1 and len(header_cells) == 1
+    is_form = not is_decorative and bool(rows) and (
+        any(not item for item in headers)
+        or any(len(row) != len(header_cells) for row in rows[1:])
+    )
+    fields = []
+    if is_decorative:
+        fields = []
+    elif is_form:
+        for row_index, row in enumerate(rows):
+            for cell_index in range(0, len(row) - 1, 2):
+                label = _xml_text(row[cell_index]).strip().rstrip(":：")
+                if not label:
+                    continue
+                field_id = _semantic_field_id(label, len(fields))
+                fields.append({
+                    "field_id": field_id,
+                    "title": label,
+                    "row": row_index,
+                    "column": cell_index + 1,
+                    "label_column": cell_index,
+                    "permanent_id": "F" + hashlib.sha256(
+                        f"{stable}|{row_index}|{cell_index}".encode()
+                    ).hexdigest()[:12].upper(),
+                })
+    else:
+        fields = [
+            {
+                "field_id": _semantic_field_id(header, index),
+                "title": header or f"欄位 {index + 1}",
+                "column": index,
+                "label_column": index,
+                "permanent_id": "F" + hashlib.sha256(f"{stable}|{index}".encode()).hexdigest()[:12].upper(),
+            }
+            for index, header in enumerate(headers)
+        ]
+    return {
+        "table_id": stable,
+        "section_id": section_id,
+        "title": " / ".join(item for item in headers if item)[:160] or f"表格 {table_index + 1}",
+        "headers": headers,
+        "fields": fields,
+        "layout": "decorative" if is_decorative else ("form" if is_form else "records"),
+        "rows": max(0, len(rows) - 1),
+        "permanent_id": "T" + hashlib.sha256(stable.encode()).hexdigest()[:12].upper(),
+    }
+
+
+def extract_docx_template_schema(data: bytes) -> dict:
+    """Inventory sections, tables, fields and stable IDs without changing a template."""
+    with zipfile.ZipFile(BytesIO(data), "r") as archive:
+        root = ET.fromstring(archive.read("word/document.xml"))
+        style_names = _docx_style_names(archive)
+    body = root.find(f"{{{WORD_NS}}}body")
+    sections: list[dict] = []
+    tables: list[dict] = []
+    current_section = "document"
+    table_index = 0
+    if body is not None:
+        for child in body:
+            if child.tag == f"{{{WORD_NS}}}p":
+                text = _xml_text(child)
+                style = child.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}pStyle")
+                style_id = "" if style is None else style.get(f"{{{WORD_NS}}}val", "")
+                if text and _is_heading_style(style_id, style_names):
+                    section_id, source = _paragraph_stable_locator(child, text, True)
+                    current_section = section_id or _normalize_slot_id(text)
+                    sections.append({
+                        "section_id": current_section,
+                        "title": text,
+                        "source": source or "heading",
+                        "permanent_id": "S" + hashlib.sha256(current_section.encode()).hexdigest()[:12].upper(),
+                        "tables": [],
+                    })
+            elif child.tag == f"{{{WORD_NS}}}tbl":
+                schema = _table_schema(child, current_section, table_index)
+                tables.append(schema)
+                matching = next((item for item in reversed(sections) if item["section_id"] == current_section), None)
+                if matching is not None:
+                    matching["tables"].append(schema)
+                table_index += 1
+    return {"version": 1, "sections": sections, "tables": tables}
+
+
+def _ensure_template_ids(root: ET._Element, schema: dict) -> dict:
+    """Embed Word-native persistent table captions and paragraph IDs in the output copy."""
+    changed = 0
+    body = root.find(f"{{{WORD_NS}}}body")
+    if body is None:
+        return {"sections": 0, "tables": 0, "fields": 0}
+    tables = body.findall(f"{{{WORD_NS}}}tbl")
+    for table, table_schema in zip(tables, schema.get("tables", [])):
+        properties = table.find(f"{{{WORD_NS}}}tblPr")
+        if properties is None:
+            properties = ET.Element(f"{{{WORD_NS}}}tblPr")
+            table.insert(0, properties)
+        caption = properties.find(f"{{{WORD_NS}}}tblCaption")
+        if caption is None:
+            caption = ET.SubElement(properties, f"{{{WORD_NS}}}tblCaption")
+        value = f"BDBU_TABLE:{table_schema['table_id']}"
+        if caption.get(f"{{{WORD_NS}}}val") != value:
+            caption.set(f"{{{WORD_NS}}}val", value)
+            changed += 1
+        rows = _table_rows(table)
+        for field in table_schema.get("fields", []):
+            row_index = int(field.get("row", 0))
+            column = int(field.get("label_column", field.get("column", 0)))
+            cell = rows[row_index][column] if row_index < len(rows) and column < len(rows[row_index]) else None
+            if cell is None:
+                continue
+            paragraph = cell.find(f"{{{WORD_NS}}}p")
+            if paragraph is not None and not paragraph.get(f"{{{WORD_2010_NS}}}paraId"):
+                paragraph.set(f"{{{WORD_2010_NS}}}paraId", field["permanent_id"][-8:])
+                changed += 1
+    return {
+        "sections": len(schema.get("sections", [])),
+        "tables": len(schema.get("tables", [])),
+        "fields": sum(len(item.get("fields", [])) for item in schema.get("tables", [])),
+        "changed_nodes": changed,
+    }
+
+
+def _enable_update_fields(payload: bytes) -> bytes:
+    root = ET.fromstring(payload)
+    update = root.find(f"{{{WORD_NS}}}updateFields")
+    if update is None:
+        update = ET.SubElement(root, f"{{{WORD_NS}}}updateFields")
+    update.set(f"{{{WORD_NS}}}val", "true")
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _docx_style_names(archive: zipfile.ZipFile) -> dict[str, str]:
+    """Resolve Word's internal style IDs to their human-readable names.
+
+    Localized Word documents commonly store Heading 1/2 as numeric IDs such as
+    ``1`` and ``2``.  Looking only at ``w:pStyle/@w:val`` therefore misses real
+    headings even though Word and python-docx display them correctly.
+    """
+    if "word/styles.xml" not in archive.namelist():
+        return {}
+    root = ET.fromstring(archive.read("word/styles.xml"))
+    names: dict[str, str] = {}
+    for style in root.iter(f"{{{WORD_NS}}}style"):
+        style_id = style.get(f"{{{WORD_NS}}}styleId", "")
+        name = style.find(f"{{{WORD_NS}}}name")
+        aliases = style.find(f"{{{WORD_NS}}}aliases")
+        labels = [style_id]
+        if name is not None:
+            labels.append(name.get(f"{{{WORD_NS}}}val", ""))
+        if aliases is not None:
+            labels.append(aliases.get(f"{{{WORD_NS}}}val", ""))
+        if style_id:
+            names[style_id] = " ".join(label for label in labels if label)
+    return names
+
+
+def _style_label(style_id: str, style_names: dict[str, str]) -> str:
+    return f"{style_id} {style_names.get(style_id, '')}".strip().lower().replace(" ", "")
+
+
+def _is_heading_style(style_id: str, style_names: dict[str, str]) -> bool:
+    label = _style_label(style_id, style_names)
+    return any(token in label for token in ("heading", "title", "標題"))
+
+
+def _is_toc_style(style_id: str, style_names: dict[str, str]) -> bool:
+    label = _style_label(style_id, style_names)
+    return "toc" in label or "tableofcontents" in label or "目錄" in label
+
+
+def _heading_aliases(value: str) -> set[str]:
+    """Return conservative aliases for an exact chapter-title match.
+
+    The only tolerated difference is a leading chapter number.  Fuzzy/semantic
+    matching is intentionally excluded because a wrong match can corrupt a
+    template section.
+    """
+    text = str(value).strip()
+    aliases = {_normalize_slot_id(text)}
+    without_number = re.sub(
+        r"^\s*(?:第\s*[0-9一二三四五六七八九十百千]+\s*[章節篇部]\s*|"
+        r"[0-9]+(?:\s*[.．]\s*[0-9]+)*(?:\s*[.．、):：-])?\s*)",
+        "",
+        text,
+    )
+    aliases.add(_normalize_slot_id(without_number))
+    return {alias for alias in aliases if alias}
 
 
 def _paragraph_stable_locator(paragraph: ET._Element, text: str, is_heading: bool) -> tuple[str, str]:
@@ -394,6 +728,7 @@ def extract_docx_section_map(data: bytes, max_sections: int = 250) -> list[dict]
         if "word/document.xml" not in archive.namelist():
             return []
         root = ET.fromstring(archive.read("word/document.xml"))
+        style_names = _docx_style_names(archive)
     sections: list[dict] = []
     seen: set[str] = set()
     for paragraph in root.iter(f"{{{WORD_NS}}}p"):
@@ -403,8 +738,7 @@ def extract_docx_section_map(data: bytes, max_sections: int = 250) -> list[dict]
         text = "".join(node.text or "" for node in nodes).strip()
         style = paragraph.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}pStyle")
         style_id = "" if style is None else style.get(f"{{{WORD_NS}}}val", "")
-        normalized_style = style_id.lower().replace(" ", "")
-        is_heading = "heading" in normalized_style or "title" in normalized_style or "標題" in style_id
+        is_heading = _is_heading_style(style_id, style_names)
         stable_id = _paragraph_stable_id(paragraph, text, is_heading)
         if not stable_id or stable_id in seen:
             continue
@@ -421,6 +755,13 @@ def extract_docx_section_map(data: bytes, max_sections: int = 250) -> list[dict]
         seen.add(stable_id)
         if len(sections) >= max_sections:
             break
+    schema = extract_docx_template_schema(data)
+    tables_by_section: dict[str, list[dict]] = {}
+    for table in schema.get("tables", []):
+        tables_by_section.setdefault(table.get("section_id", "document"), []).append(table)
+    for section in sections:
+        section["permanent_id"] = "S" + hashlib.sha256(section["section_id"].encode()).hexdigest()[:12].upper()
+        section["tables"] = tables_by_section.get(section["section_id"], [])
     return sections
 
 
@@ -435,10 +776,185 @@ def _set_word_text(nodes: list[ET.Element], value: str) -> int:
         nodes[0].attrib.pop(XML_SPACE, None)
     for node in nodes[1:]:
         node.text = ""
+    _remove_instruction_blue(nodes[0].getparent())
     return 1
 
 
-def apply_generated_content_to_docx(data: bytes, content: str) -> tuple[bytes, dict]:
+def _remove_instruction_blue(run: ET._Element | None) -> None:
+    if run is None or run.tag != f"{{{WORD_NS}}}r":
+        return
+    run_properties = run.find(f"{{{WORD_NS}}}rPr")
+    if run_properties is None:
+        return
+    color = run_properties.find(f"{{{WORD_NS}}}color")
+    if color is None:
+        return
+    value = color.get(f"{{{WORD_NS}}}val", "").lower()
+    if value in {"0000ff", "0000fe", "0563c1"}:
+        run_properties.remove(color)
+
+
+def _new_word_paragraph_like(prototype: ET._Element, value: str) -> ET._Element:
+    """Create a text-only paragraph while preserving the template's local style.
+
+    Drawings, fields, bookmarks and section breaks are deliberately not cloned.
+    Only paragraph properties and the first text run's run properties are reused.
+    """
+    paragraph = ET.Element(f"{{{WORD_NS}}}p")
+    paragraph_properties = prototype.find(f"{{{WORD_NS}}}pPr")
+    if paragraph_properties is not None:
+        copied_properties = deepcopy(paragraph_properties)
+        for section_properties in copied_properties.findall(f"{{{WORD_NS}}}sectPr"):
+            copied_properties.remove(section_properties)
+        paragraph.append(copied_properties)
+    run = ET.SubElement(paragraph, f"{{{WORD_NS}}}r")
+    prototype_run = next(iter(prototype.iter(f"{{{WORD_NS}}}r")), None)
+    if prototype_run is not None:
+        run_properties = prototype_run.find(f"{{{WORD_NS}}}rPr")
+        if run_properties is not None:
+            run.append(deepcopy(run_properties))
+    _remove_instruction_blue(run)
+    text_node = ET.SubElement(run, f"{{{WORD_NS}}}t")
+    text_node.text = value
+    if value[:1].isspace() or value[-1:].isspace():
+        text_node.set(XML_SPACE, "preserve")
+    return paragraph
+
+
+def _set_cell_text(cell: ET._Element, value: str) -> int:
+    paragraphs = cell.findall(f"{{{WORD_NS}}}p")
+    if not paragraphs:
+        paragraphs = [ET.SubElement(cell, f"{{{WORD_NS}}}p")]
+    nodes = [node for node in paragraphs[0].iter(f"{{{WORD_NS}}}t")]
+    if nodes:
+        changed = _set_word_text(nodes, value)
+    else:
+        run = ET.SubElement(paragraphs[0], f"{{{WORD_NS}}}r")
+        text = ET.SubElement(run, f"{{{WORD_NS}}}t")
+        text.text = value
+        changed = 1
+    for paragraph in paragraphs[1:]:
+        for node in paragraph.iter(f"{{{WORD_NS}}}t"):
+            node.text = ""
+    return changed
+
+
+def _resolve_table_schema(requested_id: str, schemas: list[dict]) -> dict | None:
+    normalized = _normalize_slot_id(requested_id)
+    exact = [item for item in schemas if _normalize_slot_id(item["table_id"]) == normalized]
+    if len(exact) == 1:
+        return exact[0]
+    section_matches = [item for item in schemas if _normalize_slot_id(item.get("section_id", "")) == normalized]
+    return section_matches[0] if len(section_matches) == 1 else None
+
+
+def _apply_generated_tables(
+    root: ET._Element,
+    schema: dict,
+    generated_tables: list[dict],
+    document_strategy: str,
+) -> dict:
+    body = root.find(f"{{{WORD_NS}}}body")
+    elements = [] if body is None else body.findall(f"{{{WORD_NS}}}tbl")
+    schemas = schema.get("tables", [])
+    audit = {
+        "requested_tables": len(generated_tables), "matched_tables": 0,
+        "written_rows": 0, "inserted_rows": 0, "written_cells": 0,
+        "unmatched_tables": [], "unmatched_fields": [], "strategy_omitted_rows": 0,
+    }
+    for generated in generated_tables:
+        target = _resolve_table_schema(generated.get("table_id", ""), schemas)
+        if target is None:
+            audit["unmatched_tables"].append(generated.get("table_id", ""))
+            continue
+        table_index = schemas.index(target)
+        if table_index >= len(elements):
+            audit["unmatched_tables"].append(generated.get("table_id", ""))
+            continue
+        table = elements[table_index]
+        row_elements = table.findall(f"{{{WORD_NS}}}tr")
+        rows = _table_rows(table)
+        if not rows:
+            audit["unmatched_tables"].append(generated.get("table_id", ""))
+            continue
+        fields = target.get("fields", [])
+        if target.get("layout") == "form":
+            incoming = next(iter(generated.get("rows", [])), {})
+            field_targets = {
+                item["field_id"]: item for item in fields
+            }
+            normalized_targets = {
+                _normalize_slot_id(item["field_id"]): item for item in fields
+            }
+            title_targets = {
+                _normalize_slot_id(item["title"]): item for item in fields
+            }
+            wrote_row = False
+            for incoming_field, value in incoming.items():
+                normalized = _normalize_slot_id(incoming_field)
+                semantic = _semantic_field_id(incoming_field)
+                field = field_targets.get(semantic) or normalized_targets.get(normalized) or title_targets.get(normalized)
+                if field is None:
+                    audit["unmatched_fields"].append({"table_id": target["table_id"], "field": incoming_field})
+                    continue
+                row_index = int(field.get("row", 0))
+                column = int(field.get("column", 0))
+                if row_index >= len(rows) or column >= len(rows[row_index]):
+                    audit["unmatched_fields"].append({"table_id": target["table_id"], "field": incoming_field})
+                    continue
+                audit["written_cells"] += _set_cell_text(rows[row_index][column], _plain_word_text(value))
+                wrote_row = True
+            if wrote_row:
+                audit["written_rows"] += 1
+            audit["matched_tables"] += 1
+            continue
+        field_columns = {item["field_id"]: item["column"] for item in fields}
+        normalized_field_columns = {
+            _normalize_slot_id(item["field_id"]): item["column"] for item in fields
+        }
+        title_columns = {_normalize_slot_id(item["title"]): item["column"] for item in fields}
+        incoming_rows = list(generated.get("rows", []))
+        data_row_elements = row_elements[1:]
+        data_rows = rows[1:]
+        if document_strategy == "摘要優先" and incoming_rows:
+            incoming_rows = incoming_rows[:max(1, len(data_rows))]
+        if document_strategy == "版面優先" and len(incoming_rows) > len(data_rows):
+            audit["strategy_omitted_rows"] += len(incoming_rows) - len(data_rows)
+            incoming_rows = incoming_rows[:len(data_rows)]
+        while len(data_rows) < len(incoming_rows) and document_strategy == "完整內容優先":
+            prototype = data_row_elements[-1] if data_row_elements else row_elements[-1]
+            cloned = deepcopy(prototype)
+            for cell in cloned.findall(f"{{{WORD_NS}}}tc"):
+                _set_cell_text(cell, "")
+            table.append(cloned)
+            data_row_elements.append(cloned)
+            data_rows.append(cloned.findall(f"{{{WORD_NS}}}tc"))
+            audit["inserted_rows"] += 1
+        for row_index, incoming in enumerate(incoming_rows):
+            if row_index >= len(data_rows):
+                break
+            cells = data_rows[row_index]
+            wrote_row = False
+            for incoming_field, value in incoming.items():
+                normalized = _normalize_slot_id(incoming_field)
+                semantic = _semantic_field_id(incoming_field)
+                column = field_columns.get(semantic, normalized_field_columns.get(normalized, title_columns.get(normalized)))
+                if column is None or column >= len(cells):
+                    audit["unmatched_fields"].append({"table_id": target["table_id"], "field": incoming_field})
+                    continue
+                audit["written_cells"] += _set_cell_text(cells[column], _plain_word_text(value))
+                wrote_row = True
+            if wrote_row:
+                audit["written_rows"] += 1
+        audit["matched_tables"] += 1
+    return audit
+
+
+def apply_generated_content_to_docx(
+    data: bytes,
+    content: str,
+    document_strategy: str = "完整內容優先",
+) -> tuple[bytes, dict]:
     """Fill an existing DOCX locally without asking a model for replacement JSON.
 
     Existing paragraphs, tables, styles, headers, footers and section settings stay
@@ -446,8 +962,11 @@ def apply_generated_content_to_docx(data: bytes, content: str) -> tuple[bytes, d
     slots in document order. This is deliberately deterministic and fast.
     """
     structured_blocks = _generated_structured_blocks(content)
-    if not structured_blocks:
+    generated_tables = _generated_table_blocks(content)
+    if not structured_blocks and not generated_tables:
         raise ValueError("模型沒有產生可寫入 Word 的內容")
+    if document_strategy not in {"完整內容優先", "版面優先", "摘要優先"}:
+        raise ValueError(f"未知的文件產製策略：{document_strategy}")
 
     source = BytesIO(data)
     output = BytesIO()
@@ -456,29 +975,36 @@ def apply_generated_content_to_docx(data: bytes, content: str) -> tuple[bytes, d
             raise ValueError("範本不是有效的 DOCX 文件")
         document_payload = zin.read("word/document.xml")
         root = ET.fromstring(document_payload)
+        style_names = _docx_style_names(zin)
+        template_schema = extract_docx_template_schema(data)
+        permanent_ids = _ensure_template_ids(root, template_schema)
+        table_audit = _apply_generated_tables(root, template_schema, generated_tables, document_strategy)
         paragraph_slots: list[dict] = []
         current_section = ""
         for paragraph in root.iter(f"{{{WORD_NS}}}p"):
+            if any(ancestor.tag == f"{{{WORD_NS}}}tbl" for ancestor in paragraph.iterancestors()):
+                continue
             if any(node.tag in {f"{{{WORD_NS}}}instrText", f"{{{WORD_NS}}}fldChar"} for node in paragraph.iter()):
                 continue
             nodes = [node for node in paragraph.iter(f"{{{WORD_NS}}}t") if node.text]
             if nodes:
                 style = paragraph.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}pStyle")
                 style_id = "" if style is None else style.get(f"{{{WORD_NS}}}val", "")
-                normalized_style = style_id.lower().replace(" ", "")
-                if normalized_style.startswith("toc"):
+                if _is_toc_style(style_id, style_names):
                     continue
-                is_heading = "heading" in normalized_style or "title" in normalized_style or "標題" in style_id
+                is_heading = _is_heading_style(style_id, style_names)
                 original_text = "".join(node.text or "" for node in nodes)
                 stable_id, locator_type = _paragraph_stable_locator(paragraph, original_text, is_heading)
                 if is_heading and stable_id:
                     current_section = stable_id
                 paragraph_slots.append({
+                    "paragraph": paragraph,
                     "nodes": nodes,
                     "kind": "heading" if is_heading else "body",
                     "slot_id": stable_id,
                     "section_id": stable_id or current_section,
                     "locator_type": locator_type,
+                    "original_text": original_text,
                 })
         if not paragraph_slots:
             raise ValueError("Word 範本中沒有可寫入的文字段落")
@@ -491,12 +1017,79 @@ def apply_generated_content_to_docx(data: bytes, content: str) -> tuple[bytes, d
         matched_stable_slots = 0
         consumed: set[int] = set()
         overflow_by_kind = {"heading": 0, "body": 0}
+        strategy_omitted_blocks = 0
         section_slots: dict[tuple[str, str], list[dict]] = {}
         for slot in paragraph_slots:
             section_id = slot.get("slot_id") if slot.get("locator_type") in {"content_control", "bookmark"} else slot.get("section_id")
             if not section_id:
                 continue
             section_slots.setdefault((section_id, slot["kind"]), []).append(slot)
+
+        # Repair omitted model markers only when an authored Markdown heading
+        # matches exactly one template heading. This remains deterministic and
+        # never falls back to sequential or fuzzy replacement.
+        alias_targets: dict[str, set[str]] = {}
+        for slot in paragraph_slots:
+            if slot["kind"] != "heading" or not slot.get("section_id"):
+                continue
+            for alias in _heading_aliases(slot.get("original_text", "")):
+                alias_targets.setdefault(alias, set()).add(slot["section_id"])
+        unique_alias_targets = {
+            alias: next(iter(targets)) for alias, targets in alias_targets.items() if len(targets) == 1
+        }
+        inferred_sections: dict[str, str] = {}
+        for item in structured_blocks:
+            if item["kind"] != "heading" or item.get("explicit_target"):
+                continue
+            targets = {
+                unique_alias_targets[alias]
+                for alias in _heading_aliases(item["text"])
+                if alias in unique_alias_targets
+            }
+            if len(targets) == 1 and item.get("section_id"):
+                inferred_sections[item["section_id"]] = next(iter(targets))
+        inferred_block_count = 0
+        for item in structured_blocks:
+            if item.get("explicit_target") or item.get("section_id") not in inferred_sections:
+                continue
+            item["section_id"] = inferred_sections[item["section_id"]]
+            item["explicit_target"] = True
+            item["target_origin"] = "exact_heading_match"
+            inferred_block_count += 1
+
+        known_section_ids = {section_id for section_id, _kind in section_slots}
+        inserted_by_kind = {"heading": 0, "body": 0}
+
+        def nearest_prototype(anchor: ET._Element, kind: str) -> ET._Element:
+            candidates = [slot for slot in paragraph_slots if slot["kind"] == kind]
+            if not candidates and kind == "body":
+                candidates = [slot for slot in paragraph_slots if slot["kind"] == "heading"]
+            if not candidates:
+                return anchor
+            try:
+                anchor_position = next(
+                    index for index, slot in enumerate(paragraph_slots)
+                    if slot["paragraph"] is anchor
+                )
+            except StopIteration:
+                anchor_position = 0
+            return min(
+                candidates,
+                key=lambda slot: abs(paragraph_slots.index(slot) - anchor_position),
+            )["paragraph"]
+
+        def insert_values_after(
+            anchor: ET._Element, prototype: ET._Element, values: list[tuple[int, str]], kind: str
+        ) -> None:
+            nonlocal matched_stable_slots
+            current_anchor = anchor
+            for index, value in values:
+                inserted = _new_word_paragraph_like(prototype, value)
+                current_anchor.addnext(inserted)
+                current_anchor = inserted
+                consumed.add(index)
+                inserted_by_kind[kind] += 1
+                matched_stable_slots += 1
 
         for section_id in dict.fromkeys(
             item.get("section_id") for item in structured_blocks
@@ -511,6 +1104,18 @@ def apply_generated_content_to_docx(data: bytes, content: str) -> tuple[bytes, d
                 slots = section_slots.get((section_id, kind), [])
                 if not slots or not values:
                     overflow_by_kind[kind] += len(values)
+                    if values and section_id in known_section_ids and document_strategy == "完整內容優先":
+                        heading_slots = section_slots.get((section_id, "heading"), [])
+                        body_slots = section_slots.get((section_id, "body"), [])
+                        anchor_slot = (body_slots or heading_slots)[-1]
+                        insert_values_after(
+                            anchor_slot["paragraph"],
+                            nearest_prototype(anchor_slot["paragraph"], kind),
+                            values,
+                            kind,
+                        )
+                    elif values:
+                        strategy_omitted_blocks += len(values)
                     continue
                 for slot, (index, value) in zip(slots, values):
                     assignments[id(slot)] = value
@@ -519,39 +1124,77 @@ def apply_generated_content_to_docx(data: bytes, content: str) -> tuple[bytes, d
                 overflow = max(0, len(values) - len(slots))
                 overflow_by_kind[kind] += overflow
                 if overflow:
-                    tail = [value for _, value in values[len(slots) - 1 :]]
-                    assignments[id(slots[-1])] = "\n\n".join(tail)
-                    consumed.update(index for index, _ in values[len(slots) :])
+                    remaining = values[len(slots):]
+                    if document_strategy == "完整內容優先":
+                        insert_values_after(
+                            slots[-1]["paragraph"],
+                            slots[-1]["paragraph"],
+                            remaining,
+                            kind,
+                        )
+                    else:
+                        existing = assignments.get(id(slots[-1]), "")
+                        merged = "；".join([existing, *(value for _index, value in remaining)]).strip("；")
+                        if document_strategy == "摘要優先" and len(merged) > 320:
+                            merged = merged[:317].rstrip() + "..."
+                        assignments[id(slots[-1])] = merged
+                        consumed.update(index for index, _value in remaining)
+                        strategy_omitted_blocks += len(remaining)
 
-        if not assignments:
+        if not assignments and not sum(inserted_by_kind.values()) and not table_audit.get("written_cells"):
             raise ValueError(
-                "Word template has no explicitly matched content control, bookmark, or [[SECTION:id]] target"
+                "Word 範本沒有可安全配對的內容控制項、書籤、[[SECTION:id]] 或唯一同名章節"
             )
 
         unmatched = [
             item for index, item in enumerate(structured_blocks)
             if item.get("explicit_target") and index not in consumed
+            and item.get("target_origin") != "exact_heading_match"
         ]
         if unmatched:
             unmatched_ids = sorted({item.get("section_id", "") for item in unmatched})
             raise ValueError(f"Word template contains no safe target for sections: {unmatched_ids}")
+        ignored_inferred_blocks = sum(
+            1 for index, item in enumerate(structured_blocks)
+            if item.get("target_origin") == "exact_heading_match" and index not in consumed
+        )
+        omitted_targeted_blocks = sum(
+            1 for index, item in enumerate(structured_blocks)
+            if item.get("explicit_target") and index not in consumed
+        )
+        omitted_targeted_blocks += len(table_audit.get("unmatched_tables", []))
+        omitted_targeted_blocks += len(table_audit.get("unmatched_fields", []))
 
         changed_nodes = 0
         for slot in paragraph_slots:
             if id(slot) not in assignments:
                 continue
             changed_nodes += _set_word_text(slot["nodes"], assignments[id(slot)])
+        changed_nodes += sum(inserted_by_kind.values())
 
         replacement_payload = ET.tostring(root, encoding="utf-8", xml_declaration=True)
         for item in zin.infolist():
             payload = replacement_payload if item.filename == "word/document.xml" else zin.read(item.filename)
+            if item.filename == "word/settings.xml":
+                payload = _enable_update_fields(payload)
             zout.writestr(item, payload)
 
     return output.getvalue(), {
         "mode": "local_structured_fill",
         "model_calls": 0,
         "template_slots": len(paragraph_slots),
-        "strategy": "explicit_stable_slots_only",
+        "strategy": "explicit_or_unique_exact_heading",
+        "document_strategy": document_strategy,
+        "inferred_heading_sections": len(inferred_sections),
+        "inferred_blocks": inferred_block_count,
+        "ignored_inferred_blocks": ignored_inferred_blocks,
+        "skipped_unwritable_blocks": 0,
+        "inserted_paragraphs": sum(inserted_by_kind.values()),
+        "inserted_by_kind": inserted_by_kind,
+        "omitted_targeted_blocks": omitted_targeted_blocks,
+        "strategy_condensed_blocks": strategy_omitted_blocks,
+        "permanent_ids": permanent_ids,
+        "table_mapping": table_audit,
         "matched_stable_slots": matched_stable_slots,
         "content_blocks": len(structured_blocks),
         "heading_blocks": len(generated_by_kind["heading"]),
@@ -562,6 +1205,125 @@ def apply_generated_content_to_docx(data: bytes, content: str) -> tuple[bytes, d
         "overflow_blocks": sum(overflow_by_kind.values()),
         "overflow_by_kind": overflow_by_kind,
         "changed_parts": ["word/document.xml"],
+    }
+
+
+IMAGE_MARKER_RE = re.compile(
+    r"^\[\[IMAGE:([^|\]]+)\|([^|\]]+)(?:\|([^\]]+))?\]\]$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def insert_document_assets(
+    data: bytes,
+    content: str,
+    assets: list[dict] | None,
+) -> tuple[bytes, str, dict]:
+    """Insert explicitly requested image assets and resolve deterministic figure refs.
+
+    Protocol: ``[[IMAGE:section_id|asset_name|caption]]`` and
+    ``[[REF:asset_name]]``. Existing document images are never removed.
+    """
+    markers = [
+        {
+            "section_id": match.group(1).strip(),
+            "asset_name": match.group(2).strip(),
+            "caption": (match.group(3) or Path(match.group(2).strip()).stem).strip(),
+        }
+        for match in IMAGE_MARKER_RE.finditer(str(content))
+    ]
+    audit = {
+        "requested": len(markers),
+        "inserted": 0,
+        "missing_assets": [],
+        "missing_sections": [],
+        "captions": [],
+        "resolved_references": 0,
+    }
+    if not markers:
+        return data, content, audit
+    asset_map = {str(item.get("name", "")).lower(): item for item in (assets or [])}
+    schema = extract_docx_template_schema(data)
+    section_titles = {
+        _normalize_slot_id(item["section_id"]): item["title"]
+        for item in schema.get("sections", [])
+    }
+    document = Document(BytesIO(data))
+    anchors: dict[str, object] = {}
+    for marker in markers:
+        section_id = _normalize_slot_id(marker["section_id"])
+        title = section_titles.get(section_id)
+        if not title:
+            audit["missing_sections"].append(marker["section_id"])
+            continue
+        anchor = anchors.get(section_id)
+        if anchor is None:
+            paragraphs = document.paragraphs
+            heading_index = next(
+                (index for index, paragraph in enumerate(paragraphs) if paragraph.text.strip() == title.strip()),
+                None,
+            )
+            if heading_index is not None:
+                anchor = paragraphs[heading_index]
+                for paragraph in paragraphs[heading_index + 1:]:
+                    if str(paragraph.style.name or "").lower().startswith("heading"):
+                        break
+                    anchor = paragraph
+        if anchor is None:
+            audit["missing_sections"].append(marker["section_id"])
+            continue
+        asset = asset_map.get(marker["asset_name"].lower())
+        if not asset or not isinstance(asset.get("data"), bytes):
+            audit["missing_assets"].append(marker["asset_name"])
+            continue
+        figure_number = audit["inserted"] + 1
+        picture_paragraph = document.add_paragraph()
+        try:
+            picture_paragraph.add_run().add_picture(BytesIO(asset["data"]), width=Inches(6.0))
+        except Exception:
+            picture_paragraph._element.getparent().remove(picture_paragraph._element)
+            audit["missing_assets"].append(marker["asset_name"])
+            continue
+        anchor._p.addnext(picture_paragraph._p)
+        caption_paragraph = document.add_paragraph()
+        caption_text = f"圖 {figure_number}　{marker['caption']}"
+        caption_paragraph.add_run(caption_text)
+        if "Caption" in [style.name for style in document.styles]:
+            caption_paragraph.style = "Caption"
+        picture_paragraph._p.addnext(caption_paragraph._p)
+        anchors[section_id] = caption_paragraph
+        marker["label"] = f"圖 {figure_number}"
+        audit["captions"].append(caption_text)
+        audit["inserted"] += 1
+    transformed = str(content)
+    for marker in markers:
+        if marker.get("label"):
+            reference_pattern = re.compile(
+                r"\[\[REF:" + re.escape(marker["asset_name"]) + r"\]\]",
+                re.IGNORECASE,
+            )
+            transformed, count = reference_pattern.subn(marker["label"], transformed)
+            audit["resolved_references"] += count
+    output = BytesIO()
+    document.save(output)
+    return output.getvalue(), transformed, audit
+
+
+def audit_document_navigation(data: bytes) -> dict:
+    """Report figures, captions, TOC/figure-list fields, and unresolved markers."""
+    with zipfile.ZipFile(BytesIO(data), "r") as archive:
+        root = ET.fromstring(archive.read("word/document.xml"))
+        settings = ET.fromstring(archive.read("word/settings.xml")) if "word/settings.xml" in archive.namelist() else None
+    texts = "\n".join(node.text or "" for node in root.iter(f"{{{WORD_NS}}}t"))
+    instructions = " ".join(node.text or "" for node in root.iter(f"{{{WORD_NS}}}instrText"))
+    update = None if settings is None else settings.find(f"{{{WORD_NS}}}updateFields")
+    return {
+        "figures": len(root.xpath(".//*[local-name()='drawing']")),
+        "captions": len(re.findall(r"(?:^|\n)圖\s*\d+", texts)),
+        "has_toc": bool(re.search(r"\bTOC\b", instructions, re.IGNORECASE)),
+        "has_table_of_figures": bool(re.search(r"\bTOC\b[^\n]*\\c", instructions, re.IGNORECASE)),
+        "update_fields_on_open": bool(update is not None and update.get(f"{{{WORD_NS}}}val", "true") != "false"),
+        "unresolved_image_markers": len(re.findall(r"\[\[(?:IMAGE|REF):", texts, re.IGNORECASE)),
     }
 
 
@@ -602,24 +1364,17 @@ def render_preview(data: bytes, filename: str) -> dict:
         source.write_bytes(data)
         pdf_path = source if suffix == ".pdf" else None
         if suffix != ".pdf":
-            soffice = _find_tool("soffice", [
-                "C:/Program Files/LibreOffice/program/soffice.exe",
-                "C:/Program Files (x86)/LibreOffice/program/soffice.exe",
-                "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-            ]) or shutil.which("libreoffice")
-            if not soffice:
-                result["message"] = "找不到 LibreOffice，已完成結構檢查但無法進行視覺渲染。"
+            if suffix != ".docx":
+                result["message"] = f"不支援 {suffix} 的視覺渲染"
                 return result
-            profile = temp / f"lo_profile_{uuid.uuid4().hex}"
-            completed = subprocess.run(
-                _tool_command(soffice, ["--headless", f"-env:UserInstallation={profile.as_uri()}", "--convert-to", "pdf", "--outdir", str(temp), str(source)]),
-                capture_output=True, text=True, timeout=120,
-            )
-            candidate = temp / f"{source.stem}.pdf"
-            if completed.returncode != 0 or not candidate.exists():
-                result["message"] = "LibreOffice 轉檔失敗：" + (completed.stderr or completed.stdout)
+            try:
+                pdf_data, conversion = convert_docx_to_pdf(data, filename, prefer_word=True)
+            except Exception as exc:
+                result["message"] = f"Office 轉檔失敗：{exc}"
                 return result
-            pdf_path = candidate
+            pdf_path = temp / f"{source.stem}.pdf"
+            pdf_path.write_bytes(pdf_data)
+            result["engine"] = conversion.get("engine")
         result["pdf"] = pdf_path.read_bytes()
         qa_issues = []
         try:
@@ -629,6 +1384,7 @@ def render_preview(data: bytes, filename: str) -> dict:
                 "Markdown bold markers": r"\*\*",
                 "Markdown code fences": r"```",
                 "LaTeX command text": r"\\(?:rightarrow|leftarrow|begin|end)\b",
+                "other LaTeX command text": r"\\[A-Za-z]+(?:\s*\{)?",
                 "section markers": r"\[\[SECTION:[^\]]+\]\]",
             }
             joined_text = "\n".join(extracted_pages)
@@ -689,7 +1445,11 @@ def convert_docx_to_pdf(data: bytes, filename: str, prefer_word: bool = True) ->
                     "try {\n"
                     "  $word = New-Object -ComObject Word.Application\n"
                     "  $word.Visible = $false\n  $word.DisplayAlerts = 0\n"
-                    "  $doc = $word.Documents.Open($InputDocx, $false, $true)\n"
+                    "  $doc = $word.Documents.Open($InputDocx, $false, $false)\n"
+                    "  $doc.Fields.Update() | Out-Null\n"
+                    "  foreach ($toc in $doc.TablesOfContents) { $toc.Update() }\n"
+                    "  foreach ($tof in $doc.TablesOfFigures) { $tof.Update() }\n"
+                    "  $doc.Save()\n"
                     "  $doc.ExportAsFixedFormat($OutputPdf, 17)\n"
                     "} finally {\n"
                     "  if ($doc -ne $null) { $doc.Close($false) }\n"
