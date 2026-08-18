@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 _TYPE_KEY = "__bdbu_type__"
 _store_locks: dict[str, threading.RLock] = {}
 _store_locks_guard = threading.Lock()
+_GENERAL_CHAT_ID = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _path_lock(path: Path) -> threading.RLock:
@@ -67,6 +69,42 @@ def save_conversation(store_dir: Path, conversation_id: str, messages: list[dict
     path = store_dir / f"{conversation_id}.json"
     _write_json_atomic(path, messages)
     return path
+
+
+def delete_conversation(store_dir: Path, conversation_id: str) -> bool:
+    """Delete exactly one locally persisted conversation."""
+    path = store_dir / f"{conversation_id}.json"
+    with _path_lock(path):
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+
+
+def normalize_general_chat_index(value: Any) -> list[dict]:
+    """Return safe, unique general-chat index entries from persisted state."""
+    if not isinstance(value, list):
+        return []
+    normalized = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        conversation_id = item.get("id")
+        if not isinstance(conversation_id, str) or not _GENERAL_CHAT_ID.fullmatch(conversation_id):
+            continue
+        if conversation_id in seen:
+            continue
+        title = item.get("title")
+        if not isinstance(title, str) or not title.strip():
+            title = "新對話"
+        entry = {"id": conversation_id, "title": title.strip()[:80]}
+        if isinstance(item.get("updated_at"), str):
+            entry["updated_at"] = item["updated_at"]
+        normalized.append(entry)
+        seen.add(conversation_id)
+    return normalized
 
 
 def append_job_result(

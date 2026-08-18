@@ -3,8 +3,10 @@ from src.bdbu_agent.conversation_store import (
     append_job_result,
     load_conversation,
     load_state,
+    normalize_general_chat_index,
     save_conversation,
     save_state,
+    delete_conversation,
 )
 
 
@@ -59,3 +61,25 @@ def test_background_result_is_not_appended_after_user_message_was_removed(tmp_pa
 
     assert appended is False
     assert load_conversation(tmp_path, "chat") == []
+
+
+def test_delete_conversation_removes_only_selected_chat(tmp_path):
+    save_conversation(tmp_path, "chat_a", [{"role": "user", "content": "A"}])
+    save_conversation(tmp_path, "chat_b", [{"role": "user", "content": "B"}])
+
+    assert delete_conversation(tmp_path, "chat_a") is True
+    assert load_conversation(tmp_path, "chat_a") == []
+    assert load_conversation(tmp_path, "chat_b")[0]["content"] == "B"
+
+
+def test_general_chat_index_ignores_invalid_and_duplicate_entries():
+    chat_id = "a" * 32
+    result = normalize_general_chat_index([
+        None,
+        {},
+        {"id": "../outside", "title": "unsafe"},
+        {"id": chat_id, "title": "  "},
+        {"id": chat_id, "title": "duplicate"},
+    ])
+
+    assert result == [{"id": chat_id, "title": "新對話"}]

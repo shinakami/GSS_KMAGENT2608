@@ -2,6 +2,7 @@ import base64
 import mimetypes
 import os
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
@@ -15,7 +16,16 @@ from src.bdbu_agent.web_search import search_web, sources_as_context
 from src.bdbu_agent.workspace_tools import run_powershell
 from src.bdbu_agent.llm_client import behavior_instruction
 from src.bdbu_agent.model_keepalive import start_keepalive
-from src.bdbu_agent.conversation_store import append_job_result, as_model_messages, load_conversation, save_conversation
+from src.bdbu_agent.conversation_store import (
+    append_job_result,
+    as_model_messages,
+    delete_conversation,
+    load_conversation,
+    load_state,
+    normalize_general_chat_index,
+    save_conversation,
+    save_state,
+)
 from src.bdbu_agent.chat_jobs import cancel_chat_job, forget_chat_job, get_chat_job, start_chat_job
 from src.bdbu_agent.chat_response import generate_response
 
@@ -49,7 +59,26 @@ def discover_models(base_url: str, api_key: str) -> list[str]:
         return []
 
 if not st.session_state.get("conversations_loaded"):
-    st.session_state.chat_messages = load_conversation(CONVERSATION_DIR, "chat_messages")
+    chat_index = normalize_general_chat_index(
+        load_state(CONVERSATION_DIR, "general_chat_index", [])
+    )
+    if not chat_index:
+        legacy_messages = load_conversation(CONVERSATION_DIR, "chat_messages")
+        first_user = next((item.get("prompt", item.get("content", "")) for item in legacy_messages if item.get("role") == "user"), "")
+        legacy_id = uuid.uuid4().hex
+        chat_index = [{
+            "id": legacy_id,
+            "title": first_user.strip().replace("\n", " ")[:28] or "新對話",
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }]
+        save_conversation(CONVERSATION_DIR, f"general_chat_{legacy_id}", legacy_messages)
+        save_state(CONVERSATION_DIR, "general_chat_index", chat_index)
+    valid_ids = [item["id"] for item in chat_index]
+    active_chat_id = load_state(CONVERSATION_DIR, "active_general_chat")
+    if active_chat_id not in valid_ids:
+        active_chat_id = valid_ids[0]
+    st.session_state.general_chat_index = chat_index
+    st.session_state.active_general_chat_id = active_chat_id
     st.session_state.knowledge_messages = load_conversation(CONVERSATION_DIR, "knowledge_messages")
     st.session_state.conversations_loaded = True
 if "uploader_version" not in st.session_state:
@@ -111,7 +140,103 @@ if mode == "🛠️ Agent 工作台":
     st.stop()
 
 is_chat = mode == "💬 一般聊天"
-message_key = "chat_messages" if is_chat else "knowledge_messages"
+
+
+def create_general_chat() -> None:
+    conversation_id = uuid.uuid4().hex
+    index = st.session_state.general_chat_index
+    index.insert(0, {
+        "id": conversation_id,
+        "title": "新對話",
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    })
+    st.session_state.active_general_chat_id = conversation_id
+    st.session_state[f"general_chat_{conversation_id}"] = []
+    save_conversation(CONVERSATION_DIR, f"general_chat_{conversation_id}", [])
+    save_state(CONVERSATION_DIR, "general_chat_index", index)
+    save_state(CONVERSATION_DIR, "active_general_chat", conversation_id)
+
+
+def delete_current_general_chat() -> None:
+    conversation_id = st.session_state.active_general_chat_id
+    conversation_key = f"general_chat_{conversation_id}"
+    job_key = f"active_job_{conversation_key}"
+    job_id = st.session_state.pop(job_key, None)
+    cancel_chat_job(job_id)
+    forget_chat_job(job_id)
+    delete_conversation(CONVERSATION_DIR, conversation_key)
+    st.session_state.pop(conversation_key, None)
+    remaining = [item for item in st.session_state.general_chat_index if item.get("id") != conversation_id]
+    st.session_state.general_chat_index = remaining
+    if not remaining:
+        create_general_chat()
+        return
+    st.session_state.active_general_chat_id = remaining[0]["id"]
+    save_state(CONVERSATION_DIR, "general_chat_index", remaining)
+    save_state(CONVERSATION_DIR, "active_general_chat", remaining[0]["id"])
+
+
+if is_chat:
+    with st.sidebar:
+        st.subheader("聊天紀錄")
+        st.button("＋ 新增聊天", on_click=create_general_chat, use_container_width=True, type="primary")
+        chat_ids = [item["id"] for item in st.session_state.general_chat_index]
+        titles = {item["id"]: item.get("title", "未命名對話") for item in st.session_state.general_chat_index}
+        if st.session_state.active_general_chat_id not in chat_ids:
+            st.session_state.active_general_chat_id = chat_ids[0]
+        selector_signature = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            repr([(item, titles.get(item, "")) for item in chat_ids]),
+        ).hex[:12]
+        selected_chat_id = st.selectbox(
+            "選擇聊天",
+            chat_ids,
+            index=chat_ids.index(st.session_state.active_general_chat_id),
+            format_func=lambda item: titles.get(item, "未命名對話"),
+            key=f"general_chat_selector_{selector_signature}",
+        )
+        if selected_chat_id != st.session_state.active_general_chat_id:
+            st.session_state.active_general_chat_id = selected_chat_id
+            save_state(CONVERSATION_DIR, "active_general_chat", selected_chat_id)
+            st.rerun()
+        current_chat_id = st.session_state.active_general_chat_id
+        with st.expander("✏️ 編輯聊天標題"):
+            with st.form(f"rename_chat_{current_chat_id}"):
+                renamed_title = st.text_input(
+                    "聊天標題",
+                    value=titles.get(current_chat_id, "新對話"),
+                    max_chars=80,
+                    key=f"rename_title_{current_chat_id}",
+                )
+                rename_submitted = st.form_submit_button("儲存標題", use_container_width=True)
+                if rename_submitted:
+                    clean_title = renamed_title.strip()
+                    if not clean_title:
+                        st.warning("聊天標題不能是空白。")
+                    else:
+                        for item in st.session_state.general_chat_index:
+                            if item.get("id") == current_chat_id:
+                                item["title"] = clean_title
+                                item["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                                break
+                        save_state(
+                            CONVERSATION_DIR,
+                            "general_chat_index",
+                            st.session_state.general_chat_index,
+                        )
+                        st.rerun()
+        st.button(
+            "🗑️ 刪除目前聊天",
+            on_click=delete_current_general_chat,
+            use_container_width=True,
+            help="永久刪除目前聊天及其中保存的產出檔案。",
+        )
+        st.divider()
+    message_key = f"general_chat_{st.session_state.active_general_chat_id}"
+    if message_key not in st.session_state:
+        st.session_state[message_key] = load_conversation(CONVERSATION_DIR, message_key)
+else:
+    message_key = "knowledge_messages"
 job_state_key = f"active_job_{message_key}"
 active_job_id = st.session_state.get(job_state_key)
 active_job = get_chat_job(active_job_id)
@@ -317,6 +442,19 @@ if prompt:
         display_prompt += "\n\n本機附件：" + "、".join(path.name for path in valid_local_paths)
     messages.append({"role": "user", "content": display_prompt, "prompt": prompt, "id": len(messages)})
     save_conversation(CONVERSATION_DIR, message_key, messages)
+    if is_chat:
+        conversation_id = st.session_state.active_general_chat_id
+        current_item = next(
+            item for item in st.session_state.general_chat_index if item.get("id") == conversation_id
+        )
+        if current_item.get("title") in {None, "", "新對話"}:
+            current_item["title"] = prompt.strip().replace("\n", " ")[:28] or "新對話"
+        current_item["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        st.session_state.general_chat_index = [
+            current_item,
+            *(item for item in st.session_state.general_chat_index if item.get("id") != conversation_id),
+        ]
+        save_state(CONVERSATION_DIR, "general_chat_index", st.session_state.general_chat_index)
     with st.chat_message("user"):
         st.markdown(display_prompt)
 
