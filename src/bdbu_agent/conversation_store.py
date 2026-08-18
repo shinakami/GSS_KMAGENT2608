@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,66 @@ _TYPE_KEY = "__bdbu_type__"
 _store_locks: dict[str, threading.RLock] = {}
 _store_locks_guard = threading.Lock()
 _GENERAL_CHAT_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _safe_component(value: str) -> str:
+    return re.sub(r"[^\w.()\-\u4e00-\u9fff]", "_", Path(value).name)[:120] or "artifact"
+
+
+def _externalize_artifacts(store_dir: Path, conversation_id: str, messages: list[dict]) -> list[dict]:
+    artifact_root = store_dir.parent / "artifacts" / _safe_component(conversation_id)
+    referenced: set[Path] = set()
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, dict):
+            data = value.get("data")
+            copied = {
+                key: walk(item)
+                for key, item in value.items()
+                if not (key == "data" and isinstance(data, bytes))
+            }
+            if isinstance(data, bytes):
+                digest = hashlib.sha256(data).hexdigest()
+                filename = _safe_component(str(value.get("name", "artifact.bin")))
+                artifact_root.mkdir(parents=True, exist_ok=True)
+                target = artifact_root / f"{digest[:16]}_{filename}"
+                if not target.exists():
+                    temporary = target.with_suffix(target.suffix + ".tmp")
+                    temporary.write_bytes(data)
+                    temporary.replace(target)
+                relative = target.relative_to(store_dir.parent)
+                copied.update({"artifact_path": relative.as_posix(), "sha256": digest, "size": len(data)})
+                referenced.add(target.resolve())
+            elif isinstance(value.get("artifact_path"), str):
+                copied["artifact_path"] = value["artifact_path"]
+                target = (store_dir.parent / value["artifact_path"]).resolve()
+                if target.is_relative_to(store_dir.parent.resolve()):
+                    referenced.add(target)
+            return copied
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        return value
+
+    serialized = walk(messages)
+    if artifact_root.exists():
+        for path in artifact_root.iterdir():
+            if path.is_file() and path.resolve() not in referenced:
+                path.unlink()
+    return serialized
+
+
+def _hydrate_artifacts(store_dir: Path, value: Any) -> Any:
+    if isinstance(value, dict):
+        hydrated = {key: _hydrate_artifacts(store_dir, item) for key, item in value.items()}
+        relative = value.get("artifact_path")
+        if isinstance(relative, str):
+            target = (store_dir.parent / relative).resolve()
+            if target.is_relative_to(store_dir.parent.resolve()) and target.is_file():
+                hydrated["data"] = target.read_bytes()
+        return hydrated
+    if isinstance(value, list):
+        return [_hydrate_artifacts(store_dir, item) for item in value]
+    return value
 
 
 def _path_lock(path: Path) -> threading.RLock:
@@ -51,12 +113,32 @@ def _decode(value: Any) -> Any:
     return value
 
 
-def load_conversation(store_dir: Path, conversation_id: str) -> list[dict]:
+def load_artifact_bytes(store_dir: Path, artifact: dict) -> bytes:
+    """Read one persisted artifact only when the caller explicitly requests it."""
+    if isinstance(artifact.get("data"), bytes):
+        return artifact["data"]
+    relative = artifact.get("artifact_path")
+    if not isinstance(relative, str):
+        raise FileNotFoundError("artifact has no persisted path")
+    root = store_dir.parent.resolve()
+    target = (store_dir.parent / relative).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise FileNotFoundError("artifact path is unavailable")
+    data = target.read_bytes()
+    expected = artifact.get("sha256")
+    if expected and hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("artifact checksum mismatch")
+    return data
+
+
+def load_conversation(store_dir: Path, conversation_id: str, *, hydrate_artifacts: bool = False) -> list[dict]:
     """Load one conversation, returning an empty list when absent or invalid."""
     path = store_dir / f"{conversation_id}.json"
     with _path_lock(path):
         try:
             data = _decode(json.loads(path.read_text(encoding="utf-8")))
+            if hydrate_artifacts:
+                data = _hydrate_artifacts(store_dir, data)
         except (OSError, ValueError, TypeError):
             return []
     if not isinstance(data, list):
@@ -65,9 +147,9 @@ def load_conversation(store_dir: Path, conversation_id: str) -> list[dict]:
 
 
 def save_conversation(store_dir: Path, conversation_id: str, messages: list[dict]) -> Path:
-    """Atomically save a conversation, including generated artifact bytes."""
+    """Atomically save metadata while keeping generated files outside JSON."""
     path = store_dir / f"{conversation_id}.json"
-    _write_json_atomic(path, messages)
+    _write_json_atomic(path, _externalize_artifacts(store_dir, conversation_id, messages))
     return path
 
 
@@ -77,6 +159,7 @@ def delete_conversation(store_dir: Path, conversation_id: str) -> bool:
     with _path_lock(path):
         try:
             path.unlink()
+            shutil.rmtree(store_dir.parent / "artifacts" / _safe_component(conversation_id), ignore_errors=True)
             return True
         except FileNotFoundError:
             return False
@@ -124,7 +207,7 @@ def append_job_result(
             return False
         assistant_message["job_id"] = job_id
         messages.append(assistant_message)
-        _write_json_atomic(path, messages)
+        _write_json_atomic(path, _externalize_artifacts(store_dir, conversation_id, messages))
         return True
 
 

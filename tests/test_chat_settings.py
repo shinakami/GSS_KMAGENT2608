@@ -1,0 +1,31 @@
+from src.bdbu_agent.chat_settings import normalize_mode_settings
+
+
+def test_general_and_knowledge_defaults_are_independent():
+    models = ["gemma-4-31b"]
+    general = normalize_mode_settings("general_chat", {}, models, models[0])
+    knowledge = normalize_mode_settings("knowledge_content", {}, models, models[0])
+    assert general["temperature"] == 0.7
+    assert knowledge["temperature"] == 0.3
+    general["system_prompt"] = "changed"
+    assert knowledge["system_prompt"] != "changed"
+
+
+def test_invalid_persisted_values_are_normalized():
+    result = normalize_mode_settings(
+        "knowledge_content",
+        {"model": "missing", "temperature": 9, "agent_max_rounds": 99, "top_k": 1},
+        ["model-a"],
+        "model-a",
+    )
+    assert result["model"] == "model-a"
+    assert result["temperature"] == 2.0
+    assert result["agent_max_rounds"] == 12
+    assert result["top_k"] == 3
+
+
+def test_blank_system_prompt_is_repaired_to_mode_default():
+    result = normalize_mode_settings(
+        "general_chat", {"system_prompt": "   "}, ["model-a"], "model-a"
+    )
+    assert result["system_prompt"].startswith("你是 BDBU")

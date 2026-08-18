@@ -1,3 +1,5 @@
+"""Keep only the currently selected model warm with one shared worker."""
+
 import threading
 import time
 
@@ -8,39 +10,68 @@ from .llm_client import create_completion
 
 _instances: dict[str, dict] = {}
 _lock = threading.Lock()
+_wake = threading.Event()
+_active: dict | None = None
+_worker_started = False
 
 
-def start_keepalive(base_url: str, api_key: str, model: str, interval_seconds: int = 240) -> dict:
+def start_keepalive(base_url: str, api_key: str, model: str, interval_seconds: int = 600) -> dict:
+    global _active, _worker_started
     key = f"{base_url}|{model}"
     with _lock:
-        if key in _instances:
-            return _instances[key]
-        state = {"status": "warming", "last_latency": None, "last_error": "", "last_success": None}
-        _instances[key] = state
+        state = _instances.setdefault(
+            key,
+            {"status": "warming", "last_latency": None, "last_error": "", "last_success": None},
+        )
+        changed = not _active or _active.get("key") != key
+        _active = {
+            "key": key,
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": model,
+            "interval_seconds": max(120, int(interval_seconds)),
+        }
+        should_start = not _worker_started
+        if should_start:
+            _worker_started = True
 
-    def worker():
-        client = OpenAI(base_url=base_url, api_key=api_key, timeout=150, max_retries=0)
+    def worker() -> None:
         while True:
+            with _lock:
+                config = dict(_active or {})
+                current_state = _instances.get(config.get("key"))
+            if not config or current_state is None:
+                _wake.wait(60)
+                _wake.clear()
+                continue
+            client = OpenAI(
+                base_url=config["base_url"], api_key=config["api_key"], timeout=120, max_retries=0
+            )
             started = time.perf_counter()
             try:
                 response = create_completion(
                     client,
                     "低",
-                    model=model,
+                    model=config["model"],
                     messages=[{"role": "user", "content": "只回答 OK"}],
                     temperature=0.0,
                     stream=False,
                 )
                 _ = response.choices[0].message.content
-                state.update(
+                current_state.update(
                     status="ready",
                     last_latency=round(time.perf_counter() - started, 2),
                     last_error="",
                     last_success=time.time(),
                 )
             except Exception as exc:
-                state.update(status="error", last_error=str(exc), last_latency=None)
-            time.sleep(interval_seconds)
+                current_state.update(status="error", last_error=str(exc), last_latency=None)
+            _wake.wait(config["interval_seconds"])
+            _wake.clear()
 
-    threading.Thread(target=worker, name="bdbu-model-keepalive", daemon=True).start()
+    if should_start:
+        threading.Thread(target=worker, name="bdbu-model-keepalive", daemon=True).start()
+    elif changed:
+        state.update(status="warming", last_error="")
+        _wake.set()
     return state

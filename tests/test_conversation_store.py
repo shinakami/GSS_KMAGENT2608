@@ -1,6 +1,9 @@
+import json
+
 from src.bdbu_agent.conversation_store import (
     as_model_messages,
     append_job_result,
+    load_artifact_bytes,
     load_conversation,
     load_state,
     normalize_general_chat_index,
@@ -23,13 +26,25 @@ def test_conversation_round_trip_preserves_artifact_bytes(tmp_path):
 
     save_conversation(tmp_path, "general_chat", messages)
 
-    assert load_conversation(tmp_path, "general_chat") == messages
+    loaded = load_conversation(tmp_path, "general_chat")
+    assert "data" not in loaded[1]["artifact"]
+    assert load_artifact_bytes(tmp_path, loaded[1]["artifact"]) == b"PK\x03\x04"
+    assert loaded[1]["artifact"]["size"] == 4
+    serialized = json.loads((tmp_path / "general_chat.json").read_text(encoding="utf-8"))
+    assert "data" not in serialized[1]["artifact"]
+    assert serialized[1]["artifact"]["artifact_path"].startswith("artifacts/")
 
 
 def test_invalid_conversation_returns_empty_list(tmp_path):
     (tmp_path / "general_chat.json").write_text("not-json", encoding="utf-8")
 
     assert load_conversation(tmp_path, "general_chat") == []
+
+
+def test_non_binary_data_field_is_not_removed(tmp_path):
+    messages = [{"role": "assistant", "content": "ok", "metadata": {"data": "keep-me"}}]
+    save_conversation(tmp_path, "chat", messages)
+    assert load_conversation(tmp_path, "chat")[0]["metadata"]["data"] == "keep-me"
 
 
 def test_model_messages_exclude_ui_only_metadata():

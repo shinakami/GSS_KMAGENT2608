@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import threading
+import json
+import sqlite3
+import time
+from datetime import datetime
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -13,31 +18,144 @@ class ChatJobCancelled(Exception):
 
 @dataclass
 class ChatJob:
-    status: str = "running"
+    status: str = "queued"
     partial_text: str = ""
     result: dict | None = None
     error: str | None = None
+    stage: str = "準備工作"
+    progress: int = 0
+    detail: str = "正在建立背景任務"
+    events: list[dict] = field(default_factory=list)
+    live_output: str = ""
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     cancel_handler: Callable[[], None] | None = field(default=None, repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    last_persisted: float = field(default=0.0, repr=False)
+    queue_key: str = field(default="default", repr=False)
+    approval_request: dict | None = None
+    approval_decision: bool | None = field(default=None, repr=False)
+    approval_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    on_complete: Callable[[dict], None] | None = field(default=None, repr=False)
 
 
 _jobs: dict[str, ChatJob] = {}
 _jobs_lock = threading.Lock()
+_store_path: Path | None = None
+
+
+def configure_job_store(path: Path) -> None:
+    """Enable durable job progress and close jobs abandoned by a prior process."""
+    global _store_path
+    resolved = Path(path).resolve()
+    if _store_path == resolved:
+        return
+    _store_path = resolved
+    _store_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(_store_path) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS jobs (
+                job_id TEXT PRIMARY KEY, status TEXT NOT NULL, stage TEXT NOT NULL,
+                progress INTEGER NOT NULL, detail TEXT NOT NULL, partial_text TEXT NOT NULL,
+                live_output TEXT NOT NULL, error TEXT, events_json TEXT NOT NULL,
+                queue_key TEXT NOT NULL, updated_at TEXT NOT NULL
+            )"""
+        )
+        connection.execute(
+            """UPDATE jobs SET status='failed', stage='執行中斷',
+               detail='應用程式已重新啟動，原背景任務無法繼續',
+               error='應用程式重新啟動造成任務中斷', updated_at=?
+               WHERE status IN ('queued','running','awaiting_approval','cancelling')""",
+            (datetime.now().isoformat(timespec="seconds"),),
+        )
+
+
+def _persist_job(job_id: str, job: ChatJob, queue_key: str, *, force: bool = False) -> None:
+    if _store_path is None:
+        return
+    now = time.monotonic()
+    if not force and now - job.last_persisted < 0.5:
+        return
+    job.last_persisted = now
+    with sqlite3.connect(_store_path, timeout=10) as connection:
+        connection.execute(
+            """INSERT INTO jobs(job_id,status,stage,progress,detail,partial_text,live_output,error,
+               events_json,queue_key,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(job_id) DO UPDATE SET status=excluded.status,stage=excluded.stage,
+               progress=excluded.progress,detail=excluded.detail,partial_text=excluded.partial_text,
+               live_output=excluded.live_output,error=excluded.error,events_json=excluded.events_json,
+               queue_key=excluded.queue_key,updated_at=excluded.updated_at""",
+            (
+                job_id, job.status, job.stage, job.progress, job.detail,
+                job.partial_text[-100000:], job.live_output, job.error,
+                json.dumps(job.events, ensure_ascii=False), queue_key,
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+
+
+def _load_persisted_job(job_id: str) -> dict[str, Any] | None:
+    if _store_path is None or not _store_path.exists():
+        return None
+    with sqlite3.connect(_store_path) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        events = json.loads(row["events_json"])
+    except (TypeError, ValueError):
+        events = []
+    return {
+        "status": row["status"], "partial_text": row["partial_text"], "result": None,
+        "error": row["error"], "stage": row["stage"], "progress": row["progress"],
+        "detail": row["detail"], "events": events, "live_output": row["live_output"],
+    }
 
 
 def start_chat_job(
     job_id: str,
     generate: Callable[[Callable[[str], None], Callable[[], bool], Callable[[Callable[[], None]], None]], dict],
     on_complete: Callable[[dict], None],
+    *,
+    queue_key: str = "default",
 ) -> ChatJob:
-    job = ChatJob()
+    job = ChatJob(queue_key=queue_key, on_complete=on_complete)
     with _jobs_lock:
         _jobs[job_id] = job
+    _persist_job(job_id, job, queue_key, force=True)
 
-    def report(text: str) -> None:
+    def report(
+        text: str = "",
+        *,
+        stage: str | None = None,
+        progress: int | None = None,
+        detail: str | None = None,
+        kind: str = "output",
+    ) -> None:
         with job.lock:
-            job.partial_text += text
+            if text:
+                job.partial_text += text
+                if kind == "output":
+                    job.live_output = (job.live_output + text)[-20000:]
+            if stage is not None:
+                job.stage = stage
+            if progress is not None:
+                job.progress = max(job.progress, min(99, max(0, int(progress))))
+            if detail is not None:
+                job.detail = detail
+            if stage is not None or detail is not None:
+                event = {
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                    "stage": stage or job.stage,
+                    "progress": job.progress,
+                    "detail": detail or "",
+                    "kind": kind,
+                }
+                if not job.events or any(event.get(key) != job.events[-1].get(key) for key in ("stage", "progress", "detail")):
+                    job.events.append(event)
+                    job.events = job.events[-120:]
+            _persist_job(job_id, job, queue_key)
 
     def register_cancel_handler(handler: Callable[[], None]) -> None:
         call_now = False
@@ -49,34 +167,83 @@ def start_chat_job(
 
     def run() -> None:
         try:
+            with job.lock:
+                if job.status == "cancelled":
+                    return
+                if job.cancel_event.is_set():
+                    raise ChatJobCancelled()
+                job.status = "running"
+                job.stage = "模型佇列已取得執行權"
+                job.detail = "開始執行背景任務"
+                _persist_job(job_id, job, queue_key, force=True)
             result = generate(report, job.cancel_event.is_set, register_cancel_handler)
+            with job.lock:
+                job.stage = "已完成"
+                job.progress = 100
+                job.detail = "回答與交付物已完成"
+                job.events.append({
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                    "stage": job.stage,
+                    "progress": 100,
+                    "detail": job.detail,
+                    "kind": "success",
+                })
+                workflow = {"stage": job.stage, "progress": 100, "events": list(job.events)}
+            result.setdefault("workflow", workflow)
             on_complete(result)
             with job.lock:
                 job.result = result
                 job.status = "complete"
+                _persist_job(job_id, job, queue_key, force=True)
         except ChatJobCancelled:
             with job.lock:
                 partial_text = job.partial_text.strip()
+                job.stage = "已停止"
+                job.detail = "使用者已中斷目前工作流"
+                job.events.append({
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                    "stage": job.stage,
+                    "progress": job.progress,
+                    "detail": job.detail,
+                    "kind": "warning",
+                })
+                workflow = {"stage": job.stage, "progress": job.progress, "events": list(job.events)}
             result = {
                 "role": "assistant",
                 "content": (partial_text + "\n\n（已停止生成）") if partial_text else "（已停止生成）",
                 "stopped": True,
+                "workflow": workflow,
             }
             try:
                 on_complete(result)
                 with job.lock:
                     job.result = result
                     job.status = "cancelled"
+                    _persist_job(job_id, job, queue_key, force=True)
             except Exception as exc:
                 with job.lock:
                     job.error = str(exc)
                     job.status = "failed"
+                    _persist_job(job_id, job, queue_key, force=True)
         except Exception as exc:
             with job.lock:
                 job.error = str(exc)
+                job.stage = "執行失敗"
+                job.detail = str(exc)
+                job.events.append({
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                    "stage": job.stage,
+                    "progress": job.progress,
+                    "detail": job.detail,
+                    "kind": "error",
+                })
                 job.status = "failed"
+                _persist_job(job_id, job, queue_key, force=True)
 
-    threading.Thread(target=run, name=f"bdbu-chat-{job_id[:8]}", daemon=True).start()
+    # Workflows run independently. Model calls themselves are serialized by
+    # llm_client, so web I/O, approvals and document rendering never occupy the
+    # scarce model-service slot.
+    threading.Thread(target=run, name=f"bdbu-chat-job-{job_id[:8]}", daemon=True).start()
     return job
 
 
@@ -86,14 +253,35 @@ def get_chat_job(job_id: str | None) -> dict[str, Any] | None:
     with _jobs_lock:
         job = _jobs.get(job_id)
     if job is None:
-        return None
+        return _load_persisted_job(job_id)
     with job.lock:
         return {
             "status": job.status,
             "partial_text": job.partial_text,
             "result": job.result,
             "error": job.error,
+            "stage": job.stage,
+            "progress": job.progress,
+            "detail": job.detail,
+            "events": list(job.events),
+            "live_output": job.live_output,
+            "approval_request": dict(job.approval_request) if job.approval_request else None,
         }
+
+
+def emit_progress(
+    reporter: Callable,
+    stage: str,
+    progress: int,
+    detail: str,
+    *,
+    kind: str = "info",
+) -> None:
+    """Send structured progress while remaining compatible with simple test reporters."""
+    try:
+        reporter("", stage=stage, progress=progress, detail=detail, kind=kind)
+    except TypeError:
+        reporter(f"\n{stage}：{detail}\n")
 
 
 def forget_chat_job(job_id: str | None) -> None:
@@ -111,15 +299,86 @@ def cancel_chat_job(job_id: str | None) -> bool:
         job = _jobs.get(job_id)
     if job is None:
         return False
+    queued_result = None
+    callback = None
+    handler = None
     with job.lock:
-        if job.status not in {"running", "cancelling"}:
+        if job.status not in {"queued", "running", "awaiting_approval", "cancelling"}:
             return False
-        job.status = "cancelling"
-        job.cancel_event.set()
-        handler = job.cancel_handler
+        if job.status == "queued":
+            job.cancel_event.set()
+            job.status = "cancelled"
+            job.stage = "已取消排隊"
+            job.detail = "任務尚未執行，已立即從邏輯佇列取消"
+            workflow = {"stage": job.stage, "progress": job.progress, "events": list(job.events)}
+            queued_result = {"role": "assistant", "content": "（已取消排隊）", "stopped": True, "workflow": workflow}
+            job.result = queued_result
+            callback = job.on_complete
+            _persist_job(job_id, job, job.queue_key, force=True)
+        else:
+            job.status = "cancelling"
+            job.cancel_event.set()
+            handler = job.cancel_handler
+            job.approval_event.set()
+            _persist_job(job_id, job, job.queue_key, force=True)
+    if queued_result is not None:
+        if callback:
+            try:
+                callback(queued_result)
+            except Exception as exc:
+                with job.lock:
+                    job.error = str(exc)
+                    job.status = "failed"
+                    _persist_job(job_id, job, job.queue_key, force=True)
+                return False
+        return True
     if handler:
         try:
             handler()
         except Exception:
             pass
+    return True
+
+
+def wait_for_job_approval(job_id: str, request: dict[str, Any]) -> bool:
+    """Pause one background job until the user approves or rejects an action."""
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+    if job is None:
+        raise RuntimeError("找不到需要核准的背景任務")
+    with job.lock:
+        job.approval_request = dict(request)
+        job.approval_decision = None
+        job.approval_event.clear()
+        job.status = "awaiting_approval"
+        job.stage = "等待操作核准"
+        job.detail = str(request.get("summary") or request.get("action") or "請確認本機操作")
+        _persist_job(job_id, job, job.queue_key, force=True)
+    while not job.approval_event.wait(0.25):
+        if job.cancel_event.is_set():
+            raise ChatJobCancelled()
+    with job.lock:
+        if job.cancel_event.is_set():
+            raise ChatJobCancelled()
+        approved = bool(job.approval_decision)
+        job.approval_request = None
+        job.status = "running"
+        job.stage = "已處理操作核准"
+        job.detail = "使用者已允許操作" if approved else "使用者已拒絕操作"
+        _persist_job(job_id, job, job.queue_key, force=True)
+        return approved
+
+
+def resolve_job_approval(job_id: str | None, approved: bool) -> bool:
+    if not job_id:
+        return False
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+    if job is None:
+        return False
+    with job.lock:
+        if job.status != "awaiting_approval" or not job.approval_request:
+            return False
+        job.approval_decision = bool(approved)
+        job.approval_event.set()
     return True

@@ -1,0 +1,58 @@
+"""Independent, persistent settings for general chat and knowledge production."""
+
+from __future__ import annotations
+
+
+MODE_DEFAULTS = {
+    "general_chat": {
+        "system_prompt": "你是 BDBU 的專業、親切且可靠的 AI 助理。請使用繁體中文回答。",
+        "temperature": 0.7,
+        "response_speed": "平衡",
+        "reasoning_level": "中",
+        "web_enabled": False,
+        "agent_tools_enabled": True,
+        "agent_max_rounds": 6,
+        "computer_use_requested": False,
+        "computer_use_max_steps": 8,
+        "top_k": 12,
+        "local_paths": "",
+    },
+    "knowledge_content": {
+        "system_prompt": "你是專業的知識庫內容助理。必須優先依據提供的知識庫與附件回答；不可捏造來源中沒有的事實。若資料不足，請明確說明。使用繁體中文，並依使用者指定的格式產出。",
+        "temperature": 0.3,
+        "response_speed": "平衡",
+        "reasoning_level": "中",
+        "web_enabled": False,
+        "agent_tools_enabled": True,
+        "agent_max_rounds": 6,
+        "computer_use_requested": False,
+        "computer_use_max_steps": 8,
+        "top_k": 12,
+        "local_paths": "",
+    },
+}
+
+
+def normalize_mode_settings(scope: str, value: object, available_models: list[str], default_model: str) -> dict:
+    if scope not in MODE_DEFAULTS:
+        raise ValueError(f"未知的聊天設定範圍：{scope}")
+    settings = dict(MODE_DEFAULTS[scope])
+    if isinstance(value, dict):
+        for key in settings:
+            if key in value:
+                settings[key] = value[key]
+        if isinstance(value.get("model"), str):
+            settings["model"] = value["model"]
+    selected_model = settings.get("model", default_model)
+    settings["model"] = selected_model if selected_model in available_models else default_model
+    if not isinstance(settings.get("system_prompt"), str) or not settings["system_prompt"].strip():
+        settings["system_prompt"] = MODE_DEFAULTS[scope]["system_prompt"]
+    settings["temperature"] = max(0.0, min(2.0, float(settings["temperature"])))
+    settings["agent_max_rounds"] = max(1, min(12, int(settings["agent_max_rounds"])))
+    settings["computer_use_max_steps"] = max(1, min(30, int(settings["computer_use_max_steps"])))
+    settings["top_k"] = max(3, min(30, int(settings["top_k"])))
+    if settings["response_speed"] not in {"快速", "平衡", "完整"}:
+        settings["response_speed"] = "平衡"
+    if settings["reasoning_level"] not in {"低", "中", "高"}:
+        settings["reasoning_level"] = "中"
+    return settings

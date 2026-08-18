@@ -1,6 +1,15 @@
 import threading
 
-from src.bdbu_agent.chat_jobs import ChatJobCancelled, cancel_chat_job, forget_chat_job, get_chat_job, start_chat_job
+from src.bdbu_agent.chat_jobs import (
+    ChatJobCancelled,
+    cancel_chat_job,
+    configure_job_store,
+    forget_chat_job,
+    get_chat_job,
+    resolve_job_approval,
+    start_chat_job,
+    wait_for_job_approval,
+)
 
 
 def test_background_job_continues_independently_of_page_run():
@@ -56,4 +65,124 @@ def test_background_job_can_be_cancelled_and_preserves_partial_answer():
 
     assert snapshot["status"] == "cancelled"
     assert saved[0]["content"] == "已產生內容\n\n（已停止生成）"
+    assert saved[0]["workflow"]["stage"] == "已停止"
     forget_chat_job("cancel-job")
+
+
+def test_background_job_exposes_structured_progress_and_persists_workflow():
+    reached_stage = threading.Event()
+    release = threading.Event()
+    saved = []
+
+    def generate(report, cancelled, register_cancel_handler):
+        report("預覽內容", stage="模型生成內容", progress=40, detail="正在生成回答", kind="output")
+        reached_stage.set()
+        assert release.wait(timeout=2)
+        return {"role": "assistant", "content": "完成"}
+
+    start_chat_job("progress-job", generate, saved.append)
+    assert reached_stage.wait(timeout=2)
+    snapshot = get_chat_job("progress-job")
+    assert snapshot["stage"] == "模型生成內容"
+    assert snapshot["progress"] == 40
+    assert snapshot["live_output"] == "預覽內容"
+    assert snapshot["events"][0]["detail"] == "正在生成回答"
+
+    release.set()
+    for _ in range(200):
+        snapshot = get_chat_job("progress-job")
+        if snapshot["status"] == "complete":
+            break
+        threading.Event().wait(0.005)
+    assert saved[0]["workflow"]["progress"] == 100
+    assert saved[0]["workflow"]["events"][-1]["stage"] == "已完成"
+    forget_chat_job("progress-job")
+
+
+def test_non_model_workflows_do_not_block_each_other():
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+
+    def first(report, cancelled, register_cancel_handler):
+        first_started.set()
+        assert release_first.wait(timeout=2)
+        return {"role": "assistant", "content": "first"}
+
+    def second(report, cancelled, register_cancel_handler):
+        second_started.set()
+        return {"role": "assistant", "content": "second"}
+
+    start_chat_job("queue-first", first, lambda result: None, queue_key="same-model")
+    start_chat_job("queue-second", second, lambda result: None, queue_key="same-model")
+    assert first_started.wait(timeout=2)
+    assert second_started.wait(timeout=2)
+    release_first.set()
+    forget_chat_job("queue-first")
+    forget_chat_job("queue-second")
+
+
+def test_job_progress_is_available_from_sqlite_after_memory_forget(tmp_path):
+    configure_job_store(tmp_path / "jobs.sqlite3")
+    complete = threading.Event()
+    start_chat_job(
+        "durable-job",
+        lambda report, cancelled, register_cancel_handler: {"role": "assistant", "content": "done"},
+        lambda result: complete.set(),
+        queue_key="durable-model",
+    )
+    assert complete.wait(timeout=2)
+    for _ in range(100):
+        if get_chat_job("durable-job")["status"] == "complete":
+            break
+        threading.Event().wait(0.01)
+    forget_chat_job("durable-job")
+    assert get_chat_job("durable-job")["status"] == "complete"
+
+
+def test_job_waits_for_explicit_action_approval():
+    waiting = threading.Event()
+    finished = threading.Event()
+
+    def generate(report, cancelled, register_cancel_handler):
+        waiting.set()
+        approved = wait_for_job_approval(
+            "approval-job", {"action": "run_python", "summary": "execute test"}
+        )
+        return {"role": "assistant", "content": str(approved)}
+
+    start_chat_job("approval-job", generate, lambda result: finished.set(), queue_key="approval-model")
+    assert waiting.wait(timeout=2)
+    for _ in range(100):
+        if get_chat_job("approval-job")["status"] == "awaiting_approval":
+            break
+        threading.Event().wait(0.01)
+    assert get_chat_job("approval-job")["approval_request"]["action"] == "run_python"
+    assert resolve_job_approval("approval-job", True) is True
+    assert finished.wait(timeout=2)
+    forget_chat_job("approval-job")
+
+
+def test_job_can_be_cancelled_while_waiting_for_approval():
+    waiting = threading.Event()
+    finished = threading.Event()
+
+    def generate(report, cancelled, register_cancel_handler):
+        waiting.set()
+        wait_for_job_approval("approval-cancel-job", {"action": "computer_use"})
+        return {"role": "assistant", "content": "unexpected"}
+
+    start_chat_job(
+        "approval-cancel-job", generate, lambda result: finished.set(),
+        queue_key="approval-cancel-model",
+    )
+    assert waiting.wait(timeout=2)
+    for _ in range(100):
+        if get_chat_job("approval-cancel-job")["status"] == "awaiting_approval":
+            break
+        threading.Event().wait(0.01)
+
+    assert cancel_chat_job("approval-cancel-job") is True
+    assert finished.wait(timeout=2)
+    assert get_chat_job("approval-cancel-job")["status"] == "cancelled"
+    forget_chat_job("approval-cancel-job")
