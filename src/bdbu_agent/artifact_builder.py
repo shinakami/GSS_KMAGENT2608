@@ -85,7 +85,50 @@ def wants_artifact(prompt: str) -> bool:
 def _plain(text: str) -> str:
     text = re.sub(r"```[a-zA-Z0-9_-]*\n?", "", text).replace("```", "")
     text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
-    return text
+    return _normalize_office_text(text)
+
+
+def _normalize_office_text(text: str) -> str:
+    """Convert common model-authored LaTeX to readable Office text."""
+    value = str(text)
+    value = re.sub(r"\\xrightarrow\s*\{([^{}]*)\}", r"—\1→", value)
+    value = re.sub(r"\\xleftarrow\s*\{([^{}]*)\}", r"←\1—", value)
+    value = re.sub(r"\\rightarrow\b", "→", value)
+    value = re.sub(r"\\leftarrow\b", "←", value)
+    value = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}", "", value)
+    value = re.sub(r"\\(?:text|mathrm|mathbf|mathit|operatorname)\s*\{([^{}]*)\}", r"\1", value)
+    value = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"\1/\2", value)
+    value = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", value)
+    symbols = {
+        "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "theta": "θ",
+        "lambda": "λ", "mu": "μ", "pi": "π", "sigma": "σ", "phi": "φ", "omega": "ω",
+        "times": "×", "div": "÷", "leq": "≤", "geq": "≥", "neq": "≠",
+        "pm": "±", "infty": "∞", "approx": "≈", "item": "•",
+    }
+    for command, replacement in symbols.items():
+        value = re.sub(r"\\" + command + r"\b", replacement, value)
+    value = re.sub(r"\\[A-Za-z]+\s*\{([^{}]*)\}", r"\1", value)
+    value = re.sub(r"\$([^$]+)\$", r"\1", value)
+    return value.strip()
+
+
+def _add_inline_runs(paragraph, text: str) -> None:
+    """Convert Markdown emphasis/code into actual Word runs."""
+    value = _normalize_office_text(text)
+    token_pattern = re.compile(r"(\*\*.+?\*\*|__.+?__|`[^`]*`)")
+    cursor = 0
+    for match in token_pattern.finditer(value):
+        if match.start() > cursor:
+            paragraph.add_run(value[cursor:match.start()])
+        token = match.group(0)
+        run = paragraph.add_run(token[2:-2] if token.startswith(("**", "__")) else token[1:-1])
+        if token.startswith(("**", "__")):
+            run.bold = True
+        cursor = match.end()
+    if cursor < len(value):
+        paragraph.add_run(value[cursor:])
+    for run in paragraph.runs:
+        run.text = run.text.replace("**", "").replace("__", "").replace("`", "")
 
 
 def _font_path() -> str | None:
@@ -101,17 +144,23 @@ def _docx(text: str) -> bytes:
     doc = Document()
     for line in text.splitlines():
         if line.startswith("### "):
-            doc.add_heading(line[4:], level=3)
+            paragraph = doc.add_heading(level=3)
+            _add_inline_runs(paragraph, line[4:])
         elif line.startswith("## "):
-            doc.add_heading(line[3:], level=2)
+            paragraph = doc.add_heading(level=2)
+            _add_inline_runs(paragraph, line[3:])
         elif line.startswith("# "):
-            doc.add_heading(line[2:], level=1)
+            paragraph = doc.add_heading(level=1)
+            _add_inline_runs(paragraph, line[2:])
         elif line.startswith(("- ", "* ")):
-            doc.add_paragraph(line[2:], style="List Bullet")
+            paragraph = doc.add_paragraph(style="List Bullet")
+            _add_inline_runs(paragraph, line[2:])
         elif re.match(r"^\d+\. ", line):
-            doc.add_paragraph(re.sub(r"^\d+\. ", "", line), style="List Number")
+            paragraph = doc.add_paragraph(style="List Number")
+            _add_inline_runs(paragraph, re.sub(r"^\d+\. ", "", line))
         else:
-            doc.add_paragraph(line)
+            paragraph = doc.add_paragraph()
+            _add_inline_runs(paragraph, line)
     output = BytesIO()
     doc.save(output)
     return output.getvalue()

@@ -477,6 +477,7 @@ def generate_response(
                 "status": qa_result.get("status"),
                 "message": qa_result.get("message"),
                 "pages": len(qa_result.get("images", [])),
+                "warnings": qa_result.get("warnings", []),
             }
             if qa_result.get("status") != "rendered":
                 raise ValueError(f"Word 渲染 QA 未通過：{qa_result.get('message', '未知錯誤')}")
@@ -505,6 +506,7 @@ def generate_response(
                     "status": pdf_qa.get("status"),
                     "message": pdf_qa.get("message"),
                     "pages": len(pdf_qa.get("images", [])),
+                    "warnings": pdf_qa.get("warnings", []),
                 }
                 if pdf_qa.get("status") != "rendered":
                     raise ValueError(f"PDF render QA failed: {pdf_qa.get('message')}")
@@ -534,6 +536,7 @@ def generate_response(
                     "status": qa_result.get("status"),
                     "message": qa_result.get("message"),
                     "pages": len(qa_result.get("images", [])),
+                    "warnings": qa_result.get("warnings", []),
                 },
             }
             if qa_result.get("status") != "rendered":

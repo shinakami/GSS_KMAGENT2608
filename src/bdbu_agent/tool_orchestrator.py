@@ -263,6 +263,7 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
             template_audit["docx_qa"] = {
                 "status": docx_qa["status"], "message": docx_qa["message"],
                 "pages": len(docx_qa.get("images", [])),
+                "warnings": docx_qa.get("warnings", []),
             }
             if docx_qa["status"] != "rendered":
                 raise ValueError(f"Template DOCX render QA failed: {docx_qa['message']}")
@@ -298,7 +299,12 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
             if Path(final_name).suffix.lower() == ".docx":
                 validate_docx_package(data)
             qa_result = render_preview(data, final_name)
-            qa = {"status": qa_result["status"], "message": qa_result["message"], "pages": len(qa_result.get("images", []))}
+            qa = {
+                "status": qa_result["status"],
+                "message": qa_result["message"],
+                "pages": len(qa_result.get("images", [])),
+                "warnings": qa_result.get("warnings", []),
+            }
             artifact["qa"] = qa
             if qa_result["status"] != "rendered":
                 raise ValueError(f"Artifact render QA failed: {qa_result['message']}")

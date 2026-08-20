@@ -1355,6 +1355,32 @@ def extract_template_text(data: bytes, filename: str, max_chars: int = 100000) -
     return "\n\n".join(parts)[:max_chars]
 
 
+def _render_text_diagnostics(extracted_pages: list[str]) -> tuple[list[str], list[str]]:
+    """Separate content-hygiene warnings from render-blocking defects."""
+    warnings: list[str] = []
+    issues: list[str] = []
+    joined_text = "\n".join(extracted_pages)
+    warning_patterns = {
+        "unresolved Markdown bold markers": r"\*\*",
+        "unresolved Markdown code fences": r"```",
+        "unresolved LaTeX command text": (
+            r"\\(?:rightarrow|leftarrow|xrightarrow|xleftarrow|begin|end|frac|sqrt|"
+            r"text|mathrm|mathbf|mathit|operatorname)(?:\b|\s*\{)"
+        ),
+        # Require a brace for unknown commands so C:\Users\BDBU and UNC paths
+        # are not misclassified as LaTeX.
+        "unresolved other LaTeX command text": r"\\[A-Za-z]+\s*\{",
+        "unresolved section markers": r"\[\[SECTION:[^\]]+\]\]",
+    }
+    for label, pattern in warning_patterns.items():
+        if re.search(pattern, joined_text, re.IGNORECASE):
+            warnings.append(label)
+    blank_pages = [index + 1 for index, text in enumerate(extracted_pages) if len(text.strip()) < 5]
+    if len(blank_pages) > max(1, len(extracted_pages) // 10):
+        issues.append(f"excess blank pages: {blank_pages}")
+    return warnings, issues
+
+
 def render_preview(data: bytes, filename: str) -> dict:
     suffix = Path(filename).suffix.lower()
     result = {"status": "not_available", "message": "未找到可用的渲染工具", "images": [], "pdf": None}
@@ -1377,23 +1403,11 @@ def render_preview(data: bytes, filename: str) -> dict:
             result["engine"] = conversion.get("engine")
         result["pdf"] = pdf_path.read_bytes()
         qa_issues = []
+        qa_warnings = []
         try:
             rendered_reader = PdfReader(BytesIO(result["pdf"]))
             extracted_pages = [page.extract_text() or "" for page in rendered_reader.pages]
-            unresolved_patterns = {
-                "Markdown bold markers": r"\*\*",
-                "Markdown code fences": r"```",
-                "LaTeX command text": r"\\(?:rightarrow|leftarrow|begin|end)\b",
-                "other LaTeX command text": r"\\[A-Za-z]+(?:\s*\{)?",
-                "section markers": r"\[\[SECTION:[^\]]+\]\]",
-            }
-            joined_text = "\n".join(extracted_pages)
-            for label, pattern in unresolved_patterns.items():
-                if re.search(pattern, joined_text, re.IGNORECASE):
-                    qa_issues.append(f"unresolved {label}")
-            blank_pages = [index + 1 for index, text in enumerate(extracted_pages) if len(text.strip()) < 5]
-            if len(blank_pages) > max(1, len(extracted_pages) // 10):
-                qa_issues.append(f"excess blank pages: {blank_pages}")
+            qa_warnings, qa_issues = _render_text_diagnostics(extracted_pages)
         except Exception as exc:
             qa_issues.append(f"PDF text QA failed: {exc}")
         pdftoppm = _find_tool("pdftoppm.exe", [
@@ -1414,7 +1428,13 @@ def render_preview(data: bytes, filename: str) -> dict:
                     issues=qa_issues,
                 )
             else:
-                result.update(status="rendered", message=f"已渲染 {len(images)} 頁供視覺檢查。", images=images)
+                warning_text = ("；內容警告：" + "、".join(qa_warnings)) if qa_warnings else ""
+                result.update(
+                    status="rendered",
+                    message=f"已渲染 {len(images)} 頁供視覺檢查。{warning_text}",
+                    images=images,
+                    warnings=qa_warnings,
+                )
         else:
             result.update(status="pdf_only", message="PDF 已產生，但頁面 PNG 渲染失敗：" + (completed.stderr or completed.stdout))
     return result
