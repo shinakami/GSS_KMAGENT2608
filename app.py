@@ -92,7 +92,7 @@ def render_artifact_download(artifact: dict, key: str) -> None:
         f"⬇️ 下載 {artifact['name']}", data=data, file_name=artifact["name"],
         mime=artifact.get("mime", "application/octet-stream"), key=f"download_{key}",
     )
-    audit = artifact.get("template_audit") or {}
+    audit = artifact.get("template_audit") or artifact
     warnings = audit.get("warnings") or []
     completeness = audit.get("pdf_delivery_completeness") or audit.get("delivery_completeness")
     if completeness and completeness.get("status") != "pass":
@@ -571,6 +571,7 @@ for message_index, message in enumerate(messages):
                         st.session_state[f"pending_edit_{message_key}"] = edited_prompt.strip()
                         st.session_state[f"retry_paths_{message_key}"] = message.get("task_input_paths", [])
                         st.session_state[f"retry_roles_{message_key}"] = message.get("task_input_roles", {})
+                        st.session_state[f"retry_role_modes_{message_key}"] = message.get("task_input_role_modes", {})
                         st.rerun()
                     else:
                         st.warning("訊息內容不能是空白。")
@@ -645,6 +646,7 @@ def render_active_response() -> None:
                     st.session_state[f"pending_edit_{message_key}"] = failed_user.get("prompt", failed_user["content"])
                     st.session_state[f"retry_paths_{message_key}"] = failed_user.get("task_input_paths", [])
                     st.session_state[f"retry_roles_{message_key}"] = failed_user.get("task_input_roles", {})
+                    st.session_state[f"retry_role_modes_{message_key}"] = failed_user.get("task_input_role_modes", {})
                 forget_chat_job(job_id)
                 st.session_state.pop(job_state_key, None)
                 st.rerun()
@@ -692,6 +694,7 @@ submitted_prompt = st.chat_input(placeholder, disabled=bool(get_chat_job(st.sess
 prompt = pending_edit_prompt if pending_edit_prompt is not None else submitted_prompt
 if prompt:
     retry_role_map = st.session_state.pop(f"retry_roles_{message_key}", {})
+    retry_role_mode_map = st.session_state.pop(f"retry_role_modes_{message_key}", {})
     display_prompt = prompt
     if task_files:
         display_prompt += "\n\n附件：" + "、".join(file.name for file in task_files)
@@ -719,19 +722,31 @@ if prompt:
     )
     effective_agent_rounds = min(agent_max_rounds, task_route["recommended_rounds"])
     def resolve_attachment_role(name: str, *, key: str = "", persisted_path: str = "") -> str:
-        selected = attachment_role_choices.get(key) or retry_role_map.get(persisted_path) or "自動判斷"
+        selected = attachment_role_choices.get(key) or retry_role_mode_map.get(persisted_path)
+        if not selected:
+            # Old conversations persisted only the resolved role.  Re-evaluate
+            # legacy "reference" entries so newly improved intent detection is
+            # also effective when the user presses Retry.
+            legacy_role = retry_role_map.get(persisted_path)
+            selected = legacy_role if legacy_role in {"template", "source"} else "自動判斷"
         return resolve_role_choice(
             name, selected=selected, task_type=task_route["task_type"], prompt=prompt
         )
 
     persisted_task_inputs = []
     task_input_roles = {}
+    task_input_role_modes = {}
     for uploaded in task_files or []:
         try:
             saved_path = str(save_uploaded_file(uploaded, TASK_INPUT_DIR))
             persisted_task_inputs.append(saved_path)
             task_input_roles[saved_path] = resolve_attachment_role(
                 uploaded.name, key=f"upload:{uploaded.name}", persisted_path=saved_path
+            )
+            task_input_role_modes[saved_path] = (
+                attachment_role_choices.get(f"upload:{uploaded.name}")
+                or retry_role_mode_map.get(saved_path)
+                or "自動判斷"
             )
         except Exception:
             pass
@@ -744,10 +759,16 @@ if prompt:
             task_input_roles[path_key] = resolve_attachment_role(
                 path.name, key=f"path:{path.resolve()}", persisted_path=path_key
             )
+            task_input_role_modes[path_key] = (
+                attachment_role_choices.get(f"path:{path.resolve()}")
+                or retry_role_mode_map.get(path_key)
+                or "自動判斷"
+            )
     messages.append({
         "role": "user", "content": display_prompt, "prompt": prompt, "id": len(messages),
         "task_input_paths": list(dict.fromkeys(persisted_task_inputs)),
         "task_input_roles": task_input_roles,
+        "task_input_role_modes": task_input_role_modes,
     })
     save_conversation(CONVERSATION_DIR, message_key, messages)
     if is_chat:

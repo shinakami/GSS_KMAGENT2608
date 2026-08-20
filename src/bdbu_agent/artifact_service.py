@@ -401,6 +401,7 @@ class ArtifactService:
         else:
             emit_progress(self.report, "建立交付檔案", 78, f"正在建立 {request.name or request.format_label}")
             prepared_content = delivery_content(request.content)
+            structured_suffixes = {".docx", ".pdf", ".pptx", ".xlsx"}
             data, generated_name, mime = build_artifact(
                 prepared_content,
                 request.format_label,
@@ -409,19 +410,41 @@ class ArtifactService:
             name = request.name if Path(request.name).suffix else generated_name
             artifact = {"name": name, "data": data, "mime": mime}
             suffix = Path(name).suffix.lower()
+            document = (
+                request.document_ir or parse_document_ir(prepared_content)
+                if suffix in structured_suffixes
+                else None
+            )
             if suffix == ".docx":
                 artifact["package_validation"] = validate_docx_package(data)
-            if suffix in {".docx", ".pdf", ".pptx", ".xlsx"}:
+            if suffix in structured_suffixes:
                 artifact["qa"] = self._qa(data, name)
-            if suffix in {".docx", ".pdf", ".pptx", ".xlsx"}:
-                artifact["delivery_completeness"] = audit_delivery_completeness(
-                    prepared_content, extract_text_from_bytes(name, data)
+            if suffix in structured_suffixes and document is not None:
+                artifact["document_ir_validation"] = validate_document_ir(document)
+                artifact["delivery_completeness"] = audit_document_ir_completeness(
+                    document, extract_text_from_bytes(name, data)
                 )
                 if artifact["delivery_completeness"]["status"] != "pass":
-                    raise ValueError(
-                        f"{suffix[1:].upper()} 內容完整性檢查失敗："
-                        f"有 {artifact['delivery_completeness']['missing_units']} 個內容單位未寫入"
-                    )
+                    artifact.setdefault("warnings", []).append({
+                        "code": "document_content_needs_repair",
+                        "severity": "recoverable",
+                        "message": (
+                            f"{suffix[1:].upper()} 有 "
+                            f"{artifact['delivery_completeness']['missing_units']} 個內容單位需要檢查"
+                        ),
+                        "details": artifact["delivery_completeness"]["missing_preview"],
+                    })
+                artifact["quality_gate"] = {
+                    "status": "warning" if artifact.get("warnings") else "pass",
+                    "hard_checks": {
+                        "package": (artifact.get("package_validation") or {}).get("status", "not_applicable"),
+                        "render": artifact["qa"].get("status"),
+                    },
+                    "recoverable_checks": {
+                        "content": artifact["delivery_completeness"]["status"],
+                    },
+                    "candidate_preserved": True,
+                }
         if self.workspace is not None:
             artifact["saved_to"] = str(save_bytes(self.workspace, f"outputs/{artifact['name']}", artifact["data"]))
         return artifact

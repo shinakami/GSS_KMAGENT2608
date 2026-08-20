@@ -183,6 +183,10 @@ def _pdf(text: str) -> bytes:
     title = ParagraphStyle("CJKTitle", parent=styles["Heading1"], fontName=font_name, fontSize=18, leading=24)
     story = []
     for line in _plain(text).splitlines():
+        # Some Windows CJK TTC fonts display these mathematical glyphs but map
+        # them to NUL during PDF extraction. ASCII preserves both rendering and
+        # machine-verifiable content.
+        line = line.replace("≥", ">=").replace("≤", "<=").replace("≠", "!=")
         escaped = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         story.append(Paragraph(escaped or "&nbsp;", title if len(story) == 0 else body))
         story.append(Spacer(1, 5))
@@ -211,7 +215,7 @@ def _xlsx(text: str) -> bytes:
     ws.title = "產出資料"
     rows = _rows(text)
     for row in rows:
-        ws.append(row)
+        ws.append([normalize_document_text(str(cell)) for cell in row])
     table_lines = {line.strip() for line in text.splitlines() if "|" in line}
     narrative = [line.strip() for line in text.splitlines() if line.strip() and line.strip() not in table_lines]
     if table_lines and narrative:
@@ -234,7 +238,8 @@ def _pptx(text: str) -> bytes:
         lines = [re.sub(r"^#+\s*", "", line).strip() for line in section.splitlines() if line.strip()]
         if not lines:
             continue
-        title, body = lines[0], lines[1:]
+        title = normalize_document_text(lines[0])
+        body = [normalize_document_text(line) for line in lines[1:]]
         chunks = [body[index:index + 10] for index in range(0, len(body), 10)] or [[]]
         expanded.extend((title if index == 0 else f"{title}（續 {index + 1}）", chunk) for index, chunk in enumerate(chunks))
     if len(expanded) > 200:

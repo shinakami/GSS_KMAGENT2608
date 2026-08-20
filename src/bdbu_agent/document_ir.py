@@ -70,6 +70,11 @@ def normalize_document_text(value: str, *, strip_markdown: bool = True) -> str:
 
 def canonical_document_text(value: str) -> str:
     text = normalize_document_text(value)
+    # PDF fonts/extractors may serialize comparison symbols as their ASCII
+    # equivalents.  Treat both representations as the same semantic content.
+    text = text.replace("大於等於", "≥").replace(">=", "≥")
+    text = text.replace("小於等於", "≤").replace("<=", "≤")
+    text = text.replace("不等於", "≠").replace("!=", "≠")
     text = re.sub(r"\[\[REF:[^\]]+\]\]", "", text, flags=re.IGNORECASE)
     text = re.sub(r"^#{1,6}\s*", "", text.strip())
     text = re.sub(

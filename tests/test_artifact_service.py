@@ -128,3 +128,33 @@ def test_multiple_templates_require_permanent_id_instead_of_order_pairing():
             name="unrelated.docx", format_label="Word 文件 (.docx)",
             content="[[SECTION:a.docx]]\n內容",
         ))
+
+
+def test_generic_pdf_uses_document_ir_normalization_for_latex_completeness():
+    service = ArtifactService()
+    artifact = service.create(ArtifactRequest(
+        name="risk.pdf",
+        format_label="PDF 文件 (.pdf)",
+        content="- **第一層 (介面)：** 觸發條件：風險分數 $\\ge 75$ 或許可證 90 天內到期。",
+    ))
+
+    assert artifact["delivery_completeness"]["status"] == "pass"
+    assert artifact["quality_gate"]["status"] == "pass"
+
+
+def test_generic_structured_output_preserves_candidate_on_recoverable_content_mismatch(monkeypatch):
+    monkeypatch.setattr(
+        "src.bdbu_agent.artifact_service.extract_text_from_bytes",
+        lambda _name, _data: "",
+    )
+    service = ArtifactService()
+    artifact = service.create(ArtifactRequest(
+        name="candidate.pdf",
+        format_label="PDF 文件 (.pdf)",
+        content="這是必須保留的完整內容。",
+    ))
+
+    assert artifact["data"]
+    assert artifact["delivery_completeness"]["status"] == "needs_repair"
+    assert artifact["quality_gate"]["status"] == "warning"
+    assert artifact["quality_gate"]["candidate_preserved"] is True

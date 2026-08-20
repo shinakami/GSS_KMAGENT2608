@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import mimetypes
+import re
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -31,10 +32,33 @@ def resolve_attachment_role(
     """Resolve an explicit attachment role before any document routing."""
     if selected in ATTACHMENT_ROLE_LABELS:
         return ATTACHMENT_ROLE_LABELS[selected]
+    lowered_name = name.casefold()
+    lowered_prompt = prompt.casefold()
     template_words = ("範本", "模板", "template", "格式相同", "排版相同", "依照附件", "套用")
-    if Path(name).suffix.lower() == ".docx" and task_type == "template_document" and (
-        any(word in name.casefold() for word in ("範本", "模板", "template"))
-        or any(word in prompt.casefold() for word in template_words)
+    # Strong wording can reveal template intent even when the task router calls
+    # the request a generic knowledge-document job (including common typos such
+    # as 「上船」for「上傳」).  A mere reference to an attachment is
+    # intentionally insufficient, so source documents do not become templates.
+    strong_template_intent = bool(
+        re.search(
+            r"(?:寫入|套用|依照|依據|使用).{0,24}"
+            r"(?:上傳|上船|附件|範本|模板|規格書).{0,24}"
+            r"(?:輸出|產出|生成|建立|pdf|word|文件)",
+            lowered_prompt,
+        )
+        or re.search(
+            r"(?:上傳|上船|附件|範本|模板|規格書).{0,24}"
+            r"(?:格式|排版|套用|寫入).{0,24}(?:輸出|產出|生成|pdf|word|文件)",
+            lowered_prompt,
+        )
+    )
+    if Path(name).suffix.lower() == ".docx" and (
+        any(word in lowered_name for word in ("範本", "模板", "template"))
+        or strong_template_intent
+        or (
+            task_type == "template_document"
+            and any(word in lowered_prompt for word in template_words)
+        )
     ):
         return "template"
     return "reference"

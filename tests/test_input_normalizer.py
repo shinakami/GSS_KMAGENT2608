@@ -23,3 +23,11 @@ def test_normalized_input_persists_attachment_role_without_bytes():
     assert items[1].metadata["attachment_role"] == "source"
     assert items[1].metadata["path"] == "safe/source.docx"
     assert items[1].content is None
+
+
+def test_strong_write_into_uploaded_spec_intent_is_a_template_even_if_router_is_generic():
+    assert resolve_attachment_role(
+        "CP4111F03-系統需求分析規格書v5.1.docx",
+        task_type="knowledge_document",
+        prompt="請幫我根據知識庫的內容寫入我上船的規格書輸出兩份PDF",
+    ) == "template"
