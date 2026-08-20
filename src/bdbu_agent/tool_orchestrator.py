@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -10,20 +11,14 @@ from typing import Callable
 
 from openai import OpenAI
 
-from .artifact_builder import EXTENSION_TO_FORMAT, FORMAT_INFO, build_artifact
+from .artifact_builder import EXTENSION_TO_FORMAT, FORMAT_INFO
+from .artifact_service import ArtifactRequest, ArtifactService
 from .chat_jobs import ChatJobCancelled, emit_progress
 from .computer_use import run_computer_task
 from .document_loader import extract_text
-from .office_toolchain import (
-    apply_generated_content_to_docx,
-    audit_docx_template_fidelity,
-    convert_docx_to_pdf,
-    extract_docx_section_map,
-    render_preview,
-    validate_docx_package,
-)
+from .office_toolchain import extract_docx_section_map
 from .web_search import research_web, sources_as_context
-from .workspace_tools import list_workspace, read_text, resolve_inside, run_powershell, run_python, save_bytes, save_text
+from .workspace_tools import list_workspace, read_text, resolve_inside, run_powershell, run_python, save_text
 from .knowledge_index import KnowledgeIndex
 
 
@@ -53,6 +48,7 @@ class ToolContext:
     source_registrar: Callable[[list[dict]], list[dict]] | None = None
     docx_templates: list[dict] = field(default_factory=list)
     web_mode: str = "deep"
+    allowed_tools: set[str] | None = None
     artifacts: list[dict] = field(default_factory=list)
     sources: list[dict] = field(default_factory=list)
     trace: list[dict] = field(default_factory=list)
@@ -66,7 +62,7 @@ TOOL_SPECS = {
     "list_files": "列出工作區檔案。參數：path，預設為工作區。",
     "read_file": "讀取文字、PDF、DOCX、XLSX 等檔案。參數：path。",
     "write_text_file": "在允許路徑建立文字或程式檔。參數：path、content。",
-    "run_python": "在本機執行 Python。參數：code、cwd、timeout。需要完整存取。",
+    "run_python": "以 stdin 在隔離暫存目錄執行 Python，不保存原始碼；需要永久輸出時使用 BDBU_WORKSPACE 環境變數。參數：code、cwd、timeout。需要完整存取。",
     "run_powershell": "在本機執行 PowerShell。參數：command、cwd、timeout。需要完整存取。",
     "create_file": "建立可下載文件。參數：name、format(docx/pdf/xlsx/pptx/md/txt/html/csv/json/png/zip)、content。",
     "computer_use": "查看螢幕並操作桌面。參數：task。需要完整存取及使用者逐次確認。",
@@ -83,6 +79,8 @@ def available_tools(context: ToolContext) -> dict[str, str]:
         names.update({"run_python", "run_powershell"})
     if context.full_access and context.computer_use_enabled:
         names.add("computer_use")
+    if context.allowed_tools is not None:
+        names.intersection_update(context.allowed_tools)
     tools = {name: TOOL_SPECS[name] for name in sorted(names)}
     if context.docx_templates and "create_file" in tools:
         template_descriptions = []
@@ -96,6 +94,117 @@ def available_tools(context: ToolContext) -> dict[str, str]:
             "template and convert DOCX to PDF locally. Templates: " + " | ".join(template_descriptions)
         )
     return tools
+
+
+_TOOL_PARAMETERS: dict[str, dict] = {
+    "knowledge_search": {
+        "properties": {"query": {"type": "string"}, "top_k": {"type": ["integer", "null"]}},
+        "required": ["query", "top_k"],
+    },
+    "web_search": {
+        "properties": {
+            "query": {"type": ["string", "null"]},
+            "queries": {"type": ["array", "null"], "items": {"type": "string"}},
+        },
+        "required": ["query", "queries"],
+    },
+    "list_files": {"properties": {"path": {"type": "string"}}, "required": ["path"]},
+    "read_file": {"properties": {"path": {"type": "string"}}, "required": ["path"]},
+    "write_text_file": {
+        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+        "required": ["path", "content"],
+    },
+    "run_python": {
+        "properties": {
+            "code": {"type": "string"}, "cwd": {"type": ["string", "null"]},
+            "timeout": {"type": ["integer", "null"]},
+        },
+        "required": ["code", "cwd", "timeout"],
+    },
+    "run_powershell": {
+        "properties": {
+            "command": {"type": "string"}, "cwd": {"type": ["string", "null"]},
+            "timeout": {"type": ["integer", "null"]},
+        },
+        "required": ["command", "cwd", "timeout"],
+    },
+    "create_file": {
+        "properties": {
+            "name": {"type": "string"}, "format": {"type": "string"},
+            "content": {"type": "string"}, "template": {"type": ["string", "null"]},
+        },
+        "required": ["name", "format", "content", "template"],
+    },
+    "computer_use": {
+        "properties": {
+            "task": {"type": "string"}, "max_steps": {"type": ["integer", "null"]},
+        },
+        "required": ["task", "max_steps"],
+    },
+}
+
+
+def tool_schemas(context: ToolContext) -> list[dict]:
+    """Expose only authorized tools as strict function definitions."""
+    definitions = []
+    for name, description in available_tools(context).items():
+        parameters = _TOOL_PARAMETERS[name]
+        definitions.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "strict": True,
+                "parameters": {
+                    "type": "object",
+                    "properties": parameters["properties"],
+                    "required": parameters["required"],
+                    "additionalProperties": False,
+                },
+            },
+        })
+    return definitions
+
+
+def validate_tool_arguments(name: str, arguments: dict) -> dict:
+    if name not in _TOOL_PARAMETERS:
+        raise ValueError(f"未知工具：{name}")
+    if not isinstance(arguments, dict):
+        raise ValueError("工具參數必須是 JSON 物件")
+    allowed = set(_TOOL_PARAMETERS[name]["properties"])
+    unknown = set(arguments) - allowed
+    if unknown:
+        raise ValueError(f"工具 {name} 包含未定義參數：{', '.join(sorted(unknown))}")
+    for key, spec in _TOOL_PARAMETERS[name]["properties"].items():
+        if key not in arguments:
+            continue  # local-model compatibility for nullable fields
+        value = arguments[key]
+        expected = spec.get("type")
+        accepted = expected if isinstance(expected, list) else [expected]
+        if value is None and "null" in accepted:
+            continue
+        valid = (
+            ("string" in accepted and isinstance(value, str))
+            or ("integer" in accepted and isinstance(value, int) and not isinstance(value, bool))
+            or ("array" in accepted and isinstance(value, list))
+        )
+        if not valid:
+            raise ValueError(f"工具 {name} 的 {key} 型別不正確")
+    return arguments
+
+
+def redact_tool_arguments(name: str, arguments: dict) -> dict:
+    """Keep an audit trace without persisting generated source or document bodies."""
+    redacted = dict(arguments)
+    for key in ("code", "command", "content"):
+        value = redacted.get(key)
+        if isinstance(value, str):
+            redacted[key] = {
+                "redacted": True,
+                "sha256": hashlib.sha256(value.encode("utf-8")).hexdigest(),
+                "characters": len(value),
+            }
+    return redacted
 
 
 def parse_tool_call(text: str) -> dict | None:
@@ -169,10 +278,12 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
         raise PermissionError(f"工具未啟用或權限不足：{name}")
     if context.cancelled():
         raise ChatJobCancelled()
-    emit_progress(context.report, f"執行工具：{name}", 35, f"參數：{json.dumps(arguments, ensure_ascii=False)[:500]}")
+    arguments = validate_tool_arguments(name, arguments)
+    trace_arguments = redact_tool_arguments(name, arguments)
+    emit_progress(context.report, f"執行工具：{name}", 35, f"參數：{json.dumps(trace_arguments, ensure_ascii=False)[:500]}")
 
     approval_needed = name in {"run_python", "run_powershell", "computer_use"}
-    requested_path = str(arguments.get("path", arguments.get("cwd", ".")))
+    requested_path = str(arguments.get("path") or arguments.get("cwd") or ".")
     if name in {"list_files", "read_file", "write_text_file"}:
         candidate = Path(requested_path).expanduser()
         approval_needed = candidate.is_absolute() and not candidate.resolve().is_relative_to(context.workspace.resolve())
@@ -181,24 +292,24 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
             raise ToolApprovalRequired({
                 "action": name,
                 "summary": f"Agent 要求執行 {name}",
-                "arguments": {key: str(value)[:2000] for key, value in arguments.items()},
+                "arguments": trace_arguments,
             })
         request = {
             "action": name,
             "summary": f"Agent 要求執行 {name}",
-            "arguments": {key: str(value)[:2000] for key, value in arguments.items()},
+            "arguments": trace_arguments,
         }
         if not context.request_approval(request):
             raise PermissionError(f"使用者已拒絕操作：{name}")
 
     if name == "knowledge_search":
-        result = _knowledge_search(context, str(arguments.get("query", context.task)), int(arguments.get("top_k", 12)))
+        result = _knowledge_search(context, str(arguments.get("query") or context.task), int(arguments.get("top_k") or 12))
     elif name == "web_search":
         raw_queries = arguments.get("queries")
         if isinstance(raw_queries, list):
             queries = [str(item) for item in raw_queries[:8]]
         else:
-            queries = [str(arguments.get("query", context.task))]
+            queries = [str(arguments.get("query") or context.task)]
         previous_urls = {item.get("url") for item in context.sources}
         context.sources, research_plan = research_web(
             queries,
@@ -215,7 +326,7 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
             sources_as_context(current_sources or context.sources) or "沒有找到公開網頁來源"
         )
     elif name == "list_files":
-        root = _resolve(context, str(arguments.get("path", ".")), must_exist=True)
+        root = _resolve(context, str(arguments.get("path") or "."), must_exist=True)
         if not root.is_dir():
             raise ValueError("指定路徑不是資料夾")
         result = json.dumps(list_workspace(root, max_files=500), ensure_ascii=False)
@@ -234,90 +345,42 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
             saved = target
         result = f"已儲存：{saved}"
     elif name == "run_python":
-        cwd = _resolve(context, str(arguments.get("cwd", ".")), must_exist=True)
-        execution = run_python(cwd, str(arguments.get("code", "")), timeout=max(1, min(300, int(arguments.get("timeout", 60)))))
+        cwd = _resolve(context, str(arguments.get("cwd") or "."), must_exist=True)
+        execution = run_python(cwd, str(arguments.get("code", "")), timeout=max(1, min(300, int(arguments.get("timeout") or 60))))
         result = json.dumps(execution, ensure_ascii=False)
     elif name == "run_powershell":
-        cwd = _resolve(context, str(arguments.get("cwd", ".")), must_exist=True)
-        execution = run_powershell(cwd, str(arguments.get("command", "")), timeout=max(1, min(300, int(arguments.get("timeout", 60)))))
+        cwd = _resolve(context, str(arguments.get("cwd") or "."), must_exist=True)
+        execution = run_powershell(cwd, str(arguments.get("command", "")), timeout=max(1, min(300, int(arguments.get("timeout") or 60))))
         result = json.dumps(execution, ensure_ascii=False)
     elif name == "create_file":
-        requested_name = Path(str(arguments.get("name", "knowledge_output"))).name
-        label = _format_label(str(arguments.get("format", "")), requested_name)
-        base_name = Path(requested_name).stem or "knowledge_output"
-        content = str(arguments.get("content", ""))
-        template_audit = None
-        if label in {"Word 文件 (.docx)", "PDF 文件 (.pdf)"} and context.docx_templates:
-            requested_template = str(arguments.get("template", "")).casefold()
-            template = next(
-                (item for item in context.docx_templates if requested_template and requested_template in item["name"].casefold()),
-                context.docx_templates[0],
-            )
-            docx_data, template_audit = apply_generated_content_to_docx(template["data"], content)
-            template_audit["package_validation"] = validate_docx_package(docx_data)
-            template_audit["template_fidelity"] = audit_docx_template_fidelity(
-                template["data"], docx_data
-            )
-            reference_qa = render_preview(template["data"], template["name"])
-            docx_qa = render_preview(docx_data, template["name"])
-            template_audit["docx_qa"] = {
-                "status": docx_qa["status"], "message": docx_qa["message"],
-                "pages": len(docx_qa.get("images", [])),
-                "warnings": docx_qa.get("warnings", []),
-            }
-            if docx_qa["status"] != "rendered":
-                raise ValueError(f"Template DOCX render QA failed: {docx_qa['message']}")
-            reference_pages = len(reference_qa.get("images", []))
-            output_pages = len(docx_qa.get("images", []))
-            allowed_page_drift = max(2, int(reference_pages * 0.35))
-            if reference_pages and abs(output_pages - reference_pages) > allowed_page_drift:
-                raise ValueError(
-                    f"Template pagination drift is too large: {reference_pages} -> {output_pages} pages"
-                )
-            template_audit["pagination_fidelity"] = {
-                "reference_pages": reference_pages,
-                "output_pages": output_pages,
-                "allowed_drift": allowed_page_drift,
-            }
-            if label == "PDF 文件 (.pdf)":
-                data, conversion = convert_docx_to_pdf(docx_data, template["name"])
-                template_audit["pdf_conversion"] = conversion
-                generated_name = f"{Path(template['name']).stem}_產出.pdf"
-                mime = "application/pdf"
-            else:
-                data = docx_data
-                generated_name = f"{Path(template['name']).stem}_產出.docx"
-                mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        else:
-            data, generated_name, mime = build_artifact(content, label, base_name)
-        final_name = requested_name if Path(requested_name).suffix else generated_name
-        artifact = {"name": final_name, "data": data, "mime": mime}
-        if template_audit:
-            artifact["template_audit"] = template_audit
-        qa = None
-        if Path(final_name).suffix.lower() in {".docx", ".pptx", ".xlsx", ".pdf"}:
-            if Path(final_name).suffix.lower() == ".docx":
-                validate_docx_package(data)
-            qa_result = render_preview(data, final_name)
-            qa = {
-                "status": qa_result["status"],
-                "message": qa_result["message"],
-                "pages": len(qa_result.get("images", [])),
-                "warnings": qa_result.get("warnings", []),
-            }
-            artifact["qa"] = qa
-            if qa_result["status"] != "rendered":
-                raise ValueError(f"Artifact render QA failed: {qa_result['message']}")
-        saved = save_bytes(context.workspace, f"outputs/{final_name}", data)
+        requested_name = Path(str(arguments.get("name") or "knowledge_output")).name
+        label = _format_label(str(arguments.get("format") or ""), requested_name)
+        service = ArtifactService(
+            workspace=context.workspace,
+            docx_templates=context.docx_templates,
+            report=context.report,
+            cancelled=context.cancelled,
+        )
+        artifact = service.create(ArtifactRequest(
+            name=requested_name,
+            format_label=label,
+            content=str(arguments.get("content") or ""),
+            template=str(arguments.get("template") or ""),
+        ))
         context.artifacts.append(artifact)
-        result = json.dumps({"saved_to": str(saved), "name": final_name, "format": label, "qa": qa}, ensure_ascii=False)
+        result = json.dumps({
+            "saved_to": artifact.get("saved_to"),
+            "name": artifact["name"],
+            "format": label,
+            "qa": artifact.get("qa"),
+        }, ensure_ascii=False)
     else:
         computer_result = run_computer_task(
             client=context.client,
             model=context.model,
             reasoning_level=context.reasoning_level,
-            task=str(arguments.get("task", context.task)),
-            max_steps=context.computer_use_max_steps,
+            task=str(arguments.get("task") or context.task),
+            max_steps=max(1, min(context.computer_use_max_steps, int(arguments.get("max_steps") or context.computer_use_max_steps))),
             report=context.report,
             cancelled=context.cancelled,
             register_cancel_handler=context.register_cancel_handler,
@@ -326,5 +389,5 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
         result = json.dumps(computer_result, ensure_ascii=False)
 
     clipped = str(result)[:80000]
-    context.trace.append({"tool": name, "arguments": arguments, "result": clipped[:4000]})
+    context.trace.append({"tool": name, "arguments": trace_arguments, "result": clipped[:4000]})
     return clipped

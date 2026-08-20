@@ -30,3 +30,15 @@ def test_blank_system_prompt_is_repaired_to_mode_default():
         "general_chat", {"system_prompt": "   "}, ["model-a"], "model-a"
     )
     assert result["system_prompt"].startswith("你是 BDBU")
+
+
+def test_general_chat_cannot_restore_agent_or_computer_permissions():
+    result = normalize_mode_settings(
+        "general_chat",
+        {"agent_tools_enabled": True, "computer_use_requested": True, "local_paths": "C:/secret"},
+        ["model-a"],
+        "model-a",
+    )
+    assert result["agent_tools_enabled"] is False
+    assert result["computer_use_requested"] is False
+    assert result["local_paths"] == ""

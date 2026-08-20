@@ -10,7 +10,17 @@ from openai import OpenAI
 
 from .chat_jobs import ChatJobCancelled, emit_progress
 from .llm_client import create_completion
-from .tool_orchestrator import ToolApprovalRequired, ToolContext, available_tools, can_run_in_parallel, execute_tool, parse_tool_calls
+from .model_adapter import capabilities_for_model, create_native_agent_turn, native_tools_unsupported
+from .tool_orchestrator import (
+    ToolApprovalRequired,
+    ToolContext,
+    available_tools,
+    can_run_in_parallel,
+    execute_tool,
+    parse_tool_calls,
+    redact_tool_arguments,
+    tool_schemas,
+)
 from .web_search import sources_as_context, validate_citations
 
 
@@ -92,6 +102,9 @@ def run_agent_loop(
     ]
 
     final_text = ""
+    capabilities = capabilities_for_model(model, str(getattr(client, "base_url", "")))
+    native_tools_enabled = capabilities.native_tool_calling
+    native_definitions = tool_schemas(context) if native_tools_enabled else []
     for round_number in range(1, max(1, min(20, max_rounds)) + 1):
         if cancelled():
             raise ChatJobCancelled()
@@ -101,27 +114,60 @@ def run_agent_loop(
             30 + int(30 * round_number / max(1, max_rounds)),
             "模型正在選擇下一個工具或準備最終回答",
         )
-        response_text = _stream_text(
-            client=client,
-            model=model,
-            reasoning_level=reasoning_level,
-            messages=working_messages,
-            temperature=temperature,
-            cancelled=cancelled,
-            register_cancel_handler=register_cancel_handler,
-        )
-        try:
-            calls = parse_tool_calls(response_text)
-        except Exception as exc:
-            working_messages.extend([
-                {"role": "assistant", "content": response_text},
-                {"role": "user", "content": f"<tool_error>工具呼叫 JSON 無法解析：{exc}</tool_error>"},
-            ])
-            continue
+        native_turn = None
+        if native_tools_enabled:
+            try:
+                native_turn = create_native_agent_turn(
+                    client,
+                    reasoning_level,
+                    model=model,
+                    messages=working_messages,
+                    tools=native_definitions,
+                    temperature=temperature,
+                    cancelled=cancelled,
+                    register_cancel_handler=register_cancel_handler,
+                )
+                response_text = native_turn.content
+                calls = native_turn.tool_calls
+            except Exception as exc:
+                if cancelled():
+                    raise ChatJobCancelled() from exc
+                if not (native_tools_unsupported(exc) or isinstance(exc, (ValueError, json.JSONDecodeError))):
+                    raise
+                native_tools_enabled = False
+                emit_progress(
+                    report,
+                    "工具相容模式",
+                    32,
+                    "模型服務未完整支援結構化工具呼叫，已切換至經驗證的本地模型相容協定",
+                    kind="warning",
+                )
+                native_turn = None
+        if not native_tools_enabled:
+            response_text = _stream_text(
+                client=client,
+                model=model,
+                reasoning_level=reasoning_level,
+                messages=working_messages,
+                temperature=temperature,
+                cancelled=cancelled,
+                register_cancel_handler=register_cancel_handler,
+            )
+            try:
+                calls = parse_tool_calls(response_text)
+            except Exception as exc:
+                working_messages.extend([
+                    {"role": "assistant", "content": response_text},
+                    {"role": "user", "content": f"<tool_error>工具呼叫 JSON 無法解析：{exc}</tool_error>"},
+                ])
+                continue
         if not calls:
             final_text = response_text
             break
-        working_messages.append({"role": "assistant", "content": response_text})
+        working_messages.append(
+            native_turn.assistant_message if native_turn is not None
+            else {"role": "assistant", "content": response_text}
+        )
         def run_call(call: dict) -> tuple[dict, str]:
             try:
                 return call, execute_tool(context, call["name"], call["arguments"])
@@ -130,7 +176,11 @@ def run_agent_loop(
             except ToolApprovalRequired:
                 raise
             except Exception as exc:
-                context.trace.append({"tool": call["name"], "arguments": call["arguments"], "error": str(exc)})
+                context.trace.append({
+                    "tool": call["name"],
+                    "arguments": redact_tool_arguments(call["name"], call["arguments"]),
+                    "error": str(exc),
+                })
                 return call, f"工具執行失敗：{type(exc).__name__}: {exc}"
 
         if len(calls) > 1 and all(can_run_in_parallel(call, context.workspace) for call in calls):
@@ -139,14 +189,22 @@ def run_agent_loop(
                 results = list(pool.map(run_call, calls))
         else:
             results = [run_call(call) for call in calls]
-        tool_result = "\n\n".join(
-            f"<tool_result name={json.dumps(call['name'], ensure_ascii=False)}>\n{result}\n</tool_result>"
-            for call, result in results
-        )
-        working_messages.append({
-            "role": "user",
-            "content": tool_result,
-        })
+        if native_turn is not None:
+            for call, result in results:
+                working_messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": result,
+                })
+        else:
+            tool_result = "\n\n".join(
+                f"<tool_result name={json.dumps(call['name'], ensure_ascii=False)}>\n{result}\n</tool_result>"
+                for call, result in results
+            )
+            working_messages.append({
+                "role": "user",
+                "content": tool_result,
+            })
     else:
         working_messages.append({
             "role": "system",

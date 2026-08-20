@@ -14,6 +14,7 @@ from pypdf import PdfReader
 from src.bdbu_agent.office_toolchain import (
     apply_generated_content_to_docx,
     apply_template,
+    audit_docx_template_fidelity,
     convert_docx_to_pdf,
     extract_docx_section_map,
     extract_docx_template_schema,
@@ -400,6 +401,43 @@ def test_key_value_form_table_maps_fields_by_row_without_treating_it_as_records(
     assert audit["table_mapping"]["unmatched_fields"] == []
 
 
+def test_complete_strategy_repeats_form_table_for_multiple_records():
+    document = Document()
+    document.add_heading("功能規格", level=1)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "功能代碼"
+    table.cell(0, 1).text = ""
+    table.cell(1, 0).text = "功能名稱"
+    table.cell(1, 1).text = ""
+    source = BytesIO()
+    document.save(source)
+    contract = extract_docx_template_schema(source.getvalue())["tables"][0]
+
+    output, audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n"
+        "| 功能代碼 | 功能名稱 |\n"
+        "|---|---|\n"
+        "| F01 | 帳號維護 |\n"
+        "| F02 | 功能維護 |\n"
+        "[[END_TABLE]]",
+        document_strategy="完整內容優先",
+    )
+    result = Document(BytesIO(output))
+
+    assert len(result.tables) == 2
+    assert result.tables[0].cell(0, 1).text == "F01"
+    assert result.tables[0].cell(1, 1).text == "帳號維護"
+    assert result.tables[1].cell(0, 1).text == "F02"
+    assert result.tables[1].cell(1, 1).text == "功能維護"
+    assert audit["table_mapping"]["inserted_tables"] == 1
+    assert audit["table_mapping"]["strategy_omitted_rows"] == 0
+    fidelity = audit_docx_template_fidelity(
+        source.getvalue(), output, allow_structural_growth=True
+    )
+    assert fidelity["structures"]["tables"] == 2
+
+
 def test_image_asset_protocol_inserts_caption_and_resolves_cross_reference():
     document = Document()
     document.add_heading("Architecture", level=1)
@@ -429,3 +467,63 @@ def test_image_asset_protocol_inserts_caption_and_resolves_cross_reference():
     assert navigation["figures"] == 1
     assert navigation["captions"] == 1
     assert navigation["unresolved_image_markers"] == 0
+
+
+def test_unknown_generated_table_is_preserved_as_section_paragraphs():
+    from src.bdbu_agent.office_toolchain import normalize_generated_table_contracts
+
+    content = (
+        "[[SECTION:overview]]\n"
+        "[[TABLE:invented_table]]\n"
+        "欄位 | 內容\n"
+        "--- | ---\n"
+        "A | 必須保留\n"
+        "[[END_TABLE]]"
+    )
+    transformed, audit = normalize_generated_table_contracts(content, [])
+
+    assert "[[TABLE:invented_table]]" not in transformed
+    assert "欄位：A；內容：必須保留" in transformed
+    assert audit["converted_count"] == 1
+
+
+def test_table_parser_accepts_contract_rows_without_outer_pipes():
+    document = Document()
+    document.add_heading("需求清單", level=1)
+    document.add_paragraph("舊說明")
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "需求編號"
+    table.cell(0, 1).text = "需求說明"
+    source = BytesIO()
+    document.save(source)
+    table_id = extract_docx_template_schema(source.getvalue())["tables"][0]["table_id"]
+
+    output, audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        f"[[TABLE:{table_id}]]\nrequirement_id | description\n--- | ---\nR-1 | 可正確寫入\n[[END_TABLE]]",
+    )
+
+    assert "可正確寫入" in Document(BytesIO(output)).tables[0].cell(1, 1).text
+    assert audit["table_mapping"]["written_cells"] >= 2
+
+
+def test_uncontracted_inline_markdown_table_is_preserved_as_section_paragraphs():
+    from src.bdbu_agent.office_toolchain import normalize_generated_table_contracts
+
+    content = (
+        "[[SECTION:integration]]\n"
+        "介接明細\n"
+        "|來源系統|介接方式|同步頻率|\n"
+        "|---|---|---|\n"
+        "|藥品追溯系統|DB Table View|每日 23:00|\n"
+        "後續說明"
+    )
+
+    transformed, audit = normalize_generated_table_contracts(content, [])
+
+    assert "|來源系統|" not in transformed
+    assert "來源系統：藥品追溯系統" in transformed
+    assert "介接方式：DB Table View" in transformed
+    assert "同步頻率：每日 23:00" in transformed
+    assert "後續說明" in transformed
+    assert audit["converted_inline_count"] == 1

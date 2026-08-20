@@ -1,10 +1,88 @@
+import heapq
+import itertools
 import threading
+import time
 from typing import Callable
 
 from openai import BadRequestError
 
+from .input_preflight import validate_model_context
 
-_service_gates: dict[str, threading.BoundedSemaphore] = {}
+
+MODEL_PRIORITY_INTERACTIVE = 10
+MODEL_PRIORITY_STANDARD = 50
+MODEL_PRIORITY_DOCUMENT = 90
+MODEL_PRIORITY_KEEPALIVE = 100
+
+
+class _ModelServiceQueue:
+    """One active request per endpoint, selected from a cancellable priority queue."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._waiting: list[tuple[int, int, dict]] = []
+        self._sequence = itertools.count()
+        self._active = False
+
+    def acquire(
+        self,
+        priority: int,
+        cancelled: Callable[[], bool] | None,
+        queue_update: Callable[[int, float], None] | None,
+    ) -> None:
+        ticket = {"cancelled": False}
+        entry = (int(priority), next(self._sequence), ticket)
+        started = time.monotonic()
+        next_notice = started
+        with self._condition:
+            heapq.heappush(self._waiting, entry)
+            self._condition.notify_all()
+
+        while True:
+            notice = None
+            with self._condition:
+                if cancelled and cancelled():
+                    ticket["cancelled"] = True
+                    self._discard_cancelled()
+                    self._condition.notify_all()
+                    raise InterruptedError("model request cancelled while queued")
+
+                self._discard_cancelled()
+                if not self._active and self._waiting and self._waiting[0] is entry:
+                    heapq.heappop(self._waiting)
+                    self._active = True
+                    return
+
+                now = time.monotonic()
+                if queue_update and now >= next_notice:
+                    ordered = sorted(item for item in self._waiting if not item[2]["cancelled"])
+                    position = next(
+                        (index + 1 for index, item in enumerate(ordered) if item is entry),
+                        len(ordered),
+                    )
+                    notice = (position, now - started)
+                    next_notice = now + 10.0
+                self._condition.wait(timeout=0.1)
+
+            if notice:
+                try:
+                    queue_update(*notice)
+                except Exception:
+                    pass
+
+    def _discard_cancelled(self) -> None:
+        while self._waiting and self._waiting[0][2]["cancelled"]:
+            heapq.heappop(self._waiting)
+
+    def release(self) -> None:
+        with self._condition:
+            if not self._active:
+                return
+            self._active = False
+            self._condition.notify_all()
+
+
+_service_gates: dict[str, _ModelServiceQueue] = {}
 _service_gates_lock = threading.Lock()
 
 
@@ -12,27 +90,16 @@ def _service_key(client) -> str:
     return str(getattr(client, "base_url", "default")).rstrip("/").casefold()
 
 
-def _service_gate(client) -> threading.BoundedSemaphore:
+def _service_gate(client) -> _ModelServiceQueue:
     key = _service_key(client)
     with _service_gates_lock:
-        return _service_gates.setdefault(key, threading.BoundedSemaphore(1))
-
-
-def _acquire_model_slot(gate: threading.BoundedSemaphore, cancelled: Callable[[], bool] | None) -> None:
-    while True:
-        if cancelled and cancelled():
-            raise InterruptedError("model request cancelled while queued")
-        if gate.acquire(timeout=0.1):
-            if cancelled and cancelled():
-                gate.release()
-                raise InterruptedError("model request cancelled while queued")
-            return
+        return _service_gates.setdefault(key, _ModelServiceQueue())
 
 
 class _GatedStream:
     """Hold the model-service slot until the response stream is closed."""
 
-    def __init__(self, stream, gate: threading.BoundedSemaphore):
+    def __init__(self, stream, gate: _ModelServiceQueue):
         self._stream = stream
         self._iterator = iter(stream)
         self._gate = gate
@@ -98,11 +165,14 @@ def create_completion(
     reasoning: str,
     *,
     cancelled: Callable[[], bool] | None = None,
+    priority: int = MODEL_PRIORITY_STANDARD,
+    queue_update: Callable[[int, float], None] | None = None,
     **kwargs,
 ):
-    """Serialize only active model calls for one service, not whole workflows."""
+    """Run one endpoint request at a time while allowing interactive work to jump ahead."""
+    validate_model_context(kwargs.get("messages") or [])
     gate = _service_gate(client)
-    _acquire_model_slot(gate, cancelled)
+    gate.acquire(priority, cancelled, queue_update)
     stream_requested = bool(kwargs.get("stream"))
     try:
         try:

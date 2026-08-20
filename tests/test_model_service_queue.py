@@ -1,7 +1,11 @@
 import threading
 import time
 
-from src.bdbu_agent.llm_client import create_completion
+from src.bdbu_agent.llm_client import (
+    MODEL_PRIORITY_DOCUMENT,
+    MODEL_PRIORITY_INTERACTIVE,
+    create_completion,
+)
 
 
 def test_model_service_gate_serializes_only_active_streams():
@@ -102,3 +106,53 @@ def test_queued_model_request_can_be_cancelled_before_service_call():
     release_first.set()
     first.join(timeout=2)
     second.join(timeout=2)
+
+
+def test_interactive_request_jumps_ahead_of_queued_document_request():
+    first_inside = threading.Event()
+    release_first = threading.Event()
+    document_queued = threading.Event()
+    call_order = []
+
+    class StreamingCompletions:
+        def create(self, **kwargs):
+            label = kwargs["messages"][0]["content"]
+            call_order.append(label)
+
+            def events():
+                if label == "active":
+                    first_inside.set()
+                    assert release_first.wait(timeout=2)
+                yield label
+
+            return events()
+
+    completions = StreamingCompletions()
+
+    class Client:
+        base_url = "http://priority-model-service/v1"
+        chat = type("Chat", (), {"completions": completions})()
+
+    def run(label, priority, queue_update=None):
+        list(create_completion(
+            Client(), "中", priority=priority, queue_update=queue_update,
+            stream=True, model="m", messages=[{"role": "user", "content": label}],
+        ))
+
+    active = threading.Thread(target=run, args=("active", MODEL_PRIORITY_DOCUMENT))
+    document = threading.Thread(
+        target=run,
+        args=("document", MODEL_PRIORITY_DOCUMENT, lambda *_: document_queued.set()),
+    )
+    interactive = threading.Thread(target=run, args=("interactive", MODEL_PRIORITY_INTERACTIVE))
+    active.start()
+    assert first_inside.wait(timeout=2)
+    document.start()
+    assert document_queued.wait(timeout=2)
+    interactive.start()
+    time.sleep(0.05)
+    release_first.set()
+    for thread in (active, document, interactive):
+        thread.join(timeout=2)
+
+    assert call_order == ["active", "interactive", "document"]

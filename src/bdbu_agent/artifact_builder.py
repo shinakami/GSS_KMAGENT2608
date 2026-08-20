@@ -17,6 +17,8 @@ from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 
+from .document_ir import normalize_document_text
+
 
 FORMAT_INFO = {
     "Markdown (.md)": ("md", "text/markdown"),
@@ -55,24 +57,43 @@ def without_file_markers(text: str) -> str:
     return "\n\n".join(f"### {block['name']}\n\n{block['content']}" for block in blocks)
 
 
+_FORMAT_KEYWORDS = [
+    (("powerpoint", "pptx", "ppt", "簡報", "投影片"), "PowerPoint 簡報 (.pptx)"),
+    (("excel", "xlsx", "試算表", "活頁簿"), "Excel 活頁簿 (.xlsx)"),
+    (("word", "docx"), "Word 文件 (.docx)"),
+    (("pdf",), "PDF 文件 (.pdf)"),
+    (("png", "圖卡", "海報"), "PNG 圖卡 (.png)"),
+    (("html", "網頁"), "網頁 (.html)"),
+    (("csv",), "CSV 表格 (.csv)"),
+    (("json",), "JSON 資料 (.json)"),
+    (("zip", "壓縮檔"), "ZIP 封裝 (.zip)"),
+    (("txt", "純文字"), "純文字 (.txt)"),
+    (("markdown", " md"), "Markdown (.md)"),
+]
+
+
+def infer_formats(prompt: str) -> list[str]:
+    p = str(prompt).casefold()
+    target = p
+    conversions = list(re.finditer(r"(?:轉成|轉為|輸出成|另存為|匯出成|convert\s+to)\s*", p))
+    if conversions:
+        target = p[conversions[-1].end():]
+    matches = []
+    for keywords, label in _FORMAT_KEYWORDS:
+        positions = [target.find(keyword) for keyword in keywords if target.find(keyword) >= 0]
+        if positions:
+            matches.append((min(positions), label))
+    if not matches and conversions:
+        return infer_formats(target)
+    if not matches and any(word in p for word in ("文件", "報告書", "報告")):
+        return ["Word 文件 (.docx)"]
+    if not matches:
+        return ["Markdown (.md)"]
+    return list(dict.fromkeys(label for _position, label in sorted(matches)))
+
+
 def infer_format(prompt: str) -> str:
-    p = prompt.lower()
-    rules = [
-        (("ppt", "powerpoint", "簡報", "投影片"), "PowerPoint 簡報 (.pptx)"),
-        (("excel", "xlsx", "試算表", "活頁簿"), "Excel 活頁簿 (.xlsx)"),
-        (("word", "docx", "文件", "報告書", "報告"), "Word 文件 (.docx)"),
-        (("pdf",), "PDF 文件 (.pdf)"),
-        (("png", "圖片", "圖卡", "海報"), "PNG 圖卡 (.png)"),
-        (("html", "網頁"), "網頁 (.html)"),
-        (("csv",), "CSV 表格 (.csv)"),
-        (("json",), "JSON 資料 (.json)"),
-        (("zip", "壓縮檔"), "ZIP 封裝 (.zip)"),
-        (("txt", "純文字"), "純文字 (.txt)"),
-    ]
-    for keywords, output in rules:
-        if any(keyword in p for keyword in keywords):
-            return output
-    return "Markdown (.md)"
+    return infer_formats(prompt)[0]
 
 
 def wants_artifact(prompt: str) -> bool:
@@ -90,31 +111,12 @@ def _plain(text: str) -> str:
 
 def _normalize_office_text(text: str) -> str:
     """Convert common model-authored LaTeX to readable Office text."""
-    value = str(text)
-    value = re.sub(r"\\xrightarrow\s*\{([^{}]*)\}", r"—\1→", value)
-    value = re.sub(r"\\xleftarrow\s*\{([^{}]*)\}", r"←\1—", value)
-    value = re.sub(r"\\rightarrow\b", "→", value)
-    value = re.sub(r"\\leftarrow\b", "←", value)
-    value = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}", "", value)
-    value = re.sub(r"\\(?:text|mathrm|mathbf|mathit|operatorname)\s*\{([^{}]*)\}", r"\1", value)
-    value = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"\1/\2", value)
-    value = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", value)
-    symbols = {
-        "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "theta": "θ",
-        "lambda": "λ", "mu": "μ", "pi": "π", "sigma": "σ", "phi": "φ", "omega": "ω",
-        "times": "×", "div": "÷", "leq": "≤", "geq": "≥", "neq": "≠",
-        "pm": "±", "infty": "∞", "approx": "≈", "item": "•",
-    }
-    for command, replacement in symbols.items():
-        value = re.sub(r"\\" + command + r"\b", replacement, value)
-    value = re.sub(r"\\[A-Za-z]+\s*\{([^{}]*)\}", r"\1", value)
-    value = re.sub(r"\$([^$]+)\$", r"\1", value)
-    return value.strip()
+    return normalize_document_text(text)
 
 
 def _add_inline_runs(paragraph, text: str) -> None:
     """Convert Markdown emphasis/code into actual Word runs."""
-    value = _normalize_office_text(text)
+    value = normalize_document_text(text, strip_markdown=False)
     token_pattern = re.compile(r"(\*\*.+?\*\*|__.+?__|`[^`]*`)")
     cursor = 0
     for match in token_pattern.finditer(value):
@@ -207,8 +209,15 @@ def _xlsx(text: str) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "產出資料"
-    for row in _rows(text):
+    rows = _rows(text)
+    for row in rows:
         ws.append(row)
+    table_lines = {line.strip() for line in text.splitlines() if "|" in line}
+    narrative = [line.strip() for line in text.splitlines() if line.strip() and line.strip() not in table_lines]
+    if table_lines and narrative:
+        notes = wb.create_sheet("說明")
+        for line in narrative:
+            notes.append([_plain(line)])
     for column in ws.columns:
         letter = column[0].column_letter
         ws.column_dimensions[letter].width = min(60, max(12, max(len(str(c.value or "")) for c in column) + 2))
@@ -220,17 +229,22 @@ def _xlsx(text: str) -> bytes:
 def _pptx(text: str) -> bytes:
     prs = Presentation()
     sections = re.split(r"\n(?=#{1,2}\s)", text)
-    if len(sections) == 1:
-        sections = [text[i : i + 1200] for i in range(0, len(text), 1200)]
-    for index, section in enumerate(sections[:30]):
+    expanded = []
+    for section in sections:
         lines = [re.sub(r"^#+\s*", "", line).strip() for line in section.splitlines() if line.strip()]
         if not lines:
             continue
+        title, body = lines[0], lines[1:]
+        chunks = [body[index:index + 10] for index in range(0, len(body), 10)] or [[]]
+        expanded.extend((title if index == 0 else f"{title}（續 {index + 1}）", chunk) for index, chunk in enumerate(chunks))
+    if len(expanded) > 200:
+        raise ValueError(f"PPTX 需要 {len(expanded)} 張投影片，超過 200 張安全上限；請改用 Word 或 PDF")
+    for title, body in expanded:
         slide = prs.slides.add_slide(prs.slide_layouts[1])
-        slide.shapes.title.text = lines[0][:100]
+        slide.shapes.title.text = title
         frame = slide.placeholders[1].text_frame
         frame.clear()
-        for line in lines[1:12]:
+        for line in body:
             p = frame.paragraphs[0] if not frame.text else frame.add_paragraph()
             p.text = re.sub(r"^[-*]\s*", "", line)
             p.font.size = Pt(20)
@@ -247,7 +261,8 @@ def _png(text: str) -> bytes:
     lines = []
     for raw in _plain(text).splitlines():
         lines.extend(textwrap.wrap(raw, width=38) or [""])
-    lines = lines[:38]
+    if len(lines) > 200:
+        raise ValueError(f"PNG 需要呈現 {len(lines)} 行，超過 200 行安全上限；請改用 PDF 或 PPTX")
     height = max(700, margin * 2 + 90 + len(lines) * 50)
     image = Image.new("RGB", (width, height), "#F4F7FB")
     draw = ImageDraw.Draw(image)

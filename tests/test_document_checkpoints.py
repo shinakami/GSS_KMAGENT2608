@@ -1,4 +1,5 @@
 from src.bdbu_agent.document_checkpoints import DocumentCheckpointStore, document_run_key
+from src.bdbu_agent.document_ir import parse_document_ir
 
 
 def test_document_checkpoints_round_trip_and_stable_key(tmp_path):
@@ -12,3 +13,41 @@ def test_document_checkpoints_round_trip_and_stable_key(tmp_path):
     assert first == second
     assert store.load(first, 0, 0) == "chapter content"
     assert store.progress(first)["completed"] == 1
+
+
+def test_checkpoint_key_changes_with_knowledge_and_generation_context():
+    templates = [{"name": "template.docx", "data": b"template"}]
+    old = document_run_key(
+        "request", "model", templates,
+        generation_context={"knowledge": "old", "reasoning": "low"},
+    )
+    updated_knowledge = document_run_key(
+        "request", "model", templates,
+        generation_context={"knowledge": "new", "reasoning": "low"},
+    )
+    updated_settings = document_run_key(
+        "request", "model", templates,
+        generation_context={"knowledge": "old", "reasoning": "high"},
+    )
+
+    assert len({old, updated_knowledge, updated_settings}) == 3
+    assert old != document_run_key(
+        "request", "model", templates,
+        generation_context={"knowledge": "old", "reasoning": "low"},
+        protocol_version="chapter-generation-v3",
+    )
+
+
+def test_document_ir_checkpoint_round_trip_and_legacy_migration(tmp_path):
+    store = DocumentCheckpointStore(tmp_path / "checkpoints.sqlite3")
+    document = parse_document_ir("[[SECTION:chapter1]]\n完整內容")
+    store.save_ir("typed", 0, 0, ["chapter1"], document, legacy_content="legacy backup")
+
+    loaded = store.load_ir("typed", 0, 0)
+    assert loaded is not None
+    assert loaded.sections[0].blocks[0].text == "完整內容"
+
+    store.save("legacy", 0, 0, ["chapter1"], "[[SECTION:chapter1]]\n舊格式內容")
+    migrated = store.load_ir("legacy", 0, 0, expected_sections=["chapter1"])
+    assert migrated is not None
+    assert migrated.sections[0].blocks[0].text == "舊格式內容"

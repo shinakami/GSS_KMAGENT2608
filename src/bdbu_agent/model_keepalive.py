@@ -5,7 +5,7 @@ import time
 
 from openai import OpenAI
 
-from .llm_client import create_completion
+from .llm_client import MODEL_PRIORITY_KEEPALIVE, create_completion
 
 
 _instances: dict[str, dict] = {}
@@ -52,6 +52,7 @@ def start_keepalive(base_url: str, api_key: str, model: str, interval_seconds: i
                 response = create_completion(
                     client,
                     "低",
+                    priority=MODEL_PRIORITY_KEEPALIVE,
                     model=config["model"],
                     messages=[{"role": "user", "content": "只回答 OK"}],
                     temperature=0.0,

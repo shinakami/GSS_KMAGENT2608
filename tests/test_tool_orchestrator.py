@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from src.bdbu_agent.tool_orchestrator import ToolContext, available_tools, execute_tool, parse_tool_call, parse_tool_calls
+from src.bdbu_agent.tool_orchestrator import ToolContext, available_tools, execute_tool, parse_tool_call, parse_tool_calls, tool_schemas
 
 
 def make_context(tmp_path: Path, *, full_access: bool = False, computer: bool = False) -> ToolContext:
@@ -54,8 +54,21 @@ def test_permissions_gate_dangerous_tools(tmp_path):
 
     other_root = tmp_path / "elevated"
     other_root.mkdir()
-    elevated = available_tools(make_context(other_root, full_access=True, computer=True))
+    elevated_context = make_context(other_root, full_access=True, computer=True)
+    elevated = available_tools(elevated_context)
     assert {"run_python", "run_powershell", "computer_use"} <= set(elevated)
+    schemas = tool_schemas(elevated_context)
+    assert all(item["function"]["strict"] is True for item in schemas)
+    assert all(item["function"]["parameters"]["additionalProperties"] is False for item in schemas)
+
+
+def test_agent_tool_allowlist_is_enforced_in_schema_and_execution(tmp_path):
+    context = make_context(tmp_path, full_access=True, computer=True)
+    context.allowed_tools = {"read_file", "create_file"}
+    assert set(available_tools(context)) == {"read_file", "create_file"}
+    assert {item["function"]["name"] for item in tool_schemas(context)} == {"read_file", "create_file"}
+    with pytest.raises(PermissionError):
+        execute_tool(context, "run_powershell", {"command": "Get-Date", "cwd": ".", "timeout": 10})
 
 
 def test_restricted_context_cannot_escape_workspace(tmp_path):
@@ -76,3 +89,13 @@ def test_create_file_saves_and_returns_download_artifact(tmp_path):
     assert saved_text.startswith("# BDBU")
     assert context.artifacts[0]["name"] == "result.md"
     assert context.trace[0]["tool"] == "create_file"
+    assert context.trace[0]["arguments"]["content"]["redacted"] is True
+
+
+def test_python_trace_does_not_persist_generated_source(tmp_path):
+    context = make_context(tmp_path, full_access=True)
+    context.request_approval = lambda _request: True
+    execute_tool(context, "run_python", {"code": "secret_code = 1\nprint('ok')", "cwd": ".", "timeout": 10})
+    traced = context.trace[0]["arguments"]["code"]
+    assert traced["redacted"] is True
+    assert "secret_code = 1" not in str(context.trace)

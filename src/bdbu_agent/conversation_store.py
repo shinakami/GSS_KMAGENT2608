@@ -90,6 +90,8 @@ def _write_json_atomic(path: Path, value: Any) -> None:
     with lock:
         temporary = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
         temporary.write_text(json.dumps(_encode(value), ensure_ascii=False, indent=2), encoding="utf-8")
+        if path.is_file():
+            shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
         temporary.replace(path)
 
 
@@ -135,12 +137,17 @@ def load_conversation(store_dir: Path, conversation_id: str, *, hydrate_artifact
     """Load one conversation, returning an empty list when absent or invalid."""
     path = store_dir / f"{conversation_id}.json"
     with _path_lock(path):
-        try:
-            data = _decode(json.loads(path.read_text(encoding="utf-8")))
-            if hydrate_artifacts:
-                data = _hydrate_artifacts(store_dir, data)
-        except (OSError, ValueError, TypeError):
+        data = None
+        for candidate in (path, path.with_suffix(path.suffix + ".bak")):
+            try:
+                data = _decode(json.loads(candidate.read_text(encoding="utf-8")))
+                break
+            except (OSError, ValueError, TypeError):
+                continue
+        if data is None:
             return []
+        if hydrate_artifacts:
+            data = _hydrate_artifacts(store_dir, data)
     if not isinstance(data, list):
         return []
     return [item for item in data if isinstance(item, dict) and item.get("role") in {"user", "assistant"}]
@@ -149,7 +156,9 @@ def load_conversation(store_dir: Path, conversation_id: str, *, hydrate_artifact
 def save_conversation(store_dir: Path, conversation_id: str, messages: list[dict]) -> Path:
     """Atomically save metadata while keeping generated files outside JSON."""
     path = store_dir / f"{conversation_id}.json"
-    _write_json_atomic(path, _externalize_artifacts(store_dir, conversation_id, messages))
+    with _path_lock(path):
+        serialized = _externalize_artifacts(store_dir, conversation_id, messages)
+        _write_json_atomic(path, serialized)
     return path
 
 
@@ -159,6 +168,7 @@ def delete_conversation(store_dir: Path, conversation_id: str) -> bool:
     with _path_lock(path):
         try:
             path.unlink()
+            path.with_suffix(path.suffix + ".bak").unlink(missing_ok=True)
             shutil.rmtree(store_dir.parent / "artifacts" / _safe_component(conversation_id), ignore_errors=True)
             return True
         except FileNotFoundError:

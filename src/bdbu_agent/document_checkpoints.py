@@ -7,17 +7,37 @@ import json
 import sqlite3
 from pathlib import Path
 
+from .document_ir import DocumentIR, parse_document_ir
+
+CHECKPOINT_PROTOCOL_VERSION = "document-ir-v1"
+
+
+def _compact_identity(value):
+    if isinstance(value, str) and len(value) > 4096:
+        return {"sha256": hashlib.sha256(value.encode("utf-8")).hexdigest(), "chars": len(value)}
+    if isinstance(value, dict):
+        return {str(key): _compact_identity(item) for key, item in sorted(value.items())}
+    if isinstance(value, (list, tuple)):
+        return [_compact_identity(item) for item in value]
+    if isinstance(value, bytes):
+        return {"sha256": hashlib.sha256(value).hexdigest(), "bytes": len(value)}
+    return value
+
 
 def document_run_key(
     prompt: str,
     model: str,
     templates: list[dict],
     document_strategy: str = "完整內容優先",
+    generation_context=None,
+    protocol_version: str = CHECKPOINT_PROTOCOL_VERSION,
 ) -> str:
     identity = {
         "prompt": prompt,
         "model": model,
         "document_strategy": document_strategy,
+        "protocol_version": protocol_version,
+        "generation_context": _compact_identity(generation_context or {}),
         "templates": [
             {"sha256": hashlib.sha256(item["data"]).hexdigest()}
             for item in templates
@@ -42,6 +62,10 @@ class DocumentCheckpointStore:
                     PRIMARY KEY(run_key, template_no, chapter_no)
                 )"""
             )
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(document_chapters)")}
+            if "ir_json" not in columns:
+                connection.execute("ALTER TABLE document_chapters ADD COLUMN ir_json TEXT NOT NULL DEFAULT ''")
+        self.cleanup(max_age_days=90, keep_recent_runs=100)
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.database, timeout=20)
@@ -74,6 +98,58 @@ class DocumentCheckpointStore:
                 (run_key, template_no, chapter_no, json.dumps(section_ids, ensure_ascii=False), content),
             )
 
+    def load_ir(
+        self,
+        run_key: str,
+        template_no: int,
+        chapter_no: int,
+        *,
+        expected_sections=(),
+        allowed_tables=(),
+        template_identity: str = "",
+    ) -> DocumentIR | None:
+        """Load typed checkpoints, converting legacy text checkpoints on demand."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT content,ir_json FROM document_chapters
+                   WHERE run_key=? AND template_no=? AND chapter_no=? AND status='complete'""",
+                (run_key, template_no, chapter_no),
+            ).fetchone()
+        if not row:
+            return None
+        if row[1]:
+            return DocumentIR.from_json(row[1])
+        return parse_document_ir(
+            row[0],
+            expected_sections=expected_sections,
+            allowed_tables=allowed_tables,
+            template_identity=template_identity,
+        )
+
+    def save_ir(
+        self,
+        run_key: str,
+        template_no: int,
+        chapter_no: int,
+        section_ids: list[str],
+        document: DocumentIR,
+        *,
+        legacy_content: str = "",
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO document_chapters(
+                    run_key,template_no,chapter_no,section_ids_json,content,status,ir_json
+                ) VALUES(?,?,?,?,?,'complete',?)
+                ON CONFLICT(run_key,template_no,chapter_no) DO UPDATE SET
+                    section_ids_json=excluded.section_ids_json,content=excluded.content,
+                    status='complete',ir_json=excluded.ir_json,updated_at=CURRENT_TIMESTAMP""",
+                (
+                    run_key, template_no, chapter_no,
+                    json.dumps(section_ids, ensure_ascii=False), legacy_content, document.to_json(),
+                ),
+            )
+
     def progress(self, run_key: str) -> dict:
         with self._connect() as connection:
             rows = connection.execute(
@@ -88,3 +164,20 @@ class DocumentCheckpointStore:
                 for row in rows
             ],
         }
+
+    def cleanup(self, *, max_age_days: int = 90, keep_recent_runs: int = 100) -> int:
+        """Remove only old, regenerable checkpoints while retaining recent runs."""
+        max_age_days = max(1, int(max_age_days))
+        keep_recent_runs = max(1, int(keep_recent_runs))
+        with self._connect() as connection:
+            before = connection.total_changes
+            connection.execute(
+                """DELETE FROM document_chapters
+                   WHERE updated_at < datetime('now', ?)
+                     AND run_key NOT IN (
+                         SELECT run_key FROM document_chapters
+                         GROUP BY run_key ORDER BY MAX(updated_at) DESC LIMIT ?
+                     )""",
+                (f"-{max_age_days} days", keep_recent_runs),
+            )
+            return connection.total_changes - before

@@ -1,4 +1,3 @@
-import base64
 import mimetypes
 import os
 import uuid
@@ -9,11 +8,14 @@ import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from src.bdbu_agent.agent_workbench import render_agent_workbench
+from src.bdbu_agent.custom_agent_workspace import render_custom_agent_workspace
 from src.bdbu_agent.artifact_builder import FORMAT_INFO, wants_artifact
 from src.bdbu_agent.document_loader import SUPPORTED_TYPES, extract_text_from_bytes, save_uploaded_file
-from src.bdbu_agent.workspace_tools import run_powershell
-from src.bdbu_agent.llm_client import behavior_instruction
+from src.bdbu_agent.llm_client import (
+    MODEL_PRIORITY_INTERACTIVE,
+    MODEL_PRIORITY_STANDARD,
+    behavior_instruction,
+)
 from src.bdbu_agent.model_keepalive import start_keepalive
 from src.bdbu_agent.conversation_store import (
     append_job_result,
@@ -40,6 +42,10 @@ from src.bdbu_agent.task_router import route_task
 from src.bdbu_agent.chat_settings import MODE_DEFAULTS, normalize_mode_settings
 from src.bdbu_agent.knowledge_index import KnowledgeIndex
 from src.bdbu_agent.knowledge_grounding import knowledge_context
+from src.bdbu_agent.input_normalizer import normalize_input_items, resolve_attachment_role as resolve_role_choice
+from src.bdbu_agent.document_ir import template_id as calculate_template_id
+from src.bdbu_agent.input_preflight import image_data_url, validate_file_payload
+from src.bdbu_agent.model_adapter import capabilities_for_model
 from src.bdbu_agent.source_registry import register_sources
 from src.bdbu_agent.office_toolchain import extract_docx_section_map
 
@@ -86,6 +92,17 @@ def render_artifact_download(artifact: dict, key: str) -> None:
         f"⬇️ 下載 {artifact['name']}", data=data, file_name=artifact["name"],
         mime=artifact.get("mime", "application/octet-stream"), key=f"download_{key}",
     )
+    audit = artifact.get("template_audit") or {}
+    warnings = audit.get("warnings") or []
+    completeness = audit.get("pdf_delivery_completeness") or audit.get("delivery_completeness")
+    if completeness and completeness.get("status") != "pass":
+        st.warning(
+            f"內容 QA 需要檢查：{completeness.get('missing_units', 0)} 個內容單位；"
+            "候選文件已保留，可先下載檢視。"
+        )
+    if warnings:
+        with st.expander(f"⚠️ 文件產製警告（{len(warnings)}）"):
+            st.json(warnings)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -124,18 +141,24 @@ if "uploader_version" not in st.session_state:
 
 with st.sidebar:
     st.header("BDBU AI 助理")
-    mode = st.radio("使用模式", ["🛠️ Agent 工作台", "💬 一般聊天", "📚 知識庫內容產製"], label_visibility="collapsed")
-    st.divider()
-    st.subheader("存取權限")
-    access_mode = st.radio("權限模式", ["工作區限制（建議）", "完整存取"], key="global_access_mode")
-    full_access_requested = access_mode == "完整存取"
-    full_access_confirmed = False
-    if full_access_requested:
-        st.error("完整存取可讀取指定路徑並執行 PowerShell，可能造成資料遺失或系統變更。")
-        full_access_confirmed = st.checkbox("我了解風險並啟用完整存取", key="global_confirm_full_access")
-    full_access = full_access_requested and full_access_confirmed
-    if full_access_requested and not full_access_confirmed:
-        st.warning("尚未確認，目前維持工作區限制。")
+    mode = st.radio(
+        "使用模式",
+        ["💬 一般聊天", "📚 知識庫內容產製", "🧰 自訂 Agent 任務"],
+        label_visibility="collapsed",
+    )
+    full_access = False
+    if mode == "🧰 自訂 Agent 任務":
+        st.divider()
+        st.subheader("Agent 存取權限")
+        access_mode = st.radio("權限模式", ["工作區限制（建議）", "完整存取"], key="global_access_mode")
+        full_access_requested = access_mode == "完整存取"
+        full_access_confirmed = False
+        if full_access_requested:
+            st.error("完整存取可讀取指定路徑、執行程式及控制桌面，可能造成資料遺失或系統變更。")
+            full_access_confirmed = st.checkbox("我了解風險並啟用完整存取", key="global_confirm_full_access")
+        full_access = full_access_requested and full_access_confirmed
+        if full_access_requested and not full_access_confirmed:
+            st.warning("尚未確認，目前維持工作區限制。")
     st.divider()
 
 if not all((BASE_URL, API_KEY)):
@@ -163,7 +186,7 @@ if chat_settings_scope:
     model_widget_key = f"active_model_{chat_settings_scope}"
 else:
     preferred_model = available_models[default_model_index]
-    model_widget_key = "active_model_agent_workbench"
+    model_widget_key = "active_model_custom_agent"
 if st.session_state.get(model_widget_key) not in available_models:
     st.session_state[model_widget_key] = preferred_model
 with st.sidebar:
@@ -183,16 +206,18 @@ with st.sidebar:
     else:
         st.warning("模型暖機失敗，送出訊息時會再次嘗試連線。")
 
-if mode == "🛠️ Agent 工作台":
-    render_agent_workbench(
-        BASE_URL,
-        API_KEY,
-        active_model,
-        KB_DIR,
-        AGENT_WORKSPACE,
+if mode == "🧰 自訂 Agent 任務":
+    render_custom_agent_workspace(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        active_model=active_model,
+        available_models=available_models,
+        kb_dir=KB_DIR,
+        workspace_root=AGENT_WORKSPACE,
+        state_dir=CONVERSATION_DIR,
+        database=Path(__file__).parent / ".bdbu_data" / "agent_tasks.sqlite3",
         full_access=full_access,
         request_timeout=REQUEST_TIMEOUT,
-        state_dir=CONVERSATION_DIR,
     )
     st.stop()
 
@@ -343,7 +368,8 @@ top_k = int(saved_mode_settings["top_k"])
 document_strategy = saved_mode_settings["document_strategy"]
 computer_use_enabled = False
 computer_use_max_steps = int(saved_mode_settings["computer_use_max_steps"])
-agent_tools_enabled = bool(saved_mode_settings["agent_tools_enabled"])
+computer_use_requested = False
+agent_tools_enabled = False if is_chat else bool(saved_mode_settings["agent_tools_enabled"])
 agent_max_rounds = int(saved_mode_settings["agent_max_rounds"])
 
 with st.sidebar:
@@ -387,39 +413,17 @@ with st.sidebar:
     web_result_count = None
     if web_enabled:
         st.caption("自動收集搜尋引擎可取得的來源，不設定人工筆數上限。")
-    agent_tools_enabled = st.toggle(
-        "🧰 Agent 多步驟工具調度",
-        key=f"agent_tools_enabled_{settings_scope}",
-        help="讓模型自行決定何時搜尋知識庫、網路、讀寫檔案及產製文件。程式與命令工具仍需要完整存取權。",
-    )
-    if agent_tools_enabled:
-        agent_max_rounds = st.slider(
-            "Agent 最大工具輪次",
-            1,
-            12,
-            key=f"agent_max_rounds_{settings_scope}",
+    if not is_chat:
+        agent_tools_enabled = st.toggle(
+            "🧰 知識產製多步驟調度",
+            key=f"agent_tools_enabled_{settings_scope}",
+            help="僅能使用知識庫、網路與任務工作區文件工具；不提供 Computer Use 或完整本機存取。",
         )
-        st.caption("每次工具執行都會留下可展開的紀錄；關閉完整存取時，只能操作 BDBU Agent 工作區。")
-    computer_use_requested = st.toggle(
-        "🖥️ Computer Use",
-        disabled=not full_access,
-        key=f"computer_use_requested_{settings_scope}",
-        help="讓模型查看螢幕並操作滑鼠與鍵盤；必須先啟用完整存取。",
-    )
-    if computer_use_requested:
-        st.error("模型將看見目前螢幕並控制滑鼠與鍵盤。請先關閉密碼、個資及其他敏感畫面，執行期間不要操作電腦。")
-        computer_use_confirmed = st.checkbox(
-            "我確認這則訊息允許模型操作目前桌面",
-            key=f"computer_use_confirm_{message_key}",
-        )
-        computer_use_max_steps = st.slider(
-            "Computer Use 最大步驟",
-            1,
-            30,
-            key=f"computer_use_max_steps_{settings_scope}",
-        )
-        computer_use_enabled = full_access and computer_use_confirmed
-        st.caption("將滑鼠移到螢幕左上角可觸發 PyAutoGUI 緊急停止；回答區也會提供停止生成按鈕。")
+        if agent_tools_enabled:
+            agent_max_rounds = st.slider(
+                "最大工具輪次", 1, 12, key=f"agent_max_rounds_{settings_scope}",
+            )
+            st.caption("需要程式、PowerShell 或桌面操作時，請改用「自訂 Agent 任務」。")
     if not is_chat:
         top_k = st.slider("擷取知識片段數", 3, 30, key=f"top_k_{settings_scope}")
         document_strategy = st.selectbox(
@@ -437,33 +441,8 @@ with st.sidebar:
         st.rerun()
 
     local_paths = []
-    local_path_text = st.session_state.get(f"local_paths_{settings_scope}", "")
-    external_tool_context = st.session_state.get(f"tool_context_{message_key}", "")
-    if full_access:
-        st.divider()
-        st.header("完整存取工具")
-        local_path_text = st.text_area(
-            "本機附件完整路徑（每行一個）", key=f"local_paths_{settings_scope}",
-            placeholder="C:\\Users\\name\\Documents\\reference.docx",
-        )
-        local_paths = [Path(line.strip().strip('"')) for line in local_path_text.splitlines() if line.strip()]
-        missing_paths = [str(path) for path in local_paths if not path.is_file()]
-        if missing_paths:
-            st.warning("找不到：\n" + "\n".join(missing_paths))
-        with st.expander("PowerShell（結果加入下一次對話）"):
-            shell_cwd_text = st.text_input("工作目錄", value=str(AGENT_WORKSPACE), key=f"shell_cwd_{message_key}")
-            shell_command = st.text_area("命令", key=f"shell_command_{message_key}")
-            shell_confirm = st.checkbox("我已檢查並同意執行此命令", key=f"shell_confirm_{message_key}")
-            shell_cwd = Path(shell_cwd_text).expanduser()
-            shell_ready = shell_cwd.is_absolute() and shell_cwd.is_dir()
-            if st.button("執行並加入對話", disabled=not (shell_ready and shell_command and shell_confirm), key=f"shell_run_{message_key}"):
-                result = run_powershell(shell_cwd, shell_command)
-                external_tool_context = f"PowerShell exit code: {result['exit_code']}\nSTDOUT:\n{result['stdout']}\nSTDERR:\n{result['stderr']}"
-                st.session_state[f"tool_context_{message_key}"] = external_tool_context
-                st.code(external_tool_context, language="text")
-            if external_tool_context and st.button("清除命令結果", key=f"clear_shell_{message_key}"):
-                st.session_state[f"tool_context_{message_key}"] = ""
-                st.rerun()
+    local_path_text = ""
+    external_tool_context = ""
 
     save_state(
         CONVERSATION_DIR,
@@ -591,6 +570,7 @@ for message_index, message in enumerate(messages):
                         save_conversation(CONVERSATION_DIR, message_key, messages)
                         st.session_state[f"pending_edit_{message_key}"] = edited_prompt.strip()
                         st.session_state[f"retry_paths_{message_key}"] = message.get("task_input_paths", [])
+                        st.session_state[f"retry_roles_{message_key}"] = message.get("task_input_roles", {})
                         st.rerun()
                     else:
                         st.warning("訊息內容不能是空白。")
@@ -664,6 +644,7 @@ def render_active_response() -> None:
                     save_conversation(CONVERSATION_DIR, message_key, current_messages)
                     st.session_state[f"pending_edit_{message_key}"] = failed_user.get("prompt", failed_user["content"])
                     st.session_state[f"retry_paths_{message_key}"] = failed_user.get("task_input_paths", [])
+                    st.session_state[f"retry_roles_{message_key}"] = failed_user.get("task_input_roles", {})
                 forget_chat_job(job_id)
                 st.session_state.pop(job_state_key, None)
                 st.rerun()
@@ -686,11 +667,31 @@ else:
     )
     format_choice = st.selectbox("交付格式", ["自動判斷"] + list(FORMAT_INFO), help="自動判斷會依照任務敘述中的檔案格式關鍵字選擇。")
 
+attachment_role_labels = ["自動判斷", "輸出範本", "參考資料", "待轉換來源"]
+attachment_role_choices = {}
+role_candidates = [
+    (f"upload:{uploaded.name}", uploaded.name)
+    for uploaded in task_files or [] if Path(uploaded.name).suffix.lower() == ".docx"
+] + [
+    (f"path:{path.resolve()}", path.name)
+    for path in local_paths if path.is_file() and path.suffix.lower() == ".docx"
+]
+if role_candidates:
+    with st.expander("📎 Word 附件用途", expanded=True):
+        st.caption("只有「輸出範本」會保留原始排版；參考資料只提供內容，不會被誤當成套版文件。")
+        for role_key, role_name in role_candidates:
+            attachment_role_choices[role_key] = st.selectbox(
+                role_name,
+                attachment_role_labels,
+                key=f"attachment_role_{message_key}_{uuid.uuid5(uuid.NAMESPACE_URL, role_key).hex[:12]}",
+            )
+
 placeholder = "輸入訊息，按 Enter 傳送…" if is_chat else "描述要產出的內容、格式、語氣與限制，按 Enter 傳送…"
 pending_edit_prompt = st.session_state.pop(f"pending_edit_{message_key}", None)
 submitted_prompt = st.chat_input(placeholder, disabled=bool(get_chat_job(st.session_state.get(job_state_key))))
 prompt = pending_edit_prompt if pending_edit_prompt is not None else submitted_prompt
 if prompt:
+    retry_role_map = st.session_state.pop(f"retry_roles_{message_key}", {})
     display_prompt = prompt
     if task_files:
         display_prompt += "\n\n附件：" + "、".join(file.name for file in task_files)
@@ -710,23 +711,43 @@ if prompt:
         attachment_names=attachment_names,
         knowledge_available=bool(kb_files),
     )
+    if is_chat:
+        task_route = {**task_route, "use_agent_loop": False, "recommended_rounds": 1}
     effective_web_enabled = task_route["use_web"]
-    effective_agent_tools_enabled = agent_tools_enabled and (
+    effective_agent_tools_enabled = (not is_chat) and agent_tools_enabled and (
         task_route["use_agent_loop"] or computer_use_enabled
     )
     effective_agent_rounds = min(agent_max_rounds, task_route["recommended_rounds"])
+    def resolve_attachment_role(name: str, *, key: str = "", persisted_path: str = "") -> str:
+        selected = attachment_role_choices.get(key) or retry_role_map.get(persisted_path) or "自動判斷"
+        return resolve_role_choice(
+            name, selected=selected, task_type=task_route["task_type"], prompt=prompt
+        )
+
     persisted_task_inputs = []
+    task_input_roles = {}
     for uploaded in task_files or []:
         try:
-            persisted_task_inputs.append(str(save_uploaded_file(uploaded, TASK_INPUT_DIR)))
+            saved_path = str(save_uploaded_file(uploaded, TASK_INPUT_DIR))
+            persisted_task_inputs.append(saved_path)
+            task_input_roles[saved_path] = resolve_attachment_role(
+                uploaded.name, key=f"upload:{uploaded.name}", persisted_path=saved_path
+            )
         except Exception:
             pass
     persisted_task_inputs.extend(
         str(path) for path in valid_local_paths if path.resolve().is_relative_to(retry_root)
     )
+    for path in valid_local_paths:
+        if path.resolve().is_relative_to(retry_root):
+            path_key = str(path)
+            task_input_roles[path_key] = resolve_attachment_role(
+                path.name, key=f"path:{path.resolve()}", persisted_path=path_key
+            )
     messages.append({
         "role": "user", "content": display_prompt, "prompt": prompt, "id": len(messages),
         "task_input_paths": list(dict.fromkeys(persisted_task_inputs)),
+        "task_input_roles": task_input_roles,
     })
     save_conversation(CONVERSATION_DIR, message_key, messages)
     if is_chat:
@@ -762,9 +783,11 @@ if prompt:
         template_inputs = [
             (uploaded.name, uploaded.getvalue()) for uploaded in task_files or []
             if Path(uploaded.name).suffix.lower() == ".docx"
+            and resolve_attachment_role(uploaded.name, key=f"upload:{uploaded.name}") == "template"
         ] + [
             (path.name, path.read_bytes()) for path in valid_local_paths
             if path.suffix.lower() == ".docx"
+            and resolve_attachment_role(path.name, key=f"path:{path.resolve()}", persisted_path=str(path)) == "template"
         ]
         for template_name, template_data in template_inputs:
             try:
@@ -821,8 +844,8 @@ if prompt:
             suffix = Path(uploaded.name).suffix.lower()
             if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
                 mime = mimetypes.guess_type(uploaded.name)[0] or "image/png"
-                encoded = base64.b64encode(uploaded.getvalue()).decode("ascii")
-                image_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+                url, _image_audit = image_data_url(uploaded.name, uploaded.getvalue())
+                image_parts.append({"type": "image_url", "image_url": {"url": url}})
             else:
                 try:
                     extracted = extract_text_from_bytes(uploaded.name, uploaded.getvalue())
@@ -833,8 +856,8 @@ if prompt:
             suffix = path.suffix.lower()
             if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
                 mime = mimetypes.guess_type(path.name)[0] or "image/png"
-                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-                image_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+                url, _image_audit = image_data_url(path.name, path.read_bytes())
+                image_parts.append({"type": "image_url", "image_url": {"url": url}})
             else:
                 try:
                     extracted = extract_text_from_bytes(path.name, path.read_bytes())
@@ -870,8 +893,8 @@ if prompt:
             suffix = Path(uploaded.name).suffix.lower()
             if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
                 mime = mimetypes.guess_type(uploaded.name)[0] or "image/png"
-                encoded = base64.b64encode(uploaded.getvalue()).decode("ascii")
-                knowledge_image_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+                url, _image_audit = image_data_url(uploaded.name, uploaded.getvalue())
+                knowledge_image_parts.append({"type": "image_url", "image_url": {"url": url}})
             else:
                 try:
                     text = extract_text_from_bytes(uploaded.name, uploaded.getvalue())
@@ -882,8 +905,8 @@ if prompt:
             suffix = path.suffix.lower()
             if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
                 mime = mimetypes.guess_type(path.name)[0] or "image/png"
-                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-                knowledge_image_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+                url, _image_audit = image_data_url(path.name, path.read_bytes())
+                knowledge_image_parts.append({"type": "image_url", "image_url": {"url": url}})
             else:
                 try:
                     text = extract_text_from_bytes(path.name, path.read_bytes())
@@ -893,7 +916,15 @@ if prompt:
         selected = KNOWLEDGE_INDEX.search(prompt, top_k=top_k)
         knowledge_text = knowledge_context(selected)
         attachments_text = "\n\n".join(attachment_sections)
-        template_names = [uploaded.name for uploaded in task_files or []]
+        template_names = [
+            uploaded.name for uploaded in task_files or []
+            if resolve_attachment_role(uploaded.name, key=f"upload:{uploaded.name}") == "template"
+        ] + [
+            path.name for path in valid_local_paths
+            if resolve_attachment_role(
+                path.name, key=f"path:{path.resolve()}", persisted_path=str(path)
+            ) == "template"
+        ]
         multi_file_instruction = ""
         if len(template_names) > 1 and wants_artifact(prompt):
             suggested_names = [f"{Path(name).stem}_產出{Path(name).suffix or '.docx'}" for name in template_names]
@@ -937,16 +968,25 @@ if prompt:
     should_build_file = wants_artifact(prompt) or task_route["task_type"] in {
         "template_document", "knowledge_document"
     }
-    background_templates = [
+    template_candidates = [
         {"name": uploaded.name, "data": uploaded.getvalue()}
         for uploaded in task_files or []
         if Path(uploaded.name).suffix.lower() == ".docx"
+        and resolve_attachment_role(uploaded.name, key=f"upload:{uploaded.name}") == "template"
     ] + [
         {"name": path.name, "data": path.read_bytes()}
         for path in valid_local_paths
         if path.suffix.lower() == ".docx"
-        and not any(uploaded.name == path.name for uploaded in task_files or [])
+        and resolve_attachment_role(path.name, key=f"path:{path.resolve()}", persisted_path=str(path)) == "template"
     ]
+    background_templates = []
+    seen_template_ids = set()
+    for candidate in template_candidates:
+        identity = calculate_template_id(candidate["data"])
+        if identity in seen_template_ids:
+            continue
+        seen_template_ids.add(identity)
+        background_templates.append({**candidate, "template_id": identity})
     document_assets = [
         {
             "name": uploaded.name,
@@ -984,7 +1024,7 @@ if prompt:
             report=report,
             cancelled=cancelled,
             register_cancel_handler=register_cancel_handler,
-            computer_use_enabled=computer_use_enabled,
+            computer_use_enabled=False,
             computer_use_max_steps=computer_use_max_steps,
             agent_tools_enabled=effective_agent_tools_enabled,
             agent_max_rounds=effective_agent_rounds,
@@ -992,7 +1032,7 @@ if prompt:
             kb_dir=KB_DIR,
             knowledge_enabled=not is_chat,
             web_tool_enabled=effective_web_enabled,
-            full_access=full_access,
+            full_access=False,
             task_route=task_route,
             request_approval=lambda request: wait_for_job_approval(job_id, request),
             source_registrar=lambda items: register_sources(
@@ -1002,16 +1042,57 @@ if prompt:
             knowledge_chunks=selected if not is_chat else [],
             document_strategy=document_strategy,
             document_assets=document_assets,
+            model_priority=(
+                MODEL_PRIORITY_INTERACTIVE if is_chat else MODEL_PRIORITY_STANDARD
+            ),
         )
 
     def persist_background_result(assistant_message):
         append_job_result(CONVERSATION_DIR, message_key, job_id, assistant_message)
+
+    typed_attachments = [
+        {
+            "name": uploaded.name,
+            "mime": mimetypes.guess_type(uploaded.name)[0] or "application/octet-stream",
+            "size": len(uploaded.getvalue()),
+            "source": "upload",
+            "role": resolve_attachment_role(uploaded.name, key=f"upload:{uploaded.name}"),
+        }
+        for uploaded in task_files or []
+    ] + [
+        {
+            "name": path.name,
+            "mime": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+            "size": path.stat().st_size,
+            "path": str(path),
+            "source": "local_path",
+            "role": resolve_attachment_role(path.name, key=f"path:{path.resolve()}", persisted_path=str(path)),
+        }
+        for path in valid_local_paths
+    ]
+    typed_input_items = normalize_input_items(
+        prompt,
+        typed_attachments,
+        task_type=task_route["task_type"],
+        constraints={
+            "format_choice": format_choice,
+            "document_strategy": document_strategy,
+            "response_speed": response_speed,
+            "reasoning_level": reasoning_level,
+            "full_access": False,
+        },
+    )
+    model_capabilities = capabilities_for_model(active_model, BASE_URL)
 
     start_chat_job(
         job_id,
         generate_in_background,
         persist_background_result,
         queue_key=BASE_URL,
+        conversation_id=message_key,
+        model=active_model,
+        provider=model_capabilities.provider,
+        input_items=typed_input_items,
     )
     st.session_state[job_state_key] = job_id
     if task_files:

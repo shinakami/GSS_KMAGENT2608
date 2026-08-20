@@ -41,6 +41,14 @@ def test_invalid_conversation_returns_empty_list(tmp_path):
     assert load_conversation(tmp_path, "general_chat") == []
 
 
+def test_conversation_recovers_from_last_valid_backup(tmp_path):
+    save_conversation(tmp_path, "chat", [{"role": "user", "content": "first"}])
+    save_conversation(tmp_path, "chat", [{"role": "user", "content": "second"}])
+    (tmp_path / "chat.json").write_text("broken", encoding="utf-8")
+
+    assert load_conversation(tmp_path, "chat")[0]["content"] == "first"
+
+
 def test_non_binary_data_field_is_not_removed(tmp_path):
     messages = [{"role": "assistant", "content": "ok", "metadata": {"data": "keep-me"}}]
     save_conversation(tmp_path, "chat", messages)

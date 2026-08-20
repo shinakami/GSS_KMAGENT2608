@@ -16,6 +16,8 @@ from docx.shared import Inches
 
 from pypdf import PdfReader, PdfWriter
 
+from .document_ir import DocumentIR, document_ir_to_writer_text, normalize_document_text
+
 
 SUPPORTED_TEMPLATE_EXTENSIONS = {".docx", ".pptx", ".xlsx", ".pdf"}
 XML_TEXT_TAGS = {
@@ -225,7 +227,12 @@ def validate_docx_package(data: bytes) -> dict:
     return {"status": "valid", "errors": [], "required_parts": len(required)}
 
 
-def audit_docx_template_fidelity(reference: bytes, output: bytes) -> dict:
+def audit_docx_template_fidelity(
+    reference: bytes,
+    output: bytes,
+    *,
+    allow_structural_growth: bool = False,
+) -> dict:
     """Prove that template structure was preserved, allowing approved enrichments."""
     with zipfile.ZipFile(BytesIO(reference), "r") as before, zipfile.ZipFile(BytesIO(output), "r") as after:
         before_names = set(before.namelist())
@@ -260,7 +267,10 @@ def audit_docx_template_fidelity(reference: bytes, output: bytes) -> dict:
     for label, tag in structural_tags.items():
         before_count = sum(1 for _ in before_root.iter(tag))
         after_count = sum(1 for _ in after_root.iter(tag))
-        if label == "drawings" and after_count >= before_count:
+        growth_allowed = label == "drawings" or (
+            allow_structural_growth and label in {"tables", "content_controls", "bookmarks"}
+        )
+        if growth_allowed and after_count >= before_count:
             structures[label] = after_count
             continue
         if before_count != after_count:
@@ -268,6 +278,7 @@ def audit_docx_template_fidelity(reference: bytes, output: bytes) -> dict:
         structures[label] = before_count
     return {
         "status": "preserved",
+        "allow_structural_growth": allow_structural_growth,
         "changed_parts": changed_parts,
         "added_parts": added_parts,
         "structures": structures,
@@ -310,19 +321,23 @@ def repair_docx_compatibility_namespaces(data: bytes) -> tuple[bytes, dict]:
 
 def _plain_word_text(value: str) -> str:
     """Convert common model-authored Markdown/LaTeX inline syntax to plain Word text."""
-    text = str(value)
-    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
-    text = re.sub(r"__(.*?)__", r"\1", text)
-    text = re.sub(r"`([^`]*)`", r"\1", text)
-    text = re.sub(r"\\xrightarrow\s*\{([^{}]*)\}", r"—\1→", text)
-    text = re.sub(r"\\xleftarrow\s*\{([^{}]*)\}", r"←\1—", text)
-    text = re.sub(r"\\rightarrow\b", "→", text)
-    text = re.sub(r"\\leftarrow\b", "←", text)
-    text = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}", "", text)
-    text = re.sub(r"\\[A-Za-z]+\s*\{([^{}]*)\}", r"\1", text)
-    text = re.sub(r"\\[A-Za-z]+\b", "", text)
-    text = re.sub(r"\$([^$]+)\$", r"\1", text)
-    return text.replace("**", "").replace("__", "").strip()
+    return normalize_document_text(value)
+
+
+def apply_document_ir_to_docx(
+    data: bytes,
+    document: DocumentIR,
+    *,
+    allowed_table_ids: list[str] | tuple[str, ...] = (),
+    document_strategy: str = "完整內容優先",
+) -> tuple[bytes, dict]:
+    """Write only validated DocumentIR through the existing OOXML engine."""
+    writer_text = document_ir_to_writer_text(document, allowed_table_ids)
+    output, audit = apply_generated_content_to_docx(data, writer_text, document_strategy)
+    audit["input_contract"] = "DocumentIR"
+    audit["document_ir_schema_version"] = document.schema_version
+    audit["document_ir_warnings"] = list(document.warnings)
+    return output, audit
 
 
 def _generated_content_blocks(content: str) -> list[str]:
@@ -439,7 +454,7 @@ def _generated_table_blocks(content: str) -> list[dict]:
             if field_id not in target["headers"]:
                 target["headers"].append(field_id)
             continue
-        if active and line.startswith("|") and line.endswith("|"):
+        if active and "|" in line:
             cells = _split_markdown_row(line)
             if cells and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
                 continue
@@ -454,6 +469,124 @@ def _generated_table_blocks(content: str) -> list[dict]:
 
 def _normalize_slot_id(value: str) -> str:
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(value).lower())
+
+
+def _orphan_table_as_paragraphs(table_id: str, lines: list[str]) -> list[str]:
+    """Preserve an unplaceable generated table as readable body paragraphs."""
+    rows: list[list[str]] = []
+    prose: list[str] = []
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "|" in line:
+            cells = _split_markdown_row(line)
+            if cells and all(re.fullmatch(r":?-{3,}:?", cell.replace(" ", "")) for cell in cells):
+                continue
+            rows.append(cells)
+        else:
+            plain = _plain_word_text(line)
+            if plain:
+                prose.append(plain)
+    converted = [f"表格內容：{table_id}"]
+    if rows:
+        headers = rows[0]
+        for values in rows[1:]:
+            pairs = [
+                f"{headers[index] or f'欄位 {index + 1}'}：{value}"
+                for index, value in enumerate(values)
+                if value and index < len(headers)
+            ]
+            if pairs:
+                converted.append("；".join(pairs))
+        if len(rows) == 1:
+            converted.append("；".join(value for value in headers if value))
+    converted.extend(prose)
+    return converted
+
+
+def normalize_generated_table_contracts(
+    content: str, allowed_tables: list[dict] | set[str] | tuple[str, ...]
+) -> tuple[str, dict]:
+    """Keep valid table contracts and preserve unknown ones as body content.
+
+    Local models occasionally invent friendly table IDs even when the template
+    contract provides exact permanent IDs. Unknown tables must not disappear: if
+    no Word table exists for an ID, their rows are converted to normal paragraphs
+    in the current section so the document remains complete and Word-safe.
+    """
+    if isinstance(allowed_tables, (set, tuple)):
+        canonical = {_normalize_slot_id(value): str(value) for value in allowed_tables}
+    else:
+        canonical = {
+            _normalize_slot_id(item.get("table_id", "")): str(item.get("table_id", ""))
+            for item in allowed_tables
+            if item.get("table_id")
+        }
+    lines = str(content).replace("\r\n", "\n").split("\n")
+    output: list[str] = []
+    converted: list[dict] = []
+    converted_inline: list[dict] = []
+    index = 0
+    while index < len(lines):
+        marker = re.fullmatch(r"\s*\[\[TABLE:([^\]]+)\]\]\s*", lines[index], re.IGNORECASE)
+        if not marker:
+            # Models sometimes add a useful Markdown table inside a section even
+            # though that table was not part of the template contract.  It must
+            # not be mapped into an unrelated Word table, but silently dropping
+            # it is data loss. Convert the complete table into readable section
+            # paragraphs so every header and value survives deterministically.
+            current = lines[index].strip()
+            next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
+            next_cells = _split_markdown_row(next_line) if "|" in next_line else []
+            is_separator = bool(next_cells) and all(
+                re.fullmatch(r":?-{3,}:?", cell.replace(" ", "")) for cell in next_cells
+            )
+            if current.count("|") >= 2 and is_separator:
+                body = [lines[index], lines[index + 1]]
+                index += 2
+                while index < len(lines):
+                    candidate = lines[index].strip()
+                    if candidate.count("|") < 2:
+                        break
+                    body.append(lines[index])
+                    index += 1
+                paragraphs = _orphan_table_as_paragraphs("inline_markdown_table", body)
+                output.extend(paragraphs)
+                converted_inline.append({"rows": max(0, len(body) - 2), "paragraphs": len(paragraphs)})
+                continue
+            output.append(lines[index])
+            index += 1
+            continue
+        requested_id = marker.group(1).strip()
+        normalized = _normalize_slot_id(requested_id)
+        body: list[str] = []
+        index += 1
+        while index < len(lines):
+            if re.fullmatch(r"\s*\[\[END_TABLE\]\]\s*", lines[index], re.IGNORECASE):
+                index += 1
+                break
+            if re.fullmatch(r"\s*\[\[(?:TABLE|SECTION):[^\]]+\]\].*", lines[index], re.IGNORECASE):
+                break
+            body.append(lines[index])
+            index += 1
+        if normalized in canonical:
+            output.extend([f"[[TABLE:{canonical[normalized]}]]", *body, "[[END_TABLE]]"])
+            continue
+        paragraphs = _orphan_table_as_paragraphs(requested_id, body)
+        output.extend(paragraphs)
+        converted.append({
+            "table_id": requested_id,
+            "reason": "template_has_no_matching_table",
+            "paragraphs": len(paragraphs),
+        })
+    return "\n".join(output), {
+        "allowed_table_ids": list(canonical.values()),
+        "converted_unknown_tables": converted,
+        "converted_count": len(converted),
+        "converted_inline_tables": converted_inline,
+        "converted_inline_count": len(converted_inline),
+    }
 
 
 _FIELD_ALIASES = {
@@ -839,6 +972,54 @@ def _set_cell_text(cell: ET._Element, value: str) -> int:
     return changed
 
 
+def _clone_ooxml_state(root: ET._Element) -> dict[str, int]:
+    numeric_values = []
+    for xpath, attribute in (
+        (f".//{{{WORD_NS}}}bookmarkStart", f"{{{WORD_NS}}}id"),
+        (f".//{{{WORD_NS}}}sdtPr/{{{WORD_NS}}}id", f"{{{WORD_NS}}}val"),
+        (".//{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}docPr", "id"),
+        (".//{http://schemas.openxmlformats.org/drawingml/2006/picture}cNvPr", "id"),
+    ):
+        for element in root.findall(xpath):
+            try:
+                numeric_values.append(int(element.get(attribute, "0")))
+            except ValueError:
+                continue
+    return {"next_numeric": max(numeric_values or [0]) + 1}
+
+
+def _reassign_cloned_ooxml_ids(clone: ET._Element, state: dict[str, int]) -> None:
+    """Prevent duplicate Word IDs when a template table is repeated."""
+    bookmark_ids: dict[str, str] = {}
+    for start in clone.findall(f".//{{{WORD_NS}}}bookmarkStart"):
+        old = start.get(f"{{{WORD_NS}}}id", "")
+        new = str(state["next_numeric"])
+        state["next_numeric"] += 1
+        start.set(f"{{{WORD_NS}}}id", new)
+        bookmark_ids[old] = new
+        name = start.get(f"{{{WORD_NS}}}name")
+        if name and not name.startswith("_"):
+            start.set(f"{{{WORD_NS}}}name", f"{name}_{new}")
+    for end in clone.findall(f".//{{{WORD_NS}}}bookmarkEnd"):
+        old = end.get(f"{{{WORD_NS}}}id", "")
+        if old in bookmark_ids:
+            end.set(f"{{{WORD_NS}}}id", bookmark_ids[old])
+
+    for element, attribute in [
+        *[(item, f"{{{WORD_NS}}}val") for item in clone.findall(f".//{{{WORD_NS}}}sdtPr/{{{WORD_NS}}}id")],
+        *[(item, "id") for item in clone.findall(".//{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}docPr")],
+        *[(item, "id") for item in clone.findall(".//{http://schemas.openxmlformats.org/drawingml/2006/picture}cNvPr")],
+    ]:
+        element.set(attribute, str(state["next_numeric"]))
+        state["next_numeric"] += 1
+
+    for paragraph in clone.findall(f".//{{{WORD_NS}}}p"):
+        if paragraph.get(f"{{{WORD_2010_NS}}}paraId") is not None:
+            paragraph.set(f"{{{WORD_2010_NS}}}paraId", uuid.uuid4().hex[:8].upper())
+        if paragraph.get(f"{{{WORD_2010_NS}}}textId") is not None:
+            paragraph.set(f"{{{WORD_2010_NS}}}textId", uuid.uuid4().hex[:8].upper())
+
+
 def _resolve_table_schema(requested_id: str, schemas: list[dict]) -> dict | None:
     normalized = _normalize_slot_id(requested_id)
     exact = [item for item in schemas if _normalize_slot_id(item["table_id"]) == normalized]
@@ -857,9 +1038,11 @@ def _apply_generated_tables(
     body = root.find(f"{{{WORD_NS}}}body")
     elements = [] if body is None else body.findall(f"{{{WORD_NS}}}tbl")
     schemas = schema.get("tables", [])
+    clone_state = _clone_ooxml_state(root)
     audit = {
         "requested_tables": len(generated_tables), "matched_tables": 0,
         "written_rows": 0, "inserted_rows": 0, "written_cells": 0,
+        "inserted_tables": 0,
         "unmatched_tables": [], "unmatched_fields": [], "strategy_omitted_rows": 0,
     }
     for generated in generated_tables:
@@ -879,7 +1062,10 @@ def _apply_generated_tables(
             continue
         fields = target.get("fields", [])
         if target.get("layout") == "form":
-            incoming = next(iter(generated.get("rows", [])), {})
+            incoming_rows = list(generated.get("rows", []))
+            if document_strategy != "完整內容優先" and len(incoming_rows) > 1:
+                audit["strategy_omitted_rows"] += len(incoming_rows) - 1
+                incoming_rows = incoming_rows[:1]
             field_targets = {
                 item["field_id"]: item for item in fields
             }
@@ -889,23 +1075,42 @@ def _apply_generated_tables(
             title_targets = {
                 _normalize_slot_id(item["title"]): item for item in fields
             }
-            wrote_row = False
-            for incoming_field, value in incoming.items():
-                normalized = _normalize_slot_id(incoming_field)
-                semantic = _semantic_field_id(incoming_field)
-                field = field_targets.get(semantic) or normalized_targets.get(normalized) or title_targets.get(normalized)
-                if field is None:
-                    audit["unmatched_fields"].append({"table_id": target["table_id"], "field": incoming_field})
-                    continue
-                row_index = int(field.get("row", 0))
-                column = int(field.get("column", 0))
-                if row_index >= len(rows) or column >= len(rows[row_index]):
-                    audit["unmatched_fields"].append({"table_id": target["table_id"], "field": incoming_field})
-                    continue
-                audit["written_cells"] += _set_cell_text(rows[row_index][column], _plain_word_text(value))
-                wrote_row = True
-            if wrote_row:
-                audit["written_rows"] += 1
+            prototype = deepcopy(table)
+            current_table = table
+            for record_index, incoming in enumerate(incoming_rows):
+                if record_index:
+                    current_table = deepcopy(prototype)
+                    _reassign_cloned_ooxml_ids(current_table, clone_state)
+                    current_rows = _table_rows(current_table)
+                    for field in fields:
+                        row_index = int(field.get("row", 0))
+                        column = int(field.get("column", 0))
+                        if row_index < len(current_rows) and column < len(current_rows[row_index]):
+                            _set_cell_text(current_rows[row_index][column], "")
+                    table.addnext(current_table)
+                    table = current_table
+                    audit["inserted_tables"] += 1
+                    audit["inserted_rows"] += 1
+                current_rows = _table_rows(current_table)
+                wrote_row = False
+                for incoming_field, value in incoming.items():
+                    normalized = _normalize_slot_id(incoming_field)
+                    semantic = _semantic_field_id(incoming_field)
+                    field = field_targets.get(semantic) or normalized_targets.get(normalized) or title_targets.get(normalized)
+                    if field is None:
+                        audit["unmatched_fields"].append({"table_id": target["table_id"], "field": incoming_field})
+                        continue
+                    row_index = int(field.get("row", 0))
+                    column = int(field.get("column", 0))
+                    if row_index >= len(current_rows) or column >= len(current_rows[row_index]):
+                        audit["unmatched_fields"].append({"table_id": target["table_id"], "field": incoming_field})
+                        continue
+                    audit["written_cells"] += _set_cell_text(
+                        current_rows[row_index][column], _plain_word_text(value)
+                    )
+                    wrote_row = True
+                if wrote_row:
+                    audit["written_rows"] += 1
             audit["matched_tables"] += 1
             continue
         field_columns = {item["field_id"]: item["column"] for item in fields}
@@ -1165,6 +1370,24 @@ def apply_generated_content_to_docx(
         omitted_targeted_blocks += len(table_audit.get("unmatched_tables", []))
         omitted_targeted_blocks += len(table_audit.get("unmatched_fields", []))
 
+        section_mapping = []
+        for section_id in dict.fromkeys(
+            item.get("section_id") for item in structured_blocks
+            if item.get("explicit_target") and item.get("section_id")
+        ):
+            expected_indexes = [
+                index for index, item in enumerate(structured_blocks)
+                if item.get("explicit_target") and item.get("section_id") == section_id
+            ]
+            written_indexes = [index for index in expected_indexes if index in consumed]
+            section_mapping.append({
+                "section_id": section_id,
+                "expected_blocks": len(expected_indexes),
+                "written_blocks": len(written_indexes),
+                "missing_blocks": len(expected_indexes) - len(written_indexes),
+                "status": "pass" if len(expected_indexes) == len(written_indexes) else "failed",
+            })
+
         changed_nodes = 0
         for slot in paragraph_slots:
             if id(slot) not in assignments:
@@ -1195,6 +1418,7 @@ def apply_generated_content_to_docx(
         "strategy_condensed_blocks": strategy_omitted_blocks,
         "permanent_ids": permanent_ids,
         "table_mapping": table_audit,
+        "section_mapping": section_mapping,
         "matched_stable_slots": matched_stable_slots,
         "content_blocks": len(structured_blocks),
         "heading_blocks": len(generated_by_kind["heading"]),

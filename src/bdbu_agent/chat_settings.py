@@ -10,7 +10,7 @@ MODE_DEFAULTS = {
         "response_speed": "平衡",
         "reasoning_level": "中",
         "web_enabled": False,
-        "agent_tools_enabled": True,
+        "agent_tools_enabled": False,
         "agent_max_rounds": 6,
         "computer_use_requested": False,
         "computer_use_max_steps": 8,
@@ -47,6 +47,11 @@ def normalize_mode_settings(scope: str, value: object, available_models: list[st
             settings["model"] = value["model"]
     selected_model = settings.get("model", default_model)
     settings["model"] = selected_model if selected_model in available_models else default_model
+    if scope == "general_chat":
+        # This is a hard product boundary, not a remembered UI preference.
+        settings["agent_tools_enabled"] = False
+        settings["computer_use_requested"] = False
+        settings["local_paths"] = ""
     if not isinstance(settings.get("system_prompt"), str) or not settings["system_prompt"].strip():
         settings["system_prompt"] = MODE_DEFAULTS[scope]["system_prompt"]
     settings["temperature"] = max(0.0, min(2.0, float(settings["temperature"])))

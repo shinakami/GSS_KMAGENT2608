@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .response_protocol import ItemType, ResponseItem, RunEvent, RunStatus, RunStore
+
 
 class ChatJobCancelled(Exception):
     """Raised when a user intentionally stops a generation."""
@@ -41,15 +43,28 @@ class ChatJob:
 _jobs: dict[str, ChatJob] = {}
 _jobs_lock = threading.Lock()
 _store_path: Path | None = None
+_run_store: RunStore | None = None
+
+
+def _protocol_status(status: str) -> str:
+    return {
+        "complete": RunStatus.COMPLETED,
+        "cancelled": RunStatus.CANCELLED,
+        "awaiting_approval": RunStatus.AWAITING_APPROVAL,
+        "cancelling": RunStatus.CANCELLING,
+        "failed": RunStatus.FAILED,
+        "running": RunStatus.RUNNING,
+    }.get(status, RunStatus.QUEUED)
 
 
 def configure_job_store(path: Path) -> None:
     """Enable durable job progress and close jobs abandoned by a prior process."""
-    global _store_path
+    global _store_path, _run_store
     resolved = Path(path).resolve()
     if _store_path == resolved:
         return
     _store_path = resolved
+    _run_store = RunStore(resolved.with_name("agent_runs.sqlite3"))
     _store_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(_store_path) as connection:
         connection.execute("PRAGMA journal_mode=WAL")
@@ -119,11 +134,24 @@ def start_chat_job(
     on_complete: Callable[[dict], None],
     *,
     queue_key: str = "default",
+    conversation_id: str = "default",
+    model: str = "",
+    provider: str = "gss",
+    input_items: list[ResponseItem | dict[str, Any]] | None = None,
 ) -> ChatJob:
     job = ChatJob(queue_key=queue_key, on_complete=on_complete)
     with _jobs_lock:
         _jobs[job_id] = job
     _persist_job(job_id, job, queue_key, force=True)
+    if _run_store is not None:
+        _run_store.create_run(
+            job_id,
+            conversation_id,
+            model=model,
+            provider=provider,
+            metadata={"queue_key": queue_key},
+            items=input_items or [],
+        )
 
     def report(
         text: str = "",
@@ -155,6 +183,14 @@ def start_chat_job(
                 if not job.events or any(event.get(key) != job.events[-1].get(key) for key in ("stage", "progress", "detail")):
                     job.events.append(event)
                     job.events = job.events[-120:]
+                    if _run_store is not None:
+                        _run_store.append_event(job_id, RunEvent(
+                            type=f"run.{kind}",
+                            status=_protocol_status(job.status),
+                            stage=event["stage"],
+                            progress=event["progress"],
+                            detail=event["detail"],
+                        ))
             _persist_job(job_id, job, queue_key)
 
     def register_cancel_handler(handler: Callable[[], None]) -> None:
@@ -176,6 +212,10 @@ def start_chat_job(
                 job.stage = "模型佇列已取得執行權"
                 job.detail = "開始執行背景任務"
                 _persist_job(job_id, job, queue_key, force=True)
+                if _run_store is not None:
+                    _run_store.append_event(job_id, RunEvent(
+                        "run.in_progress", RunStatus.RUNNING, job.stage, job.progress, job.detail
+                    ))
             result = generate(report, job.cancel_event.is_set, register_cancel_handler)
             with job.lock:
                 job.stage = "已完成"
@@ -190,6 +230,58 @@ def start_chat_job(
                 })
                 workflow = {"stage": job.stage, "progress": 100, "events": list(job.events)}
             result.setdefault("workflow", workflow)
+            if _run_store is not None:
+                _run_store.append_item(job_id, ResponseItem(
+                    ItemType.ASSISTANT_MESSAGE,
+                    result.get("content", ""),
+                    role="assistant",
+                ))
+                for trace in result.get("tool_trace") or []:
+                    call_item = _run_store.append_item(job_id, ResponseItem(
+                        ItemType.TOOL_CALL,
+                        None,
+                        metadata={
+                            "name": trace.get("tool"),
+                            "arguments": trace.get("arguments", {}),
+                        },
+                    ))
+                    _run_store.append_item(job_id, ResponseItem(
+                        ItemType.TOOL_RESULT,
+                        trace.get("result") or trace.get("error") or "",
+                        metadata={
+                            "tool_call_id": call_item.id,
+                            "name": trace.get("tool"),
+                            "is_error": bool(trace.get("error")),
+                        },
+                    ))
+                for source in result.get("sources") or []:
+                    _run_store.append_item(job_id, ResponseItem(
+                        ItemType.CITATION,
+                        None,
+                        metadata={
+                            "citation_id": source.get("citation_id"),
+                            "title": source.get("title"),
+                            "url": source.get("url"),
+                        },
+                    ))
+                if result.get("citation_audit") or result.get("knowledge_audit"):
+                    _run_store.append_item(job_id, ResponseItem(
+                        ItemType.VALIDATION_RESULT,
+                        {
+                            "citations": result.get("citation_audit"),
+                            "knowledge": result.get("knowledge_audit"),
+                        },
+                    ))
+                for artifact in [result.get("artifact"), *(result.get("artifacts") or [])]:
+                    if isinstance(artifact, dict):
+                        _run_store.append_item(job_id, ResponseItem(
+                            ItemType.ARTIFACT,
+                            None,
+                            metadata={key: value for key, value in artifact.items() if key != "data"},
+                        ))
+                _run_store.append_event(job_id, RunEvent(
+                    "run.completed", RunStatus.COMPLETED, job.stage, 100, job.detail
+                ))
             on_complete(result)
             with job.lock:
                 job.result = result
@@ -214,6 +306,13 @@ def start_chat_job(
                 "stopped": True,
                 "workflow": workflow,
             }
+            if _run_store is not None:
+                _run_store.append_item(job_id, ResponseItem(
+                    ItemType.ASSISTANT_MESSAGE, result["content"], role="assistant"
+                ))
+                _run_store.append_event(job_id, RunEvent(
+                    "run.cancelled", RunStatus.CANCELLED, job.stage, job.progress, job.detail
+                ))
             try:
                 on_complete(result)
                 with job.lock:
@@ -239,6 +338,14 @@ def start_chat_job(
                 })
                 job.status = "failed"
                 _persist_job(job_id, job, queue_key, force=True)
+                if _run_store is not None:
+                    _run_store.append_item(job_id, ResponseItem(
+                        ItemType.ERROR,
+                        {"type": type(exc).__name__, "message": str(exc)},
+                    ))
+                    _run_store.append_event(job_id, RunEvent(
+                        "run.failed", RunStatus.FAILED, job.stage, job.progress, job.detail
+                    ))
 
     # Workflows run independently. Model calls themselves are serialized by
     # llm_client, so web I/O, approvals and document rendering never occupy the
@@ -267,6 +374,27 @@ def get_chat_job(job_id: str | None) -> dict[str, Any] | None:
             "live_output": job.live_output,
             "approval_request": dict(job.approval_request) if job.approval_request else None,
         }
+
+
+def get_agent_run(job_id: str | None) -> dict[str, Any] | None:
+    """Return the durable typed run ledger for diagnostics and UI recovery."""
+    if not job_id or _run_store is None:
+        return None
+    run = _run_store.get_run(job_id)
+    if run is None:
+        return None
+    return {
+        "id": run.id,
+        "conversation_id": run.conversation_id,
+        "status": run.status,
+        "model": run.model,
+        "provider": run.provider,
+        "metadata": run.metadata,
+        "created_at": run.created_at,
+        "updated_at": run.updated_at,
+        "items": run.items,
+        "events": run.events,
+    }
 
 
 def emit_progress(
@@ -315,12 +443,20 @@ def cancel_chat_job(job_id: str | None) -> bool:
             job.result = queued_result
             callback = job.on_complete
             _persist_job(job_id, job, job.queue_key, force=True)
+            if _run_store is not None:
+                _run_store.append_event(job_id, RunEvent(
+                    "run.cancelled", RunStatus.CANCELLED, job.stage, job.progress, job.detail
+                ))
         else:
             job.status = "cancelling"
             job.cancel_event.set()
             handler = job.cancel_handler
             job.approval_event.set()
             _persist_job(job_id, job, job.queue_key, force=True)
+            if _run_store is not None:
+                _run_store.append_event(job_id, RunEvent(
+                    "run.cancelling", RunStatus.CANCELLING, job.stage, job.progress, job.detail
+                ))
     if queued_result is not None:
         if callback:
             try:
@@ -354,6 +490,16 @@ def wait_for_job_approval(job_id: str, request: dict[str, Any]) -> bool:
         job.stage = "等待操作核准"
         job.detail = str(request.get("summary") or request.get("action") or "請確認本機操作")
         _persist_job(job_id, job, job.queue_key, force=True)
+        if _run_store is not None:
+            _run_store.append_item(job_id, ResponseItem(
+                ItemType.APPROVAL_REQUEST,
+                {key: value for key, value in request.items() if key != "arguments"},
+                metadata={"arguments": request.get("arguments", {})},
+            ))
+            _run_store.append_event(job_id, RunEvent(
+                "run.awaiting_approval", RunStatus.AWAITING_APPROVAL,
+                job.stage, job.progress, job.detail,
+            ))
     while not job.approval_event.wait(0.25):
         if job.cancel_event.is_set():
             raise ChatJobCancelled()

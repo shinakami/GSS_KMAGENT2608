@@ -5,6 +5,7 @@ from src.bdbu_agent.chat_jobs import (
     cancel_chat_job,
     configure_job_store,
     forget_chat_job,
+    get_agent_run,
     get_chat_job,
     resolve_job_approval,
     start_chat_job,
@@ -138,6 +139,28 @@ def test_job_progress_is_available_from_sqlite_after_memory_forget(tmp_path):
         threading.Event().wait(0.01)
     forget_chat_job("durable-job")
     assert get_chat_job("durable-job")["status"] == "complete"
+
+
+def test_job_writes_provider_neutral_run_ledger(tmp_path):
+    configure_job_store(tmp_path / "typed-jobs.sqlite3")
+    complete = threading.Event()
+    start_chat_job(
+        "typed-run",
+        lambda report, cancelled, register_cancel_handler: {"role": "assistant", "content": "done"},
+        lambda result: complete.set(),
+        conversation_id="general_chat_1",
+        model="gpt-oss-20b",
+        input_items=[{"type": "input_text", "role": "user", "content": "hello"}],
+    )
+    assert complete.wait(timeout=2)
+    for _ in range(100):
+        run = get_agent_run("typed-run")
+        if run and run["status"] == "completed":
+            break
+        threading.Event().wait(0.01)
+    assert run["conversation_id"] == "general_chat_1"
+    assert [item["type"] for item in run["items"]] == ["input_text", "assistant_message"]
+    assert run["events"][-1]["type"] == "run.completed"
 
 
 def test_job_waits_for_explicit_action_approval():
