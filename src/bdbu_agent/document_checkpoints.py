@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .document_ir import DocumentIR, parse_document_ir
 
-CHECKPOINT_PROTOCOL_VERSION = "document-ir-v1"
+CHECKPOINT_PROTOCOL_VERSION = "document-ir-v2-single-section"
 
 
 def _compact_identity(value):
@@ -65,6 +65,16 @@ class DocumentCheckpointStore:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(document_chapters)")}
             if "ir_json" not in columns:
                 connection.execute("ALTER TABLE document_chapters ADD COLUMN ir_json TEXT NOT NULL DEFAULT ''")
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS document_chapter_attempts(
+                    run_key TEXT NOT NULL, template_no INTEGER NOT NULL,
+                    chapter_no INTEGER NOT NULL, attempt_no INTEGER NOT NULL,
+                    section_ids_json TEXT NOT NULL, raw_output TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(run_key,template_no,chapter_no,attempt_no)
+                )"""
+            )
         self.cleanup(max_age_days=90, keep_recent_runs=100)
 
     def _connect(self) -> sqlite3.Connection:
@@ -126,6 +136,46 @@ class DocumentCheckpointStore:
             template_identity=template_identity,
         )
 
+    def load_section_from_run(
+        self,
+        run_key: str,
+        template_no: int,
+        section_id: str,
+        *,
+        template_identity: str = "",
+    ) -> DocumentIR | None:
+        """Migrate one section out of an older multi-section checkpoint row."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT content,ir_json FROM document_chapters
+                   WHERE run_key=? AND template_no=? AND status='complete'
+                   ORDER BY chapter_no""",
+                (run_key, template_no),
+            ).fetchall()
+        for content, ir_json in rows:
+            try:
+                document = DocumentIR.from_json(ir_json) if ir_json else parse_document_ir(content)
+            except (ValueError, TypeError, json.JSONDecodeError):
+                continue
+            matches = [section for section in document.sections if section.section_id == section_id]
+            if not matches:
+                continue
+            return DocumentIR(
+                sections=matches,
+                template_id=template_identity or document.template_id,
+                schema_version=document.schema_version,
+                warnings=[
+                    *document.warnings,
+                    {
+                        "code": "migrated_multi_section_checkpoint",
+                        "severity": "info",
+                        "section_id": section_id,
+                    },
+                ],
+                metadata={**document.metadata, "migrated_from_run": run_key},
+            )
+        return None
+
     def save_ir(
         self,
         run_key: str,
@@ -147,6 +197,36 @@ class DocumentCheckpointStore:
                 (
                     run_key, template_no, chapter_no,
                     json.dumps(section_ids, ensure_ascii=False), legacy_content, document.to_json(),
+                ),
+            )
+
+    def record_attempt(
+        self,
+        run_key: str,
+        template_no: int,
+        chapter_no: int,
+        attempt_no: int,
+        section_ids: list[str],
+        *,
+        raw_output: str = "",
+        status: str,
+        error: str = "",
+    ) -> None:
+        """Persist raw model evidence even when a section cannot be parsed."""
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO document_chapter_attempts(
+                    run_key,template_no,chapter_no,attempt_no,section_ids_json,
+                    raw_output,status,error
+                ) VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(run_key,template_no,chapter_no,attempt_no) DO UPDATE SET
+                    section_ids_json=excluded.section_ids_json,
+                    raw_output=excluded.raw_output,status=excluded.status,
+                    error=excluded.error,updated_at=CURRENT_TIMESTAMP""",
+                (
+                    run_key, template_no, chapter_no, attempt_no,
+                    json.dumps(section_ids, ensure_ascii=False), raw_output[-200000:],
+                    status, error[:2000],
                 ),
             )
 

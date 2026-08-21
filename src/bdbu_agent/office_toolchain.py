@@ -724,6 +724,44 @@ def extract_docx_template_schema(data: bytes) -> dict:
     return {"version": 1, "sections": sections, "tables": tables}
 
 
+def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
+    """Compile a DOCX compatibility report before any model generation."""
+    try:
+        package = validate_docx_package(data)
+        schema = extract_docx_template_schema(data)
+        sections = extract_docx_section_map(data)
+    except Exception as exc:
+        return {
+            "status": "invalid",
+            "compatible": False,
+            "name": name,
+            "hard_errors": [str(exc)],
+            "warnings": [],
+            "sections": 0,
+            "tables": 0,
+        }
+    section_ids = [item.get("section_id", "") for item in schema.get("sections", [])]
+    duplicates = sorted({item for item in section_ids if item and section_ids.count(item) > 1})
+    warnings = []
+    if not sections:
+        warnings.append("範本沒有可辨識的標題、書籤或內容控制項；內容將只能保留於文件末端")
+    if duplicates:
+        warnings.append("範本包含重複章節 ID：" + "、".join(duplicates))
+    return {
+        "status": "warning" if warnings else "compatible",
+        "compatible": True,
+        "name": name,
+        "hard_errors": [],
+        "warnings": warnings,
+        "package": package,
+        "sections": len(sections),
+        "tables": len(schema.get("tables", [])),
+        "fields": sum(len(item.get("fields", [])) for item in schema.get("tables", [])),
+        "duplicate_section_ids": duplicates,
+        "schema_version": schema.get("version", 1),
+    }
+
+
 def _ensure_template_ids(root: ET._Element, schema: dict) -> dict:
     """Embed Word-native persistent table captions and paragraph IDs in the output copy."""
     changed = 0
@@ -1346,19 +1384,25 @@ def apply_generated_content_to_docx(
                         consumed.update(index for index, _value in remaining)
                         strategy_omitted_blocks += len(remaining)
 
-        if not assignments and not sum(inserted_by_kind.values()) and not table_audit.get("written_cells"):
-            raise ValueError(
-                "Word 範本沒有可安全配對的內容控制項、書籤、[[SECTION:id]] 或唯一同名章節"
-            )
-
         unmatched = [
-            item for index, item in enumerate(structured_blocks)
+            (index, item) for index, item in enumerate(structured_blocks)
             if item.get("explicit_target") and index not in consumed
             and item.get("target_origin") != "exact_heading_match"
         ]
-        if unmatched:
-            unmatched_ids = sorted({item.get("section_id", "") for item in unmatched})
-            raise ValueError(f"Word template contains no safe target for sections: {unmatched_ids}")
+        # Preserve recoverable content by appending unmatched blocks with a
+        # template-derived paragraph style. The audit still records that these
+        # blocks could not be placed at their preferred locations.
+        fallback_appended_blocks = 0
+        if unmatched and document_strategy == "完整內容優先":
+            current_anchor = paragraph_slots[-1]["paragraph"]
+            for index, item in unmatched:
+                prototype = nearest_prototype(current_anchor, item["kind"])
+                inserted = _new_word_paragraph_like(prototype, item["text"])
+                current_anchor.addnext(inserted)
+                current_anchor = inserted
+                consumed.add(index)
+                inserted_by_kind[item["kind"]] += 1
+                fallback_appended_blocks += 1
         ignored_inferred_blocks = sum(
             1 for index, item in enumerate(structured_blocks)
             if item.get("target_origin") == "exact_heading_match" and index not in consumed
@@ -1414,6 +1458,7 @@ def apply_generated_content_to_docx(
         "skipped_unwritable_blocks": 0,
         "inserted_paragraphs": sum(inserted_by_kind.values()),
         "inserted_by_kind": inserted_by_kind,
+        "fallback_appended_blocks": fallback_appended_blocks,
         "omitted_targeted_blocks": omitted_targeted_blocks,
         "strategy_condensed_blocks": strategy_omitted_blocks,
         "permanent_ids": permanent_ids,

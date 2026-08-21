@@ -77,8 +77,8 @@ def configure_job_store(path: Path) -> None:
             )"""
         )
         connection.execute(
-            """UPDATE jobs SET status='failed', stage='執行中斷',
-               detail='應用程式已重新啟動，原背景任務無法繼續',
+            """UPDATE jobs SET status='failed', stage='可從檢查點續跑',
+               detail='應用程式已重新啟動，將從最後一個文件檢查點續跑',
                error='應用程式重新啟動造成任務中斷', updated_at=?
                WHERE status IN ('queued','running','awaiting_approval','cancelling')""",
             (datetime.now().isoformat(timespec="seconds"),),

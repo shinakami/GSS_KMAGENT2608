@@ -14,7 +14,7 @@ echo [2/2] Installing required packages...
 if errorlevel 1 goto error
 
 echo Starting chat interface. Close this window to stop the server.
-".venv\Scripts\python.exe" -m streamlit run app.py --server.headless false
+".venv\Scripts\python.exe" -m streamlit run app.py --server.headless false --server.port 8501
 goto end
 
 :error

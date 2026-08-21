@@ -52,10 +52,16 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
     if suffix == ".docx":
         doc = Document(BytesIO(data))
         lines = []
+        table_index = 0
         for block in doc.iter_inner_content():
             if isinstance(block, Paragraph) and block.text.strip():
+                style_name = str(getattr(getattr(block, "style", None), "name", "") or "")
+                if style_name.casefold().startswith(("heading", "標題")):
+                    lines.append(f"[章節：{block.text.strip()}]")
                 lines.append(block.text)
             elif isinstance(block, Table):
+                table_index += 1
+                lines.append(f"[表格 {table_index}]")
                 lines.extend("\t".join(cell.text for cell in row.cells) for row in block.rows)
         for section_index, section in enumerate(doc.sections):
             for label, part in (("頁首", section.header), ("頁尾", section.footer)):
@@ -74,6 +80,7 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
                 if getattr(shape, "has_text_frame", False) and shape.text.strip():
                     lines.append(shape.text)
                 if getattr(shape, "has_table", False):
+                    lines.append(f"[投影片 {slide_index + 1} 表格]")
                     lines.extend("\t".join(cell.text for cell in row.cells) for row in shape.table.rows)
         return "\n".join(lines)
     if suffix == ".xlsx":
@@ -88,8 +95,14 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
                     raise ValueError("XLSX 超過 500,000 個儲存格安全上限")
                 lines.append("\t".join("" if value is None else str(value) for value in row))
         return "\n".join(lines)
-    match = from_bytes(data).best()
-    decoded = str(match) if match is not None else data.decode("utf-8-sig", errors="strict")
+    # UTF-8 is the dominant format for knowledge text.  Short CJK documents can
+    # be misidentified by statistical detectors, which previously made their
+    # indexed text impossible to find.  Only use detection after strict UTF-8.
+    try:
+        decoded = data.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError:
+        match = from_bytes(data).best()
+        decoded = str(match) if match is not None else data.decode("utf-8", errors="replace")
     if suffix == ".json":
         try:
             return json.dumps(json.loads(decoded), ensure_ascii=False, indent=2)
@@ -105,22 +118,68 @@ def extract_text(path: Path) -> str:
 
 
 def make_chunks(text: str, source: str, chunk_size: int = 1800, overlap: int = 250) -> list[dict]:
+    """Split on document structure first, falling back to bounded text windows."""
     text = re.sub(r"\r\n?", "\n", text)
     text = re.sub(r"[ \t]+", " ", text).strip()
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = min(len(text), start + chunk_size)
-        if end < len(text):
-            boundary = max(text.rfind("\n", start, end), text.rfind("。", start, end))
-            if boundary > start + chunk_size // 2:
-                end = boundary + 1
-        content = text[start:end].strip()
-        if content:
-            chunks.append({"source": source, "text": content})
-        if end >= len(text):
-            break
-        start = max(start + 1, end - overlap)
+    if not text:
+        return []
+
+    structural_marker = re.compile(
+        r"^\[(?:章節：|第\s*\d+\s*頁|投影片\s*\d+|工作表：|表格\s*\d+)",
+        re.IGNORECASE,
+    )
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if structural_marker.match(stripped) and current:
+            blocks.append("\n".join(current).strip())
+            current = []
+        if stripped:
+            current.append(stripped)
+        elif current:
+            blocks.append("\n".join(current).strip())
+            current = []
+    if current:
+        blocks.append("\n".join(current).strip())
+
+    def split_long(value: str) -> list[str]:
+        parts: list[str] = []
+        start = 0
+        while start < len(value):
+            end = min(len(value), start + chunk_size)
+            if end < len(value):
+                boundary = max(value.rfind("\n", start, end), value.rfind("。", start, end))
+                if boundary > start + chunk_size // 2:
+                    end = boundary + 1
+            part = value[start:end].strip()
+            if part:
+                parts.append(part)
+            if end >= len(value):
+                break
+            start = max(start + 1, end - overlap)
+        return parts
+
+    chunks: list[dict] = []
+    pending: list[str] = []
+    pending_size = 0
+    for block in blocks:
+        if len(block) > chunk_size:
+            if pending:
+                chunks.append({"source": source, "text": "\n\n".join(pending)})
+                pending, pending_size = [], 0
+            chunks.extend({"source": source, "text": part} for part in split_long(block))
+            continue
+        separator = 2 if pending else 0
+        if pending and pending_size + separator + len(block) > chunk_size:
+            chunks.append({"source": source, "text": "\n\n".join(pending)})
+            carry = pending[-1] if len(pending[-1]) <= overlap else ""
+            pending = [carry] if carry else []
+            pending_size = len(carry)
+        pending.append(block)
+        pending_size += (2 if len(pending) > 1 else 0) + len(block)
+    if pending:
+        chunks.append({"source": source, "text": "\n\n".join(pending)})
     return chunks
 
 

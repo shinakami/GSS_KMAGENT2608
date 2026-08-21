@@ -1,4 +1,6 @@
 import threading
+import sqlite3
+from datetime import datetime
 
 from src.bdbu_agent.chat_jobs import (
     ChatJobCancelled,
@@ -209,3 +211,24 @@ def test_job_can_be_cancelled_while_waiting_for_approval():
     assert finished.wait(timeout=2)
     assert get_chat_job("approval-cancel-job")["status"] == "cancelled"
     forget_chat_job("approval-cancel-job")
+
+
+def test_restart_marks_active_job_as_checkpoint_resumable(tmp_path, monkeypatch):
+    from src.bdbu_agent import chat_jobs
+
+    database = tmp_path / "restart-jobs.sqlite3"
+    configure_job_store(database)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "interrupted", "running", "長文件分章生成", 41, "working", "", "", None,
+                "[]", "model", datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+    monkeypatch.setattr(chat_jobs, "_store_path", None)
+    configure_job_store(database)
+    snapshot = get_chat_job("interrupted")
+    assert snapshot["status"] == "failed"
+    assert snapshot["stage"] == "可從檢查點續跑"
+    assert snapshot["error"] == "應用程式重新啟動造成任務中斷"

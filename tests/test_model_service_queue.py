@@ -5,6 +5,7 @@ from src.bdbu_agent.llm_client import (
     MODEL_PRIORITY_DOCUMENT,
     MODEL_PRIORITY_INTERACTIVE,
     create_completion,
+    _CrossProcessModelLease,
 )
 
 
@@ -156,3 +157,24 @@ def test_interactive_request_jumps_ahead_of_queued_document_request():
         thread.join(timeout=2)
 
     assert call_order == ["active", "interactive", "document"]
+
+
+def test_cross_process_lease_serializes_independent_queue_instances(tmp_path):
+    database = tmp_path / "model-queue.sqlite3"
+    first = _CrossProcessModelLease(database, service_key="endpoint")
+    second = _CrossProcessModelLease(database, service_key="endpoint")
+    first.acquire(priority=50, cancelled=None, queue_update=None)
+    acquired = threading.Event()
+
+    def wait_for_second():
+        second.acquire(priority=50, cancelled=None, queue_update=None)
+        acquired.set()
+
+    thread = threading.Thread(target=wait_for_second)
+    thread.start()
+    time.sleep(0.2)
+    assert not acquired.is_set()
+    first.release()
+    assert acquired.wait(timeout=2)
+    second.release()
+    thread.join(timeout=2)

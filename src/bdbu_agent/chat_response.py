@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Callable
+import json
 import queue
 import re
 import threading
@@ -21,6 +22,7 @@ from .llm_client import (
 from .office_toolchain import (
     convert_docx_to_pdf,
     extract_docx_section_map,
+    preflight_docx_template,
 )
 from .document_checkpoints import DocumentCheckpointStore, document_run_key
 from .document_ir import (
@@ -30,7 +32,8 @@ from .document_ir import (
     template_id as calculate_template_id,
     validate_document_ir,
 )
-from .knowledge_grounding import audit_knowledge_grounding, knowledge_context
+from .knowledge_grounding import audit_knowledge_grounding, knowledge_context, merge_knowledge_audits
+from .knowledge_retrieval import public_knowledge_map, retrieve_chapter_knowledge, retrieval_audit
 from .chat_jobs import ChatJobCancelled, emit_progress
 from .computer_use import run_computer_task
 from .agent_loop import run_agent_loop
@@ -75,6 +78,27 @@ def _sanitize_chapter_output(content: str, section_ids: list[str]) -> str:
     )
 
 
+def _bind_single_section_output(content: str, section_id: str) -> str:
+    """Bind plain model prose to a server-owned section identity.
+
+    The model is responsible for prose, never for the structural identifier.
+    Existing FILE/SECTION wrappers are discarded before the authoritative
+    marker is added by the application.
+    """
+    body = []
+    for raw_line in str(content).replace("\r\n", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line or line.startswith(("<<<FILE:", "<<<END_FILE>>>", "```")):
+            continue
+        if re.fullmatch(r"\[\[SECTION:[^\]]+\]\](?:\s+.*)?", line, re.IGNORECASE):
+            continue
+        if re.match(r"^章節標題\s*[:：]", line):
+            continue
+        body.append(raw_line)
+    prose = "\n".join(body).strip()
+    return f"[[SECTION:{section_id}]]\n{prose}" if prose else ""
+
+
 def _message_text(content) -> str:
     if isinstance(content, str):
         return content
@@ -117,6 +141,28 @@ def _chapter_knowledge(chunks: list[dict], chapter: list[dict], limit: int = 6) 
     return relevant[:limit]
 
 
+def _knowledge_repair_exempt(section: dict) -> bool:
+    """Return true for navigation/administrative sections that need no factual rewrite."""
+    title = str(section.get("title") or section.get("section_id") or "").casefold()
+    return any(token in title for token in (
+        "目錄", "修正紀錄", "版本紀錄", "文件資訊", "簽核", "封面",
+        "圖目錄", "表目錄", "toc", "revision history", "document control",
+    ))
+
+
+def _grounding_requires_model_repair(audit: dict, section: dict, retrieval_status: str) -> bool:
+    """Retry only hard evidence defects; review-level warnings remain local."""
+    if retrieval_status != "ready" or _knowledge_repair_exempt(section):
+        return False
+    if int(audit.get("invalid_citations", 0) or 0) > 0:
+        return True
+    return bool(
+        int(audit.get("claim_units", 0) or 0) >= 2
+        and int(audit.get("supported_claims", 0) or 0) == 0
+        and int(audit.get("uncited_claims", 0) or 0) >= 2
+    )
+
+
 def _compact_chapter_messages(
     request_messages: list[dict],
     prompt: str,
@@ -124,8 +170,6 @@ def _compact_chapter_messages(
     chapter: list[dict],
 ) -> list[dict]:
     """Avoid resending all history and all retrieved chunks for every chapter."""
-    if not knowledge_chunks:
-        return request_messages
     system_messages = [message for message in request_messages if message.get("role") == "system"]
     last_content = _message_text(request_messages[-1].get("content", "")) if request_messages else ""
     attachments = _context_block(last_content, "task_attachments", 12_000)
@@ -179,6 +223,9 @@ def generate_response(
     source_registrar: Callable[[list[dict]], list[dict]] | None = None,
     checkpoint_database: Path | None = None,
     knowledge_chunks: list[dict] | None = None,
+    knowledge_search_many: Callable[..., list[dict]] | None = None,
+    knowledge_top_k: int = 12,
+    knowledge_rerank_enabled: bool = False,
     document_strategy: str = "完整內容優先",
     document_assets: list[dict] | None = None,
     model_priority: int = MODEL_PRIORITY_STANDARD,
@@ -188,6 +235,10 @@ def generate_response(
         for item in docx_templates
     ]
     long_document_irs: dict[str, object] = {}
+    document_knowledge_packs: list[dict] = []
+    document_grounding_chunks: list[dict] = []
+    document_section_audits: list[dict] = []
+    pipeline_warnings: list[dict] = []
     client = OpenAI(base_url=base_url, api_key=api_key, timeout=request_timeout, max_retries=0)
     if document_assets:
         asset_names = "、".join(item.get("name", "") for item in document_assets)
@@ -210,6 +261,24 @@ def generate_response(
             5,
             f"{task_route.get('label', task_route.get('task_type', '自動'))}；"
             f"網路{'啟用' if task_route.get('use_web') else '略過'}；Agent 上限 {agent_max_rounds} 輪",
+        )
+    for template in docx_templates:
+        preflight = template.get("preflight") or preflight_docx_template(
+            template["data"], template["name"]
+        )
+        template["preflight"] = preflight
+        if not preflight.get("compatible"):
+            pipeline_warnings.append({
+                "code": "template_preflight_degraded",
+                "severity": "recoverable",
+                "message": "Word 範本預檢未通過；若無法安全套版將改用標準文件版面",
+                "details": preflight.get("hard_errors") or [],
+                "template": template.get("name", ""),
+            })
+        emit_progress(
+            report, "Word 範本預檢", 8,
+            f"{template['name']}：{preflight['sections']} 章、{preflight['tables']} 個表格；"
+            f"狀態 {preflight['status']}",
         )
     computer_result = None
     if web_tool_enabled and not agent_tools_enabled:
@@ -290,6 +359,13 @@ def generate_response(
                 30 if call_priority == MODEL_PRIORITY_DOCUMENT else 40,
                 f"模型服務忙碌；目前排隊第 {position} 位，已等待 {int(waited)} 秒",
             ),
+            context_update=lambda audit: (
+                emit_progress(
+                    report, "Context Budgeter", 32,
+                    f"輸入已從 {audit['original_estimated_tokens']:,} 壓縮為 "
+                    f"{audit['final_estimated_tokens']:,} tokens",
+                ) if audit.get("status") == "compacted" else None
+            ),
             model=model,
             messages=messages,
             temperature=response_temperature,
@@ -357,12 +433,137 @@ def generate_response(
             raise ChatJobCancelled()
         return "".join(chunks)
 
+    def rerank_chapter_candidates(query: str, candidates: list[dict], limit: int) -> list[dict]:
+        """Optionally ask the active chat model to reorder a small FTS candidate set."""
+        if not knowledge_rerank_enabled or len(candidates) <= 4:
+            return candidates[:limit]
+        candidate_payload = [
+            {
+                "knowledge_id": item.get("knowledge_id"),
+                "source": item.get("source"),
+                "location": item.get("location", ""),
+                "excerpt": str(item.get("text", ""))[:500],
+            }
+            for item in candidates[:40]
+        ]
+        try:
+            emit_progress(report, "知識候選重排", 28, f"正在判斷「{query}」最相關的知識片段")
+            response = create_completion(
+                client,
+                reasoning_level,
+                cancelled=cancelled,
+                priority=MODEL_PRIORITY_DOCUMENT,
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是檢索重排器。只能從候選 knowledge_id 中選擇；"
+                            "依與章節需求的直接支持程度排序。只輸出 JSON ID 陣列，不要解釋。"
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"章節：{query}\n候選：{json.dumps(candidate_payload, ensure_ascii=False)}",
+                    },
+                ],
+                temperature=0.0,
+                stream=False,
+                max_tokens=900,
+            )
+            content = str(response.choices[0].message.content or "")
+            ordered_ids = list(dict.fromkeys(
+                match.upper() for match in re.findall(r"K[0-9A-F]{12}", content, re.IGNORECASE)
+            ))
+            by_id = {str(item.get("knowledge_id", "")).upper(): item for item in candidates}
+            selected = [by_id[item] for item in ordered_ids if item in by_id]
+            selected.extend(item for item in candidates if item not in selected)
+            return selected[:limit]
+        except ChatJobCancelled:
+            raise
+        except Exception as exc:
+            emit_progress(report, "知識候選重排", 28, f"模型重排未完成，保留 FTS 排序：{exc}", kind="warning")
+            return candidates[:limit]
+
     def generate_long_document() -> str | None:
+        nonlocal document_knowledge_packs, document_grounding_chunks, document_section_audits
         if agent_tools_enabled or not should_build_file or not docx_templates or checkpoint_database is None:
             return None
         template_sections = [extract_docx_section_map(item["data"]) for item in docx_templates]
-        if not template_sections or max((len(items) for items in template_sections), default=0) < 6:
+        if not template_sections or max((len(items) for items in template_sections), default=0) == 0:
             return None
+        template_knowledge_packs: list[list[dict]] = []
+        for sections in template_sections:
+            packs = []
+            for section in sections:
+                if knowledge_search_many is not None:
+                    try:
+                        pack = retrieve_chapter_knowledge(
+                            knowledge_search_many,
+                            prompt,
+                            section,
+                            base_top_k=knowledge_top_k,
+                            reranker=rerank_chapter_candidates if knowledge_rerank_enabled else None,
+                        )
+                    except ChatJobCancelled:
+                        raise
+                    except Exception as exc:
+                        selected_for_section = _chapter_knowledge(
+                            knowledge_chunks or [], [section], limit=max(6, min(24, knowledge_top_k))
+                        )
+                        queries = [str(section.get("title") or section.get("section_id") or prompt)]
+                        fallback_audit = retrieval_audit(
+                            section, queries, selected_for_section, fallback_used=True
+                        )
+                        fallback_audit.update({
+                            "status": "degraded",
+                            "low_confidence": True,
+                            "error": str(exc),
+                            "reasons": [
+                                *fallback_audit.get("reasons", []),
+                                "逐章檢索失敗，已使用任務前置知識片段",
+                            ],
+                        })
+                        pack = {
+                            "section_id": section.get("section_id", ""),
+                            "title": section.get("title", ""),
+                            "queries": queries,
+                            "chunks": selected_for_section,
+                            "audit": fallback_audit,
+                        }
+                else:
+                    selected_for_section = _chapter_knowledge(
+                        knowledge_chunks or [], [section], limit=max(6, min(24, knowledge_top_k))
+                    )
+                    queries = [str(section.get("title") or section.get("section_id") or prompt)]
+                    pack = {
+                        "section_id": section.get("section_id", ""),
+                        "title": section.get("title", ""),
+                        "queries": queries,
+                        "chunks": selected_for_section,
+                        "audit": retrieval_audit(
+                            section, queries, selected_for_section, fallback_used=False
+                        ),
+                    }
+                packs.append(pack)
+                document_knowledge_packs.append(pack)
+            template_knowledge_packs.append(packs)
+        unique_grounding_chunks: dict[str, dict] = {}
+        for pack in document_knowledge_packs:
+            for chunk in pack.get("chunks", []):
+                unique_grounding_chunks[str(chunk.get("knowledge_id", ""))] = chunk
+        document_grounding_chunks = list(unique_grounding_chunks.values())
+        insufficient = sum(
+            1 for pack in document_knowledge_packs
+            if pack.get("audit", {}).get("status") != "ready"
+        )
+        emit_progress(
+            report,
+            "分章知識檢索",
+            30,
+            f"已建立 {len(document_knowledge_packs)} 個章節來源包；{insufficient} 章需要資料不足提示",
+            kind="warning" if insufficient else "progress",
+        )
         store = DocumentCheckpointStore(checkpoint_database)
         checkpoint_context = {
                 "reasoning_level": reasoning_level,
@@ -373,10 +574,12 @@ def generate_response(
                     {
                         "knowledge_id": item.get("knowledge_id"),
                         "source": item.get("source"),
+                        "location": item.get("location", ""),
                         "text": item.get("text", ""),
                     }
-                    for item in (knowledge_chunks or [])
+                    for item in document_grounding_chunks
                 ],
+                "knowledge_map": public_knowledge_map(document_knowledge_packs),
                 "document_assets": [
                     {"name": item.get("name"), "data": item.get("data", b"")}
                     for item in (document_assets or [])
@@ -386,21 +589,34 @@ def generate_response(
             prompt, model, docx_templates, document_strategy,
             generation_context=checkpoint_context,
         )
+        previous_ir_run_key = document_run_key(
+            prompt, model, docx_templates, document_strategy,
+            generation_context=checkpoint_context,
+            protocol_version="document-ir-v1",
+        )
         legacy_run_key = document_run_key(
             prompt, model, docx_templates, document_strategy,
             generation_context=checkpoint_context,
             protocol_version="chapter-generation-v3",
         )
         file_blocks = []
-        total_chapters = sum(max(1, (len(items) + 3) // 4) for items in template_sections)
+        # One section per model call.  This avoids making a smaller local model
+        # maintain four unrelated structural contracts in one response.
+        total_chapters = sum(max(1, len(items)) for items in template_sections)
         completed_chapters = 0
-        for template_no, (template, sections) in enumerate(zip(docx_templates, template_sections)):
+        grounding_repair_budget = max(2, min(8, round(total_chapters * 0.06)))
+        grounding_repairs_used = 0
+        for template_no, (template, sections, section_packs) in enumerate(
+            zip(docx_templates, template_sections, template_knowledge_packs)
+        ):
             chapter_outputs = []
             chapter_irs = []
-            for chapter_no, start in enumerate(range(0, len(sections), 4)):
+            for chapter_no, start in enumerate(range(0, len(sections), 1)):
                 if cancelled():
                     raise ChatJobCancelled()
-                chapter = sections[start : start + 4]
+                chapter = sections[start : start + 1]
+                chapter_pack = section_packs[start]
+                chapter_chunks = list(chapter_pack.get("chunks", []))
                 allowed_tables = [
                     table for item in chapter for table in item.get("tables", [])
                     if table.get("table_id")
@@ -413,12 +629,15 @@ def generate_response(
                 )
                 migrated_legacy_checkpoint = False
                 if cached_ir is None:
-                    cached_ir = store.load_ir(
-                        legacy_run_key, template_no, chapter_no,
-                        expected_sections=chapter,
-                        allowed_tables=allowed_tables,
+                    cached_ir = store.load_section_from_run(
+                        previous_ir_run_key, template_no, chapter[0]["section_id"],
                         template_identity=template["template_id"],
                     )
+                    if cached_ir is None:
+                        cached_ir = store.load_section_from_run(
+                            legacy_run_key, template_no, chapter[0]["section_id"],
+                            template_identity=template["template_id"],
+                        )
                     migrated_legacy_checkpoint = cached_ir is not None
                     if migrated_legacy_checkpoint:
                         store.save_ir(
@@ -461,31 +680,75 @@ def generate_response(
                             "ID. For a listed table, output its exact [[TABLE:id]] marker, then a Markdown table whose "
                             "headers are the field IDs shown in the contract, and close it with [[END_TABLE]]. "
                             "Never merge all table values into a notes column. "
-                            f"Document strategy: {strategy_instruction}\n\n"
+                            + (
+                                "The retrieval audit found no reliable evidence for this chapter. "
+                                "Do not invent requirements; clearly state which facts still require source confirmation. "
+                                if chapter_pack.get("audit", {}).get("status") != "ready"
+                                else "Use the supplied chapter evidence and cite every factual paragraph. "
+                            )
+                            + f"Document strategy: {strategy_instruction}\n\n"
                             + section_list
                         ),
                     }
                     chapter_messages = [
                         chapter_instruction,
                         *_compact_chapter_messages(
-                            request_messages, prompt, knowledge_chunks or [], chapter
+                            request_messages, prompt, chapter_chunks, chapter
                         ),
                     ]
-                    cached = streamed_text(
-                        chapter_messages, temperature, False, MODEL_PRIORITY_DOCUMENT
-                    )
-                    sanitized = _sanitize_chapter_output(
-                        cached, [item["section_id"] for item in chapter]
-                    )
+                    section_id = chapter[0]["section_id"]
+                    sanitized = ""
+                    errors = []
+                    for attempt_no in range(1, 4):
+                        try:
+                            cached = streamed_text(
+                                chapter_messages, temperature, False, MODEL_PRIORITY_DOCUMENT
+                            )
+                            sanitized = _sanitize_chapter_output(cached, [section_id])
+                            if not sanitized:
+                                sanitized = _bind_single_section_output(cached, section_id)
+                            store.record_attempt(
+                                run_key, template_no, chapter_no, attempt_no, [section_id],
+                                raw_output=cached, status="accepted" if sanitized else "empty",
+                                error="" if sanitized else "model returned no writable prose",
+                            )
+                            if sanitized:
+                                break
+                            errors.append("model returned no writable prose")
+                        except ChatJobCancelled:
+                            raise
+                        except Exception as exc:
+                            errors.append(str(exc))
+                            store.record_attempt(
+                                run_key, template_no, chapter_no, attempt_no, [section_id],
+                                raw_output=cached or "", status="failed", error=str(exc),
+                            )
+                        if attempt_no < 3:
+                            emit_progress(
+                                report, "單章自動重試", 40,
+                                f"{section_id} 第 {attempt_no} 次生成未完成，正在重試",
+                            )
                     if not sanitized:
-                        requested = ", ".join(item["section_id"] for item in chapter)
-                        raise ValueError(f"模型未依分章協定輸出可定位內容：{requested}")
+                        sanitized = (
+                            f"[[SECTION:{section_id}]]\n"
+                            f"本章內容產製未完成，請從檢查點重試本章。"
+                        )
                     cached_ir = parse_document_ir(
                         sanitized,
                         expected_sections=chapter,
                         allowed_tables=allowed_tables,
                         template_identity=template["template_id"],
                     )
+                    if errors and cached_ir:
+                        cached_ir.warnings.append({
+                            "code": "section_generation_retried"
+                            if sanitized and "本章內容產製未完成" not in sanitized
+                            else "section_generation_incomplete",
+                            "severity": "recoverable",
+                            "section_id": section_id,
+                            "attempts": len(errors),
+                            "details": errors[-3:],
+                        })
                     validation = validate_document_ir(
                         cached_ir, expected_section_ids=[item["section_id"] for item in chapter]
                     )
@@ -502,7 +765,7 @@ def generate_response(
                         }
                         repair_raw = streamed_text(
                             [repair_instruction, *_compact_chapter_messages(
-                                request_messages, prompt, knowledge_chunks or [],
+                                request_messages, prompt, chapter_chunks,
                                 [item for item in chapter if item["section_id"] in missing],
                             )],
                             temperature, False, MODEL_PRIORITY_DOCUMENT,
@@ -525,6 +788,98 @@ def generate_response(
                             raise ValueError(
                                 "DocumentIR 分章修復後仍缺少章節：" + "、".join(validation["missing_sections"])
                             )
+                    grounding_audit = audit_knowledge_grounding(
+                        sanitized, chapter_chunks, [section_id]
+                    )
+                    repair_needed = _grounding_requires_model_repair(
+                        grounding_audit,
+                        chapter[0],
+                        str(chapter_pack.get("audit", {}).get("status", "insufficient")),
+                    )
+                    repair_error = ""
+                    repair_attempted = False
+                    if repair_needed and grounding_repairs_used < grounding_repair_budget:
+                        repair_attempted = True
+                        grounding_repairs_used += 1
+                        grounding_instruction = {
+                            "role": "system",
+                            "content": (
+                                "Rewrite only the requested section using the supplied chapter_knowledge. "
+                                "Keep the exact [[SECTION:id]] marker. Every factual paragraph must end with "
+                                "one or more exact candidate [KXXXXXXXXXXXX] IDs. Do not invent facts or IDs."
+                            ),
+                        }
+                        grounding_messages = [
+                            grounding_instruction,
+                            *_compact_chapter_messages(
+                                request_messages, prompt, chapter_chunks, chapter
+                            ),
+                            {"role": "assistant", "content": sanitized},
+                            {
+                                "role": "user",
+                                "content": "修正未引用、錯誤引用或缺少知識依據的內容；只輸出修正後章節。",
+                            },
+                        ]
+                        try:
+                            repaired_raw = streamed_text(
+                                grounding_messages, min(temperature, 0.3), False, MODEL_PRIORITY_DOCUMENT
+                            )
+                            repaired_text = _sanitize_chapter_output(repaired_raw, [section_id])
+                            if not repaired_text:
+                                repaired_text = _bind_single_section_output(repaired_raw, section_id)
+                            if repaired_text:
+                                repaired_audit = audit_knowledge_grounding(
+                                    repaired_text, chapter_chunks, [section_id]
+                                )
+
+                                def audit_rank(item: dict) -> tuple[int, int, int, int]:
+                                    return (
+                                        len(item.get("missing_sections", []))
+                                        + int(item.get("invalid_citations", 0) or 0),
+                                        int(item.get("uncited_claims", 0) or 0),
+                                        int(item.get("weak_support_claims", 0) or 0),
+                                        -int(item.get("supported_claims", 0) or 0),
+                                    )
+
+                                if audit_rank(repaired_audit) < audit_rank(grounding_audit):
+                                    repaired_ir = parse_document_ir(
+                                        repaired_text,
+                                        expected_sections=chapter,
+                                        allowed_tables=allowed_tables,
+                                        template_identity=template["template_id"],
+                                    )
+                                    if not validate_document_ir(
+                                        repaired_ir, expected_section_ids=[section_id]
+                                    )["missing_sections"]:
+                                        sanitized = repaired_text
+                                        cached_ir = repaired_ir
+                                        grounding_audit = repaired_audit
+                                        cached_ir.warnings.append({
+                                            "code": "knowledge_grounding_repaired",
+                                            "severity": "recoverable",
+                                            "section_id": section_id,
+                                        })
+                        except ChatJobCancelled:
+                            raise
+                        except Exception as exc:
+                            repair_error = str(exc)
+                    if grounding_audit["status"] != "pass":
+                        cached_ir.warnings.append({
+                            "code": "knowledge_grounding_needs_review",
+                            "severity": "recoverable",
+                            "section_id": section_id,
+                            "missing_sections": grounding_audit.get("missing_sections", []),
+                            "uncited_claims": grounding_audit.get("uncited_claims", 0),
+                            "invalid_citations": grounding_audit.get("invalid_citations", 0),
+                            "retrieval_status": chapter_pack.get("audit", {}).get("status"),
+                            "model_retry": (
+                                "failed_soft" if repair_error else
+                                "completed" if repair_attempted else
+                                "budget_exhausted" if repair_needed else "not_required"
+                            ),
+                            "repair_error": repair_error,
+                        })
+                    cached_ir.metadata["knowledge_grounding"] = grounding_audit
                     sanitized = document_ir_to_writer_text(
                         cached_ir, [item["table_id"] for item in allowed_tables]
                     )
@@ -537,10 +892,46 @@ def generate_response(
                     sanitized = document_ir_to_writer_text(
                         cached_ir, [item["table_id"] for item in allowed_tables]
                     )
-                if cached_ir.warnings:
+                    # Older checkpoints were audited before local inferred
+                    # support existed. Re-evaluate them without another model
+                    # call so resuming a task immediately benefits from the
+                    # faster policy.
+                    refreshed_grounding = audit_knowledge_grounding(
+                        sanitized, chapter_chunks, [chapter[0]["section_id"]]
+                    )
+                    cached_ir.metadata["knowledge_grounding"] = refreshed_grounding
+                    cached_ir.warnings = [
+                        item for item in cached_ir.warnings
+                        if item.get("code") != "knowledge_grounding_needs_review"
+                    ]
+                    if refreshed_grounding["status"] != "pass":
+                        cached_ir.warnings.append({
+                            "code": "knowledge_grounding_needs_review",
+                            "severity": "recoverable",
+                            "section_id": chapter[0]["section_id"],
+                            "uncited_claims": refreshed_grounding.get("uncited_claims", 0),
+                            "invalid_citations": refreshed_grounding.get("invalid_citations", 0),
+                            "retrieval_status": chapter_pack.get("audit", {}).get("status"),
+                            "model_retry": "not_required_for_checkpoint",
+                        })
+                    store.save_ir(
+                        run_key, template_no, chapter_no,
+                        [item["section_id"] for item in chapter], cached_ir,
+                        legacy_content=sanitized,
+                    )
+                chapter_grounding = cached_ir.metadata.get("knowledge_grounding")
+                if isinstance(chapter_grounding, dict):
+                    document_section_audits.append(chapter_grounding)
+                contract_warnings = [
+                    item for item in cached_ir.warnings
+                    if item.get("code") in {
+                        "uncontracted_table", "inline_table", "migrated_multi_section_checkpoint",
+                    }
+                ]
+                if contract_warnings:
                     emit_progress(
                         report, "修復文件定位契約", 34,
-                        f"已將 {len(cached_ir.warnings)} 個未綁定內容安全轉為 DocumentIR 區塊",
+                        f"已將 {len(contract_warnings)} 個未綁定內容安全轉為 DocumentIR 區塊",
                     )
                 chapter_irs.append(cached_ir)
                 chapter_outputs.append(sanitized)
@@ -549,7 +940,9 @@ def generate_response(
                     report,
                     "長文件分章生成",
                     35 + int(25 * completed_chapters / max(1, total_chapters)),
-                    f"已保存 {completed_chapters}/{total_chapters} 章；中斷後可從檢查點續跑",
+                    f"已保存 {completed_chapters}/{total_chapters} 章；"
+                    f"必要模型修復 {grounding_repairs_used}/{grounding_repair_budget}；"
+                    "中斷後可從檢查點續跑",
                 )
             desired_formats = infer_formats(prompt) if format_choice == "自動判斷" else [format_choice]
             for desired_format in desired_formats:
@@ -559,6 +952,12 @@ def generate_response(
                     chapter_irs, template_identity=template["template_id"]
                 )
                 merged_ir.metadata["expected_section_ids"] = [item["section_id"] for item in sections]
+                merged_ir.metadata["knowledge_map"] = public_knowledge_map(section_packs)
+                merged_ir.metadata["knowledge_grounding"] = [
+                    item.metadata.get("knowledge_grounding")
+                    for item in chapter_irs
+                    if isinstance(item.metadata.get("knowledge_grounding"), dict)
+                ]
                 long_document_irs[output_name] = merged_ir
                 file_blocks.append(
                     f"<<<FILE:{output_name}>>>\n"
@@ -616,20 +1015,42 @@ def generate_response(
             40,
             "正在生成完整文件內容" if should_build_file else "正在生成回答",
         )
-        raw_answer = generate_long_document() or streamed_text(request_messages, temperature, True)
+        try:
+            raw_answer = generate_long_document() or streamed_text(request_messages, temperature, True)
+        except ChatJobCancelled:
+            raise
+        except Exception as exc:
+            pipeline_warnings.append({
+                "code": "model_generation_degraded",
+                "severity": "recoverable",
+                "message": "模型生成未完成；已保留可恢復說明，既有分章檢查點不受影響",
+                "details": str(exc),
+            })
+            raw_answer = (
+                "本次模型生成未能完成。系統已保留所有成功的分章檢查點，"
+                "可在模型服務恢復後從未完成章節繼續。\n\n"
+                f"技術摘要：{type(exc).__name__}: {exc}"
+            )
 
     emit_progress(report, "整理模型輸出", 65, f"模型已產生 {len(raw_answer):,} 個字元")
 
     answer = without_file_markers(raw_answer) if should_build_file else raw_answer
     assistant_message = {"role": "assistant", "content": answer}
+    if pipeline_warnings:
+        assistant_message["warnings"] = pipeline_warnings
     expected_sections = [
         item["section_id"]
         for template in docx_templates
         for item in extract_docx_section_map(template["data"])
     ]
     knowledge_audit = None
-    if knowledge_chunks:
-        knowledge_audit = audit_knowledge_grounding(raw_answer, knowledge_chunks, expected_sections)
+    grounding_chunks = document_grounding_chunks or list(knowledge_chunks or [])
+    if document_section_audits:
+        knowledge_audit = merge_knowledge_audits(document_section_audits, grounding_chunks)
+        assistant_message["knowledge_map"] = public_knowledge_map(document_knowledge_packs)
+    elif grounding_chunks:
+        knowledge_audit = audit_knowledge_grounding(raw_answer, grounding_chunks, expected_sections)
+    if knowledge_audit:
         assistant_message["knowledge_audit"] = knowledge_audit
     if task_route:
         assistant_message["task_route"] = task_route

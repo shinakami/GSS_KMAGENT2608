@@ -255,7 +255,10 @@ def _resolve(context: ToolContext, value: str, must_exist: bool = False) -> Path
 def _knowledge_search(context: ToolContext, query: str, top_k: int) -> str:
     index = KnowledgeIndex(context.kb_dir.parent / ".bdbu_data" / "knowledge.sqlite3")
     index.refresh(context.kb_dir)
-    selected = index.search(query, top_k=max(1, min(30, top_k)), max_chars=70000)
+    selected = index.search_many(
+        [query], top_k=max(1, min(30, top_k)), max_chars=70000,
+        min_score=0.02, per_source_limit=max(3, min(8, int(top_k) // 2)),
+    )
     return "\n\n".join(f"來源：{item['source']}\n{item['text']}" for item in selected) or "知識庫沒有符合內容"
 
 

@@ -6,7 +6,8 @@ from pathlib import Path
 import streamlit as st
 from openai import OpenAI
 
-from .artifact_builder import build_artifact, parse_file_blocks
+from .artifact_builder import parse_file_blocks
+from .artifact_service import ArtifactRequest, ArtifactService
 from .document_loader import extract_text, make_chunks, retrieve, save_uploaded_file
 from .web_search import search_web, sources_as_context
 from .workspace_tools import list_workspace, read_text, run_powershell, run_python, save_bytes, save_text
@@ -267,10 +268,17 @@ def render_agent_workbench(
                             raw = agent_result["content"]
                             blocks = parse_file_blocks(raw)
                             artifacts = list(agent_result.get("artifacts", []))
+                            artifact_service = ArtifactService(
+                                workspace=workspace,
+                                docx_templates=tool_context.docx_templates,
+                                report=progress.append,
+                            )
                             for block in blocks:
-                                data, _, mime = build_artifact(block["content"], block["format"], Path(block["name"]).stem)
-                                save_bytes(workspace, f"outputs/{block['name']}", data)
-                                artifacts.append({"name": block["name"], "data": data, "mime": mime})
+                                artifacts.append(artifact_service.create(ArtifactRequest(
+                                    name=block["name"],
+                                    format_label=block["format"],
+                                    content=block["content"],
+                                )))
                             step["result"] = re.sub(r"<<<FILE:.*?>>>.*?<<<END_FILE>>>", "（檔案已建立）", raw, flags=re.DOTALL)
                             step["artifacts"] = artifacts
                             step["sources"] = agent_result.get("sources", [])

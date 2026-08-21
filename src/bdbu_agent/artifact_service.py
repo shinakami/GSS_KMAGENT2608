@@ -31,6 +31,7 @@ from .office_toolchain import (
     extract_docx_template_schema,
     insert_document_assets,
     render_preview,
+    preflight_docx_template,
     validate_docx_package,
 )
 from .workspace_tools import save_bytes
@@ -221,7 +222,12 @@ class ArtifactService:
                     "formulas": formulas,
                 }
             except Exception as exc:
-                raise ValueError(f"XLSX 結構 QA 失敗：{exc}") from exc
+                return {
+                    "status": "warning",
+                    "message": f"XLSX 結構 QA 未完成：{exc}",
+                    "pages": 0,
+                    "warnings": [f"XLSX 結構需要檢查：{exc}"],
+                }
         if suffix == ".pptx":
             try:
                 presentation = Presentation(BytesIO(data))
@@ -246,7 +252,12 @@ class ArtifactService:
                     "empty_slides": empty,
                 }
             except Exception as exc:
-                raise ValueError(f"PPTX 結構 QA 失敗：{exc}") from exc
+                return {
+                    "status": "warning",
+                    "message": f"PPTX 結構 QA 未完成：{exc}",
+                    "pages": 0,
+                    "warnings": [f"PPTX 結構需要檢查：{exc}"],
+                }
         preview = render_preview(data, name)
         qa = {
             "status": preview.get("status"),
@@ -255,11 +266,23 @@ class ArtifactService:
             "warnings": preview.get("warnings", []),
         }
         if preview.get("status") != "rendered":
-            raise ValueError(f"Artifact render QA failed: {preview.get('message', 'unknown error')}")
+            qa["render_status"] = preview.get("status")
+            qa["status"] = "warning"
+            qa["warnings"] = [
+                *qa.get("warnings", []),
+                f"渲染 QA 未完成：{preview.get('message', 'unknown error')}",
+            ]
         return qa
 
     def _from_template(self, request: ArtifactRequest) -> tuple[bytes, str, str, dict]:
         template = self._select_template(request)
+        template_preflight = template.get("preflight") or preflight_docx_template(
+            template["data"], template["name"]
+        )
+        if not template_preflight.get("compatible"):
+            raise ValueError(
+                "Word 範本預檢失敗：" + "；".join(template_preflight.get("hard_errors") or [])
+            )
         prepared_content = delivery_content(request.content)
         emit_progress(
             self.report,
@@ -275,7 +298,10 @@ class ArtifactService:
             allowed_tables=base_schema.get("tables", []),
             template_identity=identity,
         )
-        ir_validation = validate_document_ir(document)
+        ir_validation = validate_document_ir(
+            document,
+            expected_section_ids=[item["section_id"] for item in base_schema.get("sections", [])],
+        )
         writer_text = document_ir_to_writer_text(
             document, [item["table_id"] for item in base_schema.get("tables", [])]
         )
@@ -296,6 +322,7 @@ class ArtifactService:
             document_strategy=self.document_strategy,
         )
         audit["document_ir_validation"] = ir_validation
+        audit["template_preflight"] = template_preflight
         audit["table_contract_normalization"] = {
             "converted_count": sum(
                 1 for item in document.warnings if item.get("code") in {"uncontracted_table", "inline_table"}
@@ -304,6 +331,16 @@ class ArtifactService:
         }
         audit["document_assets"] = asset_audit
         audit["navigation"] = audit_document_navigation(docx_data)
+        if audit.get("fallback_appended_blocks", 0):
+            audit.setdefault("warnings", []).append({
+                "code": "template_content_appended",
+                "severity": "recoverable",
+                "message": (
+                    f"有 {audit['fallback_appended_blocks']} 個內容區塊無法安全寫入原定位，"
+                    "已保留於文件末端"
+                ),
+                "candidate_preserved": True,
+            })
         if audit.get("omitted_targeted_blocks", 0):
             table_audit = audit.get("table_mapping", {})
             details = []
@@ -316,10 +353,15 @@ class ArtifactService:
                         for item in table_audit["unmatched_fields"]
                     )
                 )
-            raise ValueError(
-                f"文件內容完整性檢查失敗：仍有 {audit['omitted_targeted_blocks']} 個定位內容區塊未寫入"
-                + (("；" + "；".join(details)) if details else "")
-            )
+            audit.setdefault("warnings", []).append({
+                "code": "template_targets_need_repair",
+                "severity": "recoverable",
+                "message": (
+                    f"有 {audit['omitted_targeted_blocks']} 個定位內容區塊未寫入原定位"
+                    + (("；" + "；".join(details)) if details else "")
+                ),
+                "candidate_preserved": True,
+            })
         audit["package_validation"] = validate_docx_package(docx_data)
         audit["template_fidelity"] = audit_docx_template_fidelity(
             template["data"],
@@ -328,6 +370,16 @@ class ArtifactService:
         )
         if self.knowledge_audit:
             audit["knowledge_coverage"] = self.knowledge_audit
+            if self.knowledge_audit.get("status") != "pass":
+                audit.setdefault("warnings", []).append({
+                    "code": "knowledge_coverage_needs_review",
+                    "severity": "recoverable",
+                    "message": (
+                        f"有 {len(self.knowledge_audit.get('missing_sections', []))} 個章節"
+                        "尚未通過知識依據檢查"
+                    ),
+                    "candidate_preserved": True,
+                })
 
         reference = render_preview(template["data"], template["name"])
         audit["qa"] = self._qa(docx_data, template["name"])
@@ -345,7 +397,12 @@ class ArtifactService:
             else "within_template_tolerance",
         }
         if audit.get("changed_nodes", 0) == 0:
-            raise ValueError(f"範本 {template['name']} 沒有成功寫入任何內容")
+            audit.setdefault("warnings", []).append({
+                "code": "template_unchanged_candidate",
+                "severity": "recoverable",
+                "message": f"範本 {template['name']} 沒有成功寫入任何內容",
+                "candidate_preserved": True,
+            })
 
         content_audit = audit_document_ir_completeness(
             document, extract_text_from_bytes("output.docx", docx_data)
@@ -368,6 +425,31 @@ class ArtifactService:
             "recoverable_checks": {"content": content_audit["status"]},
             "candidate_preserved": True,
         }
+        audit["qa_categories"] = {
+            "retrieval": {
+                "status": (self.knowledge_audit or {}).get("status", "not_applicable"),
+                "message": "知識檢索與逐章來源覆蓋",
+                "missing_sections": (self.knowledge_audit or {}).get("missing_sections", []),
+            },
+            "generation": {
+                "status": ir_validation.get("status", "unknown"),
+                "message": "DocumentIR 章節與表格契約",
+                "missing_sections": ir_validation.get("missing_sections", []),
+            },
+            "writing": {
+                "status": "pass"
+                if not audit.get("omitted_targeted_blocks") and content_audit["status"] == "pass"
+                else "warning",
+                "message": "Word 定位寫入與內容完整性",
+                "omitted_targeted_blocks": audit.get("omitted_targeted_blocks", 0),
+                "missing_units": content_audit.get("missing_units", 0),
+            },
+            "rendering": {
+                "status": "warning" if audit["qa"].get("warnings") else audit["qa"].get("status"),
+                "message": audit["qa"].get("message", ""),
+                "warnings": audit["qa"].get("warnings", []),
+            },
+        }
 
         requested_suffix = Path(request.name).suffix.lower()
         if request.format_label == "PDF 文件 (.pdf)":
@@ -389,6 +471,12 @@ class ArtifactService:
             audit["quality_gate"]["status"] = "warning" if audit.get("warnings") else "pass"
             audit["quality_gate"]["hard_checks"]["pdf_render"] = audit["pdf_qa"].get("status")
             audit["quality_gate"]["recoverable_checks"]["pdf_content"] = pdf_content_audit["status"]
+            audit["qa_categories"]["writing"]["pdf_missing_units"] = pdf_content_audit.get("missing_units", 0)
+            audit["qa_categories"]["rendering"] = {
+                "status": "warning" if audit["pdf_qa"].get("warnings") else audit["pdf_qa"].get("status"),
+                "message": audit["pdf_qa"].get("message", ""),
+                "warnings": audit["pdf_qa"].get("warnings", []),
+            }
             return data, name, "application/pdf", audit
         name = request.name if requested_suffix == ".docx" else f"{Path(template['name']).stem}_產出.docx"
         return docx_data, name, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", audit
@@ -396,19 +484,107 @@ class ArtifactService:
     def create(self, request: ArtifactRequest) -> dict:
         self._check_cancelled()
         if request.format_label in {"Word 文件 (.docx)", "PDF 文件 (.pdf)"} and self.docx_templates:
-            data, name, mime, audit = self._from_template(request)
-            artifact = {"name": name, "data": data, "mime": mime, "template_audit": audit, "qa": audit.get("pdf_qa") or audit.get("qa")}
+            try:
+                data, name, mime, audit = self._from_template(request)
+                artifact = {"name": name, "data": data, "mime": mime, "template_audit": audit, "qa": audit.get("pdf_qa") or audit.get("qa")}
+            except ChatJobCancelled:
+                raise
+            except Exception as exc:
+                # Preserve a useful deliverable when a particular template
+                # locator, Office conversion, or fidelity check fails.  The
+                # original template remains untouched and the warning makes
+                # the degraded format explicit to the user.
+                prepared_content = delivery_content(request.content)
+                try:
+                    data, generated_name, mime = build_artifact(
+                        prepared_content,
+                        request.format_label,
+                        Path(request.name).stem or "knowledge_output",
+                    )
+                    name = request.name if Path(request.name).suffix else generated_name
+                    qa = self._qa(data, name)
+                    artifact = {
+                        "name": name,
+                        "data": data,
+                        "mime": mime,
+                        "qa": qa,
+                        "warnings": [{
+                            "code": "template_pipeline_degraded",
+                            "severity": "recoverable",
+                            "message": "原範本管線未完成，已改為標準版面交付候選文件",
+                            "details": str(exc),
+                            "candidate_preserved": True,
+                        }],
+                        "quality_gate": {
+                            "status": "warning",
+                            "candidate_preserved": True,
+                            "degraded_from_template": True,
+                        },
+                        "qa_categories": {
+                            "retrieval": {
+                                "status": (self.knowledge_audit or {}).get("status", "not_applicable"),
+                                "message": "知識檢索與來源覆蓋",
+                            },
+                            "generation": {"status": "pass", "message": "已保留生成內容"},
+                            "writing": {
+                                "status": "warning",
+                                "message": "範本套版失敗，已使用標準文件版面",
+                                "error": str(exc),
+                            },
+                            "rendering": {
+                                "status": qa.get("status", "warning"),
+                                "message": qa.get("message", ""),
+                                "warnings": qa.get("warnings", []),
+                            },
+                        },
+                    }
+                except ChatJobCancelled:
+                    raise
+                except Exception as fallback_exc:
+                    name = f"{Path(request.name).stem or 'knowledge_output'}_候選內容.txt"
+                    artifact = {
+                        "name": name,
+                        "data": prepared_content.encode("utf-8-sig", errors="replace"),
+                        "mime": "text/plain",
+                        "warnings": [{
+                            "code": "binary_artifact_fallback_to_text",
+                            "severity": "recoverable",
+                            "message": "二進位文件工具鏈未完成，已保留完整文字候選內容",
+                            "details": f"template={exc}; fallback={fallback_exc}",
+                            "candidate_preserved": True,
+                        }],
+                        "quality_gate": {"status": "warning", "candidate_preserved": True},
+                    }
         else:
             emit_progress(self.report, "建立交付檔案", 78, f"正在建立 {request.name or request.format_label}")
             prepared_content = delivery_content(request.content)
             structured_suffixes = {".docx", ".pdf", ".pptx", ".xlsx"}
-            data, generated_name, mime = build_artifact(
-                prepared_content,
-                request.format_label,
-                Path(request.name).stem or "knowledge_output",
-            )
-            name = request.name if Path(request.name).suffix else generated_name
-            artifact = {"name": name, "data": data, "mime": mime}
+            try:
+                data, generated_name, mime = build_artifact(
+                    prepared_content,
+                    request.format_label,
+                    Path(request.name).stem or "knowledge_output",
+                )
+                name = request.name if Path(request.name).suffix else generated_name
+                artifact = {"name": name, "data": data, "mime": mime}
+            except ChatJobCancelled:
+                raise
+            except Exception as exc:
+                name = f"{Path(request.name).stem or 'knowledge_output'}_候選內容.txt"
+                data = prepared_content.encode("utf-8-sig", errors="replace")
+                artifact = {
+                    "name": name,
+                    "data": data,
+                    "mime": "text/plain",
+                    "warnings": [{
+                        "code": "artifact_builder_fallback_to_text",
+                        "severity": "recoverable",
+                        "message": "指定格式建立失敗，已保留完整文字候選內容",
+                        "details": str(exc),
+                        "candidate_preserved": True,
+                    }],
+                    "quality_gate": {"status": "warning", "candidate_preserved": True},
+                }
             suffix = Path(name).suffix.lower()
             document = (
                 request.document_ir or parse_document_ir(prepared_content)
@@ -445,6 +621,38 @@ class ArtifactService:
                     },
                     "candidate_preserved": True,
                 }
+                artifact["qa_categories"] = {
+                    "retrieval": {
+                        "status": (self.knowledge_audit or {}).get("status", "not_applicable"),
+                        "message": "知識檢索與來源覆蓋",
+                    },
+                    "generation": {
+                        "status": artifact["document_ir_validation"].get("status", "unknown"),
+                        "message": "DocumentIR 結構契約",
+                    },
+                    "writing": {
+                        "status": "pass"
+                        if artifact["delivery_completeness"]["status"] == "pass" else "warning",
+                        "message": "交付內容完整性",
+                        "missing_units": artifact["delivery_completeness"].get("missing_units", 0),
+                    },
+                    "rendering": {
+                        "status": "warning" if artifact["qa"].get("warnings") else artifact["qa"].get("status"),
+                        "message": artifact["qa"].get("message", ""),
+                        "warnings": artifact["qa"].get("warnings", []),
+                    },
+                }
         if self.workspace is not None:
-            artifact["saved_to"] = str(save_bytes(self.workspace, f"outputs/{artifact['name']}", artifact["data"]))
+            try:
+                artifact["saved_to"] = str(save_bytes(
+                    self.workspace, f"outputs/{artifact['name']}", artifact["data"]
+                ))
+            except OSError as exc:
+                artifact.setdefault("warnings", []).append({
+                    "code": "workspace_save_failed",
+                    "severity": "recoverable",
+                    "message": "工作區保存失敗；下載資料仍保留在目前對話",
+                    "details": str(exc),
+                    "candidate_preserved": True,
+                })
         return artifact

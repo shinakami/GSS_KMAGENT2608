@@ -21,6 +21,7 @@ from .document_loader import _terms, extract_text, make_chunks
 
 
 VECTOR_DIMENSIONS = 384
+INDEX_FORMAT_VERSION = 3
 
 
 def _search_terms(text: str) -> list[str]:
@@ -61,6 +62,23 @@ def _knowledge_id(path: str, chunk_no: int) -> str:
     return "K" + digest[:12].upper()
 
 
+def _chunk_location(text: str) -> str:
+    """Return a compact structural locator carried by extracted document text."""
+    patterns = (
+        r"\[章節：([^\]]+)\]",
+        r"\[第\s*(\d+)\s*頁\]",
+        r"\[投影片\s*(\d+)\]",
+        r"\[工作表：([^\]]+)\]",
+        r"\[表格\s*(\d+)[^\]]*\]",
+    )
+    values = []
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            values.append(match.group(0).strip("[]"))
+    return " / ".join(values[:2])
+
+
 class KnowledgeIndex:
     def __init__(
         self,
@@ -83,9 +101,13 @@ class KnowledgeIndex:
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS files(
                     path TEXT PRIMARY KEY, source TEXT NOT NULL, size INTEGER NOT NULL,
-                    mtime_ns INTEGER NOT NULL, sha256 TEXT NOT NULL
+                    mtime_ns INTEGER NOT NULL, sha256 TEXT NOT NULL,
+                    index_version INTEGER NOT NULL DEFAULT 0
                 )"""
             )
+            file_columns = {row[1] for row in connection.execute("PRAGMA table_info(files)")}
+            if "index_version" not in file_columns:
+                connection.execute("ALTER TABLE files ADD COLUMN index_version INTEGER NOT NULL DEFAULT 0")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS chunks(
                     path TEXT NOT NULL, chunk_no INTEGER NOT NULL, source TEXT NOT NULL,
@@ -93,6 +115,7 @@ class KnowledgeIndex:
                     vector_json TEXT NOT NULL DEFAULT '{}',
                     embedding_json TEXT NOT NULL DEFAULT '[]',
                     embedding_model TEXT NOT NULL DEFAULT '',
+                    location TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(path, chunk_no)
                 )"""
             )
@@ -103,6 +126,8 @@ class KnowledgeIndex:
                 connection.execute("ALTER TABLE chunks ADD COLUMN embedding_json TEXT NOT NULL DEFAULT '[]'")
             if "embedding_model" not in columns:
                 connection.execute("ALTER TABLE chunks ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''")
+            if "location" not in columns:
+                connection.execute("ALTER TABLE chunks ADD COLUMN location TEXT NOT NULL DEFAULT ''")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path)")
             connection.execute(
                 """CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
@@ -119,6 +144,67 @@ class KnowledgeIndex:
         if self.embedding_error:
             return "embedding-error-fallback"
         return f"openai-compatible:{self.embedding_model}"
+
+    def embedding_status(self) -> dict:
+        """Expose the active retrieval backend and indexed-vector coverage."""
+        with self._lock, self._connect() as connection:
+            total = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            semantic = connection.execute(
+                """SELECT COUNT(*) FROM chunks
+                   WHERE embedding_model=? AND embedding_json<>'[]'""",
+                (self.embedding_model,),
+            ).fetchone()[0] if self.embedding_model else 0
+            sample = connection.execute(
+                """SELECT embedding_json FROM chunks
+                   WHERE embedding_model=? AND embedding_json<>'[]' LIMIT 1""",
+                (self.embedding_model,),
+            ).fetchone() if self.embedding_model else None
+        dimensions = len(json.loads(sample[0])) if sample else 0
+        return {
+            "backend": self.embedding_backend,
+            "model": self.embedding_model,
+            "configured": bool(self.embedding_model),
+            "error": self.embedding_error,
+            "total_chunks": total,
+            "semantic_chunks": semantic,
+            "coverage_ratio": round(semantic / max(1, total), 4),
+            "dimensions": dimensions,
+        }
+
+    def rebuild_embeddings(self) -> dict:
+        """Atomically rebuild dense vectors; retain the old index on failure."""
+        if not self.embedding_model:
+            return {**self.embedding_status(), "status": "skipped", "message": "LOCAL_EMBEDDING_MODEL 未設定"}
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT path,chunk_no,text FROM chunks ORDER BY path,chunk_no"
+            ).fetchall()
+        vectors = self._embed_many([row[2] for row in rows])
+        if vectors is None:
+            return {
+                **self.embedding_status(),
+                "status": "failed_preserved",
+                "message": self.embedding_error or "embedding endpoint returned no vectors",
+            }
+        dimensions = {len(vector) for vector in vectors}
+        if len(vectors) != len(rows) or len(dimensions) > 1 or (vectors and next(iter(dimensions)) == 0):
+            self.embedding_error = "embedding vectors have inconsistent dimensions"
+            return {
+                **self.embedding_status(),
+                "status": "failed_preserved",
+                "message": self.embedding_error,
+            }
+        payloads = [json.dumps(vector, separators=(",", ":")) for vector in vectors]
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for (path, chunk_no, _text), payload in zip(rows, payloads):
+                connection.execute(
+                    """UPDATE chunks SET embedding_json=?,embedding_model=?
+                       WHERE path=? AND chunk_no=?""",
+                    (payload, self.embedding_model, path, chunk_no),
+                )
+            connection.commit()
+        return {**self.embedding_status(), "status": "rebuilt", "message": "semantic index rebuilt"}
 
     def _embed_many(self, texts: list[str]) -> list[list[float]] | None:
         if not self.embedding_model or not texts:
@@ -151,17 +237,22 @@ class KnowledgeIndex:
     @staticmethod
     def _repair_indexes(connection: sqlite3.Connection) -> None:
         rows = connection.execute(
-            "SELECT path,chunk_no,source,text,vector_json FROM chunks"
+            "SELECT path,chunk_no,source,text,vector_json,location FROM chunks"
         ).fetchall()
         fts_count = connection.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0]
         needs_fts = fts_count != len(rows)
         if needs_fts:
             connection.execute("DELETE FROM chunks_fts")
-        for path, chunk_no, source, text, vector_json in rows:
+        for path, chunk_no, source, text, vector_json, location in rows:
             if not vector_json or vector_json == "{}":
                 connection.execute(
                     "UPDATE chunks SET vector_json=? WHERE path=? AND chunk_no=?",
                     (json.dumps(_vectorize(text), separators=(",", ":")), path, chunk_no),
+                )
+            if not location:
+                connection.execute(
+                    "UPDATE chunks SET location=? WHERE path=? AND chunk_no=?",
+                    (_chunk_location(text), path, chunk_no),
                 )
             if needs_fts:
                 connection.execute(
@@ -175,10 +266,11 @@ class KnowledgeIndex:
         current = {str(path.resolve()): path for path in folder.iterdir() if path.is_file()}
         changed = 0
         removed = 0
+        errors: list[dict] = []
         with self._lock, self._connect() as connection:
             stored = {
-                row[0]: {"size": row[1], "mtime_ns": row[2], "sha256": row[3]}
-                for row in connection.execute("SELECT path,size,mtime_ns,sha256 FROM files")
+                row[0]: {"size": row[1], "mtime_ns": row[2], "sha256": row[3], "index_version": row[4]}
+                for row in connection.execute("SELECT path,size,mtime_ns,sha256,index_version FROM files")
             }
             for missing in set(stored) - set(current):
                 connection.execute("DELETE FROM chunks_fts WHERE path=?", (missing,))
@@ -189,7 +281,12 @@ class KnowledgeIndex:
                 stat = path.stat()
                 previous = stored.get(path_key)
                 force_reembed = False
-                if previous and previous["size"] == stat.st_size and previous["mtime_ns"] == stat.st_mtime_ns:
+                if (
+                    previous
+                    and previous["index_version"] == INDEX_FORMAT_VERSION
+                    and previous["size"] == stat.st_size
+                    and previous["mtime_ns"] == stat.st_mtime_ns
+                ):
                     if not self.embedding_model:
                         continue
                     missing_embedding = connection.execute(
@@ -199,16 +296,39 @@ class KnowledgeIndex:
                     if not missing_embedding:
                         continue
                     force_reembed = True
-                data = path.read_bytes()
-                digest = hashlib.sha256(data).hexdigest()
-                if previous and previous["sha256"] == digest and not force_reembed:
+                try:
+                    data = path.read_bytes()
+                    digest = hashlib.sha256(data).hexdigest()
+                except OSError as exc:
+                    errors.append({"source": path.name, "stage": "read", "error": str(exc)})
+                    continue
+                if (
+                    previous
+                    and previous["index_version"] == INDEX_FORMAT_VERSION
+                    and previous["sha256"] == digest
+                    and not force_reembed
+                ):
                     connection.execute(
                         "UPDATE files SET size=?,mtime_ns=? WHERE path=?",
                         (stat.st_size, stat.st_mtime_ns, path_key),
                     )
                     continue
-                chunks = make_chunks(extract_text(path), path.name)
+                try:
+                    chunks = make_chunks(extract_text(path), path.name)
+                    if not chunks:
+                        raise ValueError("文件沒有可索引文字")
+                except Exception as exc:
+                    # Preserve any previously usable rows for this source.  One
+                    # encrypted/scanned/corrupt file must not block every other
+                    # knowledge source from refreshing.
+                    errors.append({"source": path.name, "stage": "extract", "error": str(exc)})
+                    continue
                 dense_vectors = self._embed_many([chunk["text"] for chunk in chunks])
+                if force_reembed and self.embedding_model and dense_vectors is None:
+                    # Keep the previous, still-queryable index until an entire
+                    # semantic rebuild succeeds. Never replace it with a half
+                    # written empty vector set after a transient API failure.
+                    continue
                 connection.execute("DELETE FROM chunks_fts WHERE path=?", (path_key,))
                 connection.execute("DELETE FROM chunks WHERE path=?", (path_key,))
                 for index, chunk in enumerate(chunks):
@@ -217,34 +337,50 @@ class KnowledgeIndex:
                     dense = dense_vectors[index] if dense_vectors else []
                     dense_model = self.embedding_model if dense else ""
                     connection.execute(
-                        """INSERT INTO chunks(path,chunk_no,source,text,terms_json,vector_json,
-                           embedding_json,embedding_model) VALUES(?,?,?,?,?,?,?,?)""",
+                    """INSERT INTO chunks(path,chunk_no,source,text,terms_json,vector_json,
+                           embedding_json,embedding_model,location) VALUES(?,?,?,?,?,?,?,?,?)""",
                         (path_key, index, path.name, chunk["text"], json.dumps(terms, ensure_ascii=False),
-                         vector_json, json.dumps(dense, separators=(",", ":")), dense_model),
+                         vector_json, json.dumps(dense, separators=(",", ":")), dense_model,
+                         _chunk_location(chunk["text"])),
                     )
                     connection.execute(
                         "INSERT INTO chunks_fts(path,chunk_no,source,text,search_terms) VALUES(?,?,?,?,?)",
                         (path_key, index, path.name, chunk["text"], " ".join(terms)),
                     )
                 connection.execute(
-                    """INSERT INTO files(path,source,size,mtime_ns,sha256) VALUES(?,?,?,?,?)
+                    """INSERT INTO files(path,source,size,mtime_ns,sha256,index_version) VALUES(?,?,?,?,?,?)
                        ON CONFLICT(path) DO UPDATE SET source=excluded.source,size=excluded.size,
-                       mtime_ns=excluded.mtime_ns,sha256=excluded.sha256""",
-                    (path_key, path.name, stat.st_size, stat.st_mtime_ns, digest),
+                       mtime_ns=excluded.mtime_ns,sha256=excluded.sha256,
+                       index_version=excluded.index_version""",
+                    (path_key, path.name, stat.st_size, stat.st_mtime_ns, digest, INDEX_FORMAT_VERSION),
                 )
                 changed += 1
             file_count = connection.execute("SELECT COUNT(*) FROM files").fetchone()[0]
             chunk_count = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-        return {"changed": changed, "removed": removed, "files": file_count, "chunks": chunk_count}
+        return {
+            "changed": changed,
+            "removed": removed,
+            "files": file_count,
+            "chunks": chunk_count,
+            "errors": errors,
+        }
 
-    def search(self, query: str, top_k: int = 12, max_chars: int = 60000) -> list[dict]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 12,
+        max_chars: int = 60000,
+        *,
+        min_score: float = 0.02,
+        candidate_limit: int | None = None,
+    ) -> list[dict]:
         terms = _search_terms(query)
         if not terms:
             return []
         query_vector = _vectorize(query)
         dense_query_result = self._embed_many([query])
         dense_query = dense_query_result[0] if dense_query_result else []
-        candidate_limit = max(100, max(1, top_k) * 20)
+        candidate_limit = candidate_limit or max(100, max(1, top_k) * 20)
         match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms[:80])
         with self._lock, self._connect() as connection:
             try:
@@ -263,14 +399,18 @@ class KnowledgeIndex:
                 clauses = " OR ".join("(path=? AND chunk_no=?)" for _ in fts_scores)
                 parameters = [value for key in fts_scores for value in key]
                 rows = connection.execute(
-                    f"SELECT path,chunk_no,source,text,vector_json,embedding_json,embedding_model FROM chunks WHERE {clauses}", parameters
+                    f"SELECT path,chunk_no,source,text,vector_json,embedding_json,embedding_model,location FROM chunks WHERE {clauses}", parameters
+                ).fetchall()
+            elif dense_query:
+                rows = connection.execute(
+                    "SELECT path,chunk_no,source,text,vector_json,embedding_json,embedding_model,location FROM chunks"
                 ).fetchall()
             else:
-                rows = connection.execute(
-                    "SELECT path,chunk_no,source,text,vector_json,embedding_json,embedding_model FROM chunks"
-                ).fetchall()
+                rows = []
         scored = []
-        for row_index, (path, chunk_no, source, text, vector_json, embedding_json, embedding_model) in enumerate(rows):
+        query_terms = set(terms)
+        normalized_query = re.sub(r"\s+", "", query.casefold())
+        for row_index, (path, chunk_no, source, text, vector_json, embedding_json, embedding_model, location) in enumerate(rows):
             dense_stored = json.loads(embedding_json or "[]")
             if dense_query and embedding_model == self.embedding_model and dense_stored:
                 vector_score = max(0.0, _dense_cosine(dense_query, dense_stored))
@@ -279,15 +419,35 @@ class KnowledgeIndex:
                 vector_score = max(0.0, _cosine(query_vector, json.loads(vector_json or "{}")))
                 vector_backend = "offline-hash"
             lexical_score = fts_scores.get((path, chunk_no), 0.0)
-            phrase_bonus = 0.15 if query.casefold() in text.casefold() else 0.0
-            score = 0.55 * lexical_score + 0.45 * vector_score + phrase_bonus
+            searchable = f"{source} {location} {text}"
+            searchable_terms = set(_search_terms(searchable))
+            matched_terms = query_terms & searchable_terms
+            coverage = len(matched_terms) / max(1, min(len(query_terms), 24))
+            compact_text = re.sub(r"\s+", "", text.casefold())
+            phrase_bonus = 0.24 if normalized_query and normalized_query in compact_text else 0.0
+            source_bonus = min(0.12, 0.03 * len(query_terms & set(_search_terms(source))))
+            score = 0.30 * lexical_score + 0.32 * vector_score + 0.30 * coverage + phrase_bonus + source_bonus
+            if phrase_bonus:
+                match_tier = "exact_phrase"
+            elif len(matched_terms) >= 2 and coverage >= 0.35:
+                match_tier = "multi_term"
+            elif matched_terms:
+                match_tier = "partial"
+            else:
+                match_tier = "semantic"
+            if score < max(0.0, float(min_score)):
+                continue
             scored.append((score, -row_index, {
                 "knowledge_id": _knowledge_id(path, chunk_no),
                 "chunk_no": chunk_no,
                 "source": source,
+                "location": location,
                 "text": text,
                 "score": round(score, 4),
                 "vector_backend": vector_backend,
+                "match_tier": match_tier,
+                "matched_terms": sorted(matched_terms)[:20],
+                "query": query,
             }))
         scored.sort(reverse=True, key=lambda item: (item[0], item[1]))
         selected, total = [], 0
@@ -298,4 +458,68 @@ class KnowledgeIndex:
                 continue
             selected.append(chunk)
             total += len(chunk["text"])
+        return selected
+
+    def search_many(
+        self,
+        queries: list[str],
+        top_k: int = 12,
+        max_chars: int = 60000,
+        *,
+        min_score: float = 0.02,
+        per_source_limit: int = 6,
+    ) -> list[dict]:
+        """Merge several staged queries with de-duplication and source diversity."""
+        unique_queries = list(dict.fromkeys(str(item).strip() for item in queries if str(item).strip()))
+        if not unique_queries:
+            return []
+        candidate_count = max(20, min(80, max(1, top_k) * 3))
+        merged: dict[str, dict] = {}
+        for query in unique_queries:
+            for item in self.search(
+                query,
+                top_k=candidate_count,
+                max_chars=max(max_chars * 2, 80_000),
+                min_score=min_score,
+                candidate_limit=max(120, candidate_count * 20),
+            ):
+                knowledge_id = item["knowledge_id"]
+                previous = merged.get(knowledge_id)
+                if previous is None:
+                    merged[knowledge_id] = {**item, "matched_queries": [query]}
+                    continue
+                previous["matched_queries"] = list(dict.fromkeys([*previous.get("matched_queries", []), query]))
+                if float(item.get("score") or 0) > float(previous.get("score") or 0):
+                    preserved_queries = previous["matched_queries"]
+                    merged[knowledge_id] = {**item, "matched_queries": preserved_queries}
+
+        ranked = sorted(
+            merged.values(),
+            key=lambda item: (
+                -float(item.get("score") or 0),
+                -len(item.get("matched_queries", [])),
+                str(item.get("source", "")),
+                int(item.get("chunk_no") or 0),
+            ),
+        )
+        selected: list[dict] = []
+        source_counts: dict[str, int] = {}
+        seen_text: set[str] = set()
+        total = 0
+        for item in ranked:
+            source = str(item.get("source", ""))
+            if source_counts.get(source, 0) >= max(1, per_source_limit):
+                continue
+            text_key = re.sub(r"\s+", "", str(item.get("text", ""))).casefold()[:1200]
+            if text_key and text_key in seen_text:
+                continue
+            if selected and total + len(item["text"]) > max_chars:
+                continue
+            selected.append(item)
+            source_counts[source] = source_counts.get(source, 0) + 1
+            total += len(item["text"])
+            if text_key:
+                seen_text.add(text_key)
+            if len(selected) >= max(1, top_k):
+                break
         return selected

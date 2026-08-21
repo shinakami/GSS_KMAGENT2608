@@ -47,7 +47,8 @@ from src.bdbu_agent.document_ir import template_id as calculate_template_id
 from src.bdbu_agent.input_preflight import image_data_url, validate_file_payload
 from src.bdbu_agent.model_adapter import capabilities_for_model
 from src.bdbu_agent.source_registry import register_sources
-from src.bdbu_agent.office_toolchain import extract_docx_section_map
+from src.bdbu_agent.office_toolchain import extract_docx_section_map, preflight_docx_template
+from src.bdbu_agent.knowledge_retrieval import build_task_queries
 
 
 load_dotenv()
@@ -95,6 +96,7 @@ def render_artifact_download(artifact: dict, key: str) -> None:
     audit = artifact.get("template_audit") or artifact
     warnings = audit.get("warnings") or []
     completeness = audit.get("pdf_delivery_completeness") or audit.get("delivery_completeness")
+    qa_categories = audit.get("qa_categories") or artifact.get("qa_categories")
     if completeness and completeness.get("status") != "pass":
         st.warning(
             f"內容 QA 需要檢查：{completeness.get('missing_units', 0)} 個內容單位；"
@@ -103,6 +105,21 @@ def render_artifact_download(artifact: dict, key: str) -> None:
     if warnings:
         with st.expander(f"⚠️ 文件產製警告（{len(warnings)}）"):
             st.json(warnings)
+    if qa_categories:
+        labels = {
+            "retrieval": "知識檢索 QA",
+            "generation": "內容生成 QA",
+            "writing": "文件寫入 QA",
+            "rendering": "渲染排版 QA",
+        }
+        summary = "｜".join(
+            f"{labels.get(key, key)}：{value.get('status', 'unknown')}"
+            for key, value in qa_categories.items()
+        )
+        with st.expander("🔎 四階段文件 QA｜" + summary):
+            for key, value in qa_categories.items():
+                st.markdown(f"**{labels.get(key, key)}**")
+                st.json(value)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -346,6 +363,34 @@ if not active_job_id and stored_messages:
             st.session_state[job_state_key] = candidate_id
             active_job_id = candidate_id
 active_job = get_chat_job(active_job_id)
+if (
+    active_job
+    and active_job.get("status") == "failed"
+    and active_job.get("error") == "應用程式重新啟動造成任務中斷"
+    and not st.session_state.get(f"auto_resumed_{active_job_id}")
+):
+    interrupted_user = next(
+        (
+            item for item in reversed(stored_messages)
+            if item.get("role") == "user" and item.get("job_id") == active_job_id
+        ),
+        None,
+    )
+    if interrupted_user:
+        st.session_state[f"auto_resumed_{active_job_id}"] = True
+        stored_messages.remove(interrupted_user)
+        save_conversation(CONVERSATION_DIR, message_key, stored_messages)
+        st.session_state[f"pending_edit_{message_key}"] = interrupted_user.get(
+            "prompt", interrupted_user.get("content", "")
+        )
+        st.session_state[f"retry_paths_{message_key}"] = interrupted_user.get("task_input_paths", [])
+        st.session_state[f"retry_roles_{message_key}"] = interrupted_user.get("task_input_roles", {})
+        st.session_state[f"retry_role_modes_{message_key}"] = interrupted_user.get(
+            "task_input_role_modes", {}
+        )
+        forget_chat_job(active_job_id)
+        st.session_state.pop(job_state_key, None)
+        st.rerun()
 if active_job and active_job["status"] in {"complete", "cancelled"}:
     st.session_state[message_key] = load_conversation(CONVERSATION_DIR, message_key)
     forget_chat_job(active_job_id)
@@ -365,6 +410,7 @@ kb_files = sorted(path for path in KB_DIR.iterdir() if path.is_file())
 task_files = []
 format_choice = "自動判斷"
 top_k = int(saved_mode_settings["top_k"])
+knowledge_rerank_enabled = bool(saved_mode_settings.get("knowledge_rerank_enabled", False))
 document_strategy = saved_mode_settings["document_strategy"]
 computer_use_enabled = False
 computer_use_max_steps = int(saved_mode_settings["computer_use_max_steps"])
@@ -387,6 +433,23 @@ with st.sidebar:
             st.session_state.uploader_version += 1
             st.rerun()
         st.caption(f"目前共 {len(kb_files)} 個知識庫檔案")
+        embedding_status = KNOWLEDGE_INDEX.embedding_status()
+        if embedding_status["configured"]:
+            st.caption(
+                f"語意索引：{embedding_status['backend']}｜"
+                f"{embedding_status['semantic_chunks']}/{embedding_status['total_chunks']} 片段｜"
+                f"{embedding_status['dimensions']} 維"
+            )
+            if embedding_status.get("error"):
+                st.warning(f"Embedding 已退回備援搜尋：{embedding_status['error']}")
+            if st.button("重建語意向量索引", use_container_width=True):
+                rebuild = KNOWLEDGE_INDEX.rebuild_embeddings()
+                if rebuild["status"] == "rebuilt":
+                    st.success("語意向量索引已安全重建")
+                else:
+                    st.error(f"重建未完成，舊索引已保留：{rebuild['message']}")
+        else:
+            st.caption("語意索引：FTS5＋offline-hash（未設定 LOCAL_EMBEDDING_MODEL）")
         for path in kb_files:
             st.text(f"• {path.name}")
         if st.button("清空知識庫", use_container_width=True, disabled=not kb_files):
@@ -426,6 +489,11 @@ with st.sidebar:
             st.caption("需要程式、PowerShell 或桌面操作時，請改用「自訂 Agent 任務」。")
     if not is_chat:
         top_k = st.slider("擷取知識片段數", 3, 30, key=f"top_k_{settings_scope}")
+        knowledge_rerank_enabled = st.toggle(
+            "模型重新排序知識候選（較慢）",
+            key=f"knowledge_rerank_enabled_{settings_scope}",
+            help="FTS5 結果不明確時，使用目前聊天模型重新排序候選片段；不需要 Embedding Model。",
+        )
         document_strategy = st.selectbox(
             "文件產製策略",
             ["完整內容優先", "版面優先", "摘要優先"],
@@ -459,6 +527,7 @@ with st.sidebar:
             "computer_use_requested": computer_use_requested,
             "computer_use_max_steps": computer_use_max_steps,
             "top_k": top_k,
+            "knowledge_rerank_enabled": knowledge_rerank_enabled,
             "document_strategy": document_strategy,
             "local_paths": local_path_text,
         },
@@ -485,6 +554,9 @@ for message_index, message in enumerate(messages):
                         f"`{timestamp}` **{event.get('progress', 0)}%｜{event.get('stage', '')}**  \n"
                         f"{event.get('detail', '')}"
                     )
+        if message.get("warnings"):
+            with st.expander(f"⚠️ 任務降級與恢復資訊（{len(message['warnings'])}）"):
+                st.json(message["warnings"])
         if message.get("knowledge_audit"):
             audit = message["knowledge_audit"]
             coverage = audit.get("coverage_ratio")
@@ -508,6 +580,13 @@ for message_index, message in enumerate(messages):
                     )
                 if audit.get("details"):
                     st.dataframe(audit["details"], use_container_width=True, hide_index=True)
+        if message.get("knowledge_map"):
+            knowledge_map = message["knowledge_map"]
+            insufficient = sum(1 for item in knowledge_map if item.get("status") != "ready")
+            with st.expander(
+                f"🗂️ 章節—來源對照（{len(knowledge_map)} 章；{insufficient} 章需補充資料）"
+            ):
+                st.dataframe(knowledge_map, use_container_width=True, hide_index=True)
         if message.get("artifact"):
             artifact = message["artifact"]
             render_artifact_download(
@@ -906,7 +985,11 @@ if prompt:
     else:
         knowledge_image_parts = []
         try:
-            KNOWLEDGE_INDEX.refresh(KB_DIR)
+            refresh_audit = KNOWLEDGE_INDEX.refresh(KB_DIR)
+            load_errors.extend(
+                f"{item.get('source', '知識庫檔案')}：{item.get('error', '無法建立索引')}"
+                for item in refresh_audit.get("errors", [])
+            )
         except Exception as exc:
             load_errors.append(f"知識庫索引: {exc}")
         attachment_sections = []
@@ -934,7 +1017,10 @@ if prompt:
                     attachment_sections.append(f"### 本機附件：{path.name}\n{text}")
                 except Exception as exc:
                     load_errors.append(f"{path}: {exc}")
-        selected = KNOWLEDGE_INDEX.search(prompt, top_k=top_k)
+        selected = KNOWLEDGE_INDEX.search_many(
+            build_task_queries(prompt), top_k=top_k, max_chars=60000, min_score=0.02,
+            per_source_limit=max(3, min(8, top_k // 2)),
+        )
         knowledge_text = knowledge_context(selected)
         attachments_text = "\n\n".join(attachment_sections)
         template_names = [
@@ -1007,7 +1093,10 @@ if prompt:
         if identity in seen_template_ids:
             continue
         seen_template_ids.add(identity)
-        background_templates.append({**candidate, "template_id": identity})
+        preflight = preflight_docx_template(candidate["data"], candidate["name"])
+        background_templates.append({
+            **candidate, "template_id": identity, "preflight": preflight,
+        })
     document_assets = [
         {
             "name": uploaded.name,
@@ -1061,6 +1150,9 @@ if prompt:
             ),
             checkpoint_database=Path(__file__).parent / ".bdbu_data" / "document_checkpoints.sqlite3",
             knowledge_chunks=selected if not is_chat else [],
+            knowledge_search_many=KNOWLEDGE_INDEX.search_many if not is_chat else None,
+            knowledge_top_k=top_k,
+            knowledge_rerank_enabled=knowledge_rerank_enabled,
             document_strategy=document_strategy,
             document_assets=document_assets,
             model_priority=(
@@ -1100,6 +1192,7 @@ if prompt:
             "document_strategy": document_strategy,
             "response_speed": response_speed,
             "reasoning_level": reasoning_level,
+            "knowledge_rerank_enabled": knowledge_rerank_enabled,
             "full_access": False,
         },
     )

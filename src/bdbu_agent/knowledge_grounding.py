@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from typing import Iterable
 
 
 KNOWLEDGE_CITATION_RE = re.compile(r"\[K([0-9A-F]{12})\]", re.IGNORECASE)
@@ -20,7 +21,8 @@ def _terms(text: str) -> set[str]:
 
 def knowledge_context(chunks: list[dict]) -> str:
     return "\n\n".join(
-        f"### [{item['knowledge_id']}] {item['source']}（片段 {int(item.get('chunk_no', 0)) + 1}）\n"
+        f"### [{item['knowledge_id']}] {item['source']}（片段 {int(item.get('chunk_no', 0)) + 1}"
+        f"{('；' + str(item.get('location'))) if item.get('location') else ''}）\n"
         f"{item['text']}"
         for item in chunks
     )
@@ -68,10 +70,9 @@ def audit_knowledge_grounding(
     details = []
     cited_ids: set[str] = set()
     section_stats: Counter[str] = Counter()
-    supported = uncited = invalid = weak = 0
+    supported = inferred = uncited = invalid = weak = 0
     for unit in units:
         ids = {"K" + value.upper() for value in KNOWLEDGE_CITATION_RE.findall(unit["text"])}
-        cited_ids.update(ids)
         missing = sorted(ids - set(chunk_map))
         claim_terms = _terms(KNOWLEDGE_CITATION_RE.sub("", unit["text"]))
         overlaps = []
@@ -79,12 +80,28 @@ def audit_knowledge_grounding(
             source_terms = _terms(chunk_map[knowledge_id].get("text", ""))
             overlap = len(claim_terms & source_terms) / max(1, min(len(claim_terms), 12))
             overlaps.append(round(overlap, 3))
+        citation_mode = "explicit" if ids else "none"
         if missing:
             status = "invalid_citation"
             invalid += 1
         elif not ids:
-            status = "uncited"
-            uncited += 1
+            inferred_candidates = []
+            for knowledge_id, chunk in chunk_map.items():
+                source_terms = _terms(chunk.get("text", ""))
+                overlap = len(claim_terms & source_terms) / max(1, min(len(claim_terms), 12))
+                inferred_candidates.append((overlap, knowledge_id))
+            best_overlap, best_id = max(inferred_candidates, default=(0.0, ""))
+            if best_id and best_overlap >= 0.35:
+                ids = {best_id}
+                overlaps = [round(best_overlap, 3)]
+                status = "supported_inferred"
+                citation_mode = "inferred"
+                inferred += 1
+                supported += 1
+                section_stats[unit["section_id"]] += 1
+            else:
+                status = "uncited"
+                uncited += 1
         elif max(overlaps or [0.0]) < 0.12:
             status = "weak_support"
             weak += 1
@@ -92,12 +109,14 @@ def audit_knowledge_grounding(
             status = "supported"
             supported += 1
             section_stats[unit["section_id"]] += 1
+        cited_ids.update(ids)
         details.append({
             **unit,
             "status": status,
             "knowledge_ids": sorted(ids),
             "missing_ids": missing,
             "term_overlap": max(overlaps or [0.0]),
+            "citation_mode": citation_mode,
         })
 
     expected = list(dict.fromkeys(expected_sections or []))
@@ -110,6 +129,7 @@ def audit_knowledge_grounding(
         "available_sources": len({item.get('source') for item in chunks}),
         "claim_units": len(units),
         "supported_claims": supported,
+        "inferred_support_claims": inferred,
         "uncited_claims": uncited,
         "invalid_citations": invalid,
         "weak_support_claims": weak,
@@ -121,4 +141,57 @@ def audit_knowledge_grounding(
         "missing_sections": missing_sections,
         "coverage_ratio": round(len(covered_sections) / max(1, len(expected)), 4) if expected else None,
         "details": details,
+    }
+
+
+def merge_knowledge_audits(audits: Iterable[dict], chunks: list[dict]) -> dict:
+    """Merge independently generated chapter audits without exposing K IDs in files."""
+    items = [item for item in audits if isinstance(item, dict)]
+    expected_sections = list(dict.fromkeys(
+        section
+        for item in items
+        for section in (
+            item.get("covered_sections", []) + item.get("missing_sections", [])
+        )
+    ))
+    covered_sections = list(dict.fromkeys(
+        section for item in items for section in item.get("covered_sections", [])
+    ))
+    missing_sections = [section for section in expected_sections if section not in covered_sections]
+    cited_ids = {
+        knowledge_id
+        for item in items
+        for detail in item.get("details", [])
+        for knowledge_id in detail.get("knowledge_ids", [])
+    }
+    available_ids = {str(chunk.get("knowledge_id", "")) for chunk in chunks}
+    used_sources = sorted({
+        str(chunk.get("source", ""))
+        for chunk in chunks
+        if str(chunk.get("knowledge_id", "")) in cited_ids and chunk.get("source")
+    })
+    total = lambda key: sum(int(item.get(key, 0) or 0) for item in items)
+    uncited = total("uncited_claims")
+    invalid = total("invalid_citations")
+    weak = total("weak_support_claims")
+    return {
+        "status": "pass" if not (uncited or invalid or missing_sections) else "needs_review",
+        "available_chunks": len(available_ids),
+        "available_sources": len({chunk.get("source") for chunk in chunks if chunk.get("source")}),
+        "claim_units": total("claim_units"),
+        "supported_claims": total("supported_claims"),
+        "inferred_support_claims": total("inferred_support_claims"),
+        "uncited_claims": uncited,
+        "invalid_citations": invalid,
+        "weak_support_claims": weak,
+        "cited_chunks": len(cited_ids & available_ids),
+        "unused_chunks": len(available_ids - cited_ids),
+        "used_sources": used_sources,
+        "expected_sections": len(expected_sections),
+        "covered_sections": covered_sections,
+        "missing_sections": missing_sections,
+        "coverage_ratio": round(len(covered_sections) / max(1, len(expected_sections)), 4)
+        if expected_sections else None,
+        "details": [detail for item in items for detail in item.get("details", [])],
+        "chapter_audits": items,
     }

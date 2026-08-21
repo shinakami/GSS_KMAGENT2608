@@ -30,5 +30,4 @@ echo "[2/2] Installing required packages..."
 }
 
 echo "Starting BDBU AI Assistant. Close this window to stop the server."
-".venv/bin/python" -m streamlit run app.py --server.headless false
-
+".venv/bin/python" -m streamlit run app.py --server.headless false --server.port 8501

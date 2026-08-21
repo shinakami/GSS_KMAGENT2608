@@ -112,7 +112,7 @@ def test_template_pipeline_uses_document_ir_and_shared_latex_normalization():
     assert artifact["template_audit"]["delivery_completeness"]["status"] == "pass"
 
 
-def test_multiple_templates_require_permanent_id_instead_of_order_pairing():
+def test_multiple_templates_without_permanent_id_fall_back_to_standard_document(monkeypatch):
     templates = []
     for name in ("a.docx", "b.docx"):
         document = Document()
@@ -122,12 +122,49 @@ def test_multiple_templates_require_permanent_id_instead_of_order_pairing():
         document.save(stream)
         templates.append({"name": name, "data": stream.getvalue()})
     service = ArtifactService(docx_templates=templates)
+    monkeypatch.setattr(service, "_qa", lambda _data, _name: {
+        "status": "rendered", "message": "test", "pages": 1, "warnings": [],
+    })
 
-    with pytest.raises(ValueError, match="template_id"):
-        service.create(ArtifactRequest(
-            name="unrelated.docx", format_label="Word 文件 (.docx)",
-            content="[[SECTION:a.docx]]\n內容",
-        ))
+    artifact = service.create(ArtifactRequest(
+        name="unrelated.docx", format_label="Word 文件 (.docx)",
+        content="[[SECTION:a.docx]]\n內容",
+    ))
+
+    assert artifact["data"]
+    assert artifact["name"].endswith(".docx")
+    assert artifact["warnings"][0]["code"] == "template_pipeline_degraded"
+
+
+def test_render_qa_failure_is_a_warning_and_keeps_candidate(monkeypatch):
+    monkeypatch.setattr(
+        "src.bdbu_agent.artifact_service.render_preview",
+        lambda _data, _name: {
+            "status": "qa_failed", "message": "excess blank pages",
+            "images": [b"png"], "warnings": [],
+        },
+    )
+
+    qa = ArtifactService._qa(b"candidate", "candidate.docx")
+
+    assert qa["status"] == "warning"
+    assert qa["render_status"] == "qa_failed"
+    assert "excess blank pages" in qa["warnings"][0]
+
+
+def test_basic_artifact_failure_falls_back_to_downloadable_text(monkeypatch):
+    monkeypatch.setattr(
+        "src.bdbu_agent.artifact_service.build_artifact",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("binary writer unavailable")),
+    )
+
+    artifact = ArtifactService().create(ArtifactRequest(
+        name="report.pdf", format_label="PDF 文件 (.pdf)", content="完整候選內容",
+    ))
+
+    assert artifact["name"].endswith("_候選內容.txt")
+    assert "完整候選內容" in artifact["data"].decode("utf-8-sig")
+    assert artifact["warnings"][0]["code"] == "artifact_builder_fallback_to_text"
 
 
 def test_generic_pdf_uses_document_ir_normalization_for_latex_completeness():

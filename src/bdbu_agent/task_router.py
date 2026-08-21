@@ -67,9 +67,14 @@ def route_task(
         label = "知識庫文件產製"
         use_web = web_requested
         web_mode = "deep" if deep_research else "quick"
-        use_agent_loop = bool(web_requested and deep_research)
-        recommended_rounds = 4 if use_agent_loop else 1
+        # The deterministic per-section document pipeline performs its own
+        # knowledge retrieval and can still run deep web research beforehand.
+        # Sending the same task through the general Agent loop bypasses the
+        # template/DocumentIR quality contract and reintroduces file loss.
+        use_agent_loop = False
+        recommended_rounds = 1
         reasons.append("任務需要根據知識庫建立文件")
+        reasons.append("使用逐章檢索、檢查點與四階段文件 QA，略過通用 Agent 文件寫入")
     elif web_requested:
         task_type = "deep_research" if deep_research else "quick_web_lookup"
         label = "深度網路研究" if deep_research else "快速網路查詢"

@@ -22,8 +22,28 @@ from src.bdbu_agent.office_toolchain import (
     audit_document_navigation,
     extract_template_text,
     render_preview,
+    preflight_docx_template,
     validate_docx_package,
 )
+
+
+def test_docx_preflight_rejects_invalid_package_before_generation():
+    audit = preflight_docx_template(b"not-a-docx", "broken.docx")
+    assert audit["status"] == "invalid"
+    assert audit["compatible"] is False
+    assert audit["hard_errors"]
+
+
+def test_docx_preflight_compiles_sections_and_tables():
+    document = Document()
+    document.add_heading("功能規格", level=1)
+    document.add_table(rows=2, cols=2)
+    source = BytesIO()
+    document.save(source)
+    audit = preflight_docx_template(source.getvalue(), "template.docx")
+    assert audit["compatible"] is True
+    assert audit["sections"] == 1
+    assert audit["tables"] == 1
 
 
 def test_docx_replacement_preserves_package_and_cross_run_text():
@@ -228,10 +248,11 @@ def test_inferred_match_skips_unsafe_overflow_but_explicit_marker_stays_strict()
     assert explicit_audit["inserted_paragraphs"] == 1
     assert explicit_audit["omitted_targeted_blocks"] == 0
 
-    with pytest.raises(ValueError, match="Word"):
-        apply_generated_content_to_docx(
-            source.getvalue(), "[[SECTION:missingsection]]\n# Missing\nUnsafe body"
-        )
+    fallback_output, fallback_audit = apply_generated_content_to_docx(
+        source.getvalue(), "[[SECTION:missingsection]]\n# Missing\nUnsafe body"
+    )
+    assert validate_docx_package(fallback_output)["status"] == "valid"
+    assert fallback_audit["fallback_appended_blocks"] == 2
 
 
 def test_word_fill_normalizes_markdown_and_latex_before_render_qa():
@@ -527,3 +548,19 @@ def test_uncontracted_inline_markdown_table_is_preserved_as_section_paragraphs()
     assert "同步頻率：每日 23:00" in transformed
     assert "後續說明" in transformed
     assert audit["converted_inline_count"] == 1
+
+
+def test_unmatched_explicit_section_is_preserved_at_document_end():
+    document = Document()
+    document.add_heading("現有章節", level=1)
+    document.add_paragraph("現有內容")
+    source = BytesIO()
+    document.save(source)
+
+    output, audit = apply_generated_content_to_docx(
+        source.getvalue(), "[[SECTION:missing-section]]\n不可遺失的新內容"
+    )
+
+    rendered = Document(BytesIO(output))
+    assert "不可遺失的新內容" in "\n".join(p.text for p in rendered.paragraphs)
+    assert audit["fallback_appended_blocks"] == 1
