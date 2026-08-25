@@ -26,11 +26,21 @@ from .office_toolchain import (
 )
 from .document_checkpoints import DocumentCheckpointStore, document_run_key
 from .document_ir import (
+    DocumentBlock,
+    DocumentIR,
+    DocumentSection,
     document_ir_to_writer_text,
     merge_document_irs,
     parse_document_ir,
     template_id as calculate_template_id,
     validate_document_ir,
+)
+from .document_generation import (
+    ProgressEstimator,
+    adaptive_section_batches,
+    document_ir_json_schema,
+    format_eta,
+    parse_structured_document_ir,
 )
 from .knowledge_grounding import audit_knowledge_grounding, knowledge_context, merge_knowledge_audits
 from .knowledge_retrieval import public_knowledge_map, retrieve_chapter_knowledge, retrieval_audit
@@ -345,6 +355,7 @@ def generate_response(
         response_temperature: float,
         show_progress: bool,
         call_priority: int | None = None,
+        structured_output: bool = False,
     ) -> str:
         if cancelled():
             raise ChatJobCancelled()
@@ -370,6 +381,7 @@ def generate_response(
             messages=messages,
             temperature=response_temperature,
             stream=True,
+            structured_output=structured_output,
         )
         close_stream = getattr(stream, "close", lambda: None)
         register_cancel_handler(close_stream)
@@ -665,6 +677,7 @@ def generate_response(
                     section_list = "\n".join(section_parts)
                     strategy_instruction = {
                         "完整內容優先": "內容必須完整；需要時允許增加段落、表格列與頁數。",
+                        "嚴格版面": "只能寫入範本既有永久定位槽；不可新增段落、壓縮多段內容或改用標準版面，容量不足必須明確回報。",
                         "版面優先": "內容必須精簡至範本既有容量，避免新增頁面；保留關鍵需求與引用。",
                         "摘要優先": "每節只保留摘要、關鍵需求、數字與引用，避免冗長說明。",
                     }[document_strategy]
@@ -969,6 +982,437 @@ def generate_response(
                 )
         return "已依範本分章生成並保存檢查點。\n\n" + "\n\n".join(file_blocks)
 
+    def generate_structured_long_document() -> str | None:
+        """JSON-first, adaptively batched and section-checkpointed document path."""
+        nonlocal document_knowledge_packs, document_grounding_chunks, document_section_audits
+        if agent_tools_enabled or not should_build_file or not docx_templates or checkpoint_database is None:
+            return None
+        template_sections = [
+            list(template.get("sections") or extract_docx_section_map(template["data"]))
+            for template in docx_templates
+        ]
+        if not template_sections or max((len(items) for items in template_sections), default=0) == 0:
+            return None
+
+        template_packs: list[list[dict]] = []
+        for sections in template_sections:
+            packs = []
+            for section in sections:
+                if cancelled():
+                    raise ChatJobCancelled()
+                selected_for_section: list[dict]
+                if knowledge_search_many is not None:
+                    try:
+                        pack = retrieve_chapter_knowledge(
+                            knowledge_search_many,
+                            prompt,
+                            section,
+                            base_top_k=knowledge_top_k,
+                            reranker=rerank_chapter_candidates if knowledge_rerank_enabled else None,
+                        )
+                    except ChatJobCancelled:
+                        raise
+                    except Exception as exc:
+                        selected_for_section = _chapter_knowledge(
+                            knowledge_chunks or [], [section], limit=max(6, min(24, knowledge_top_k))
+                        )
+                        queries = [str(section.get("title") or section.get("section_id") or prompt)]
+                        audit = retrieval_audit(section, queries, selected_for_section, fallback_used=True)
+                        audit.update({
+                            "status": "degraded",
+                            "low_confidence": True,
+                            "error": str(exc),
+                            "reasons": [*audit.get("reasons", []), "逐章檢索失敗，已使用任務前置知識片段"],
+                        })
+                        pack = {
+                            "section_id": section.get("section_id", ""),
+                            "title": section.get("title", ""),
+                            "queries": queries,
+                            "chunks": selected_for_section,
+                            "audit": audit,
+                        }
+                else:
+                    selected_for_section = _chapter_knowledge(
+                        knowledge_chunks or [], [section], limit=max(6, min(24, knowledge_top_k))
+                    )
+                    queries = [str(section.get("title") or section.get("section_id") or prompt)]
+                    pack = {
+                        "section_id": section.get("section_id", ""),
+                        "title": section.get("title", ""),
+                        "queries": queries,
+                        "chunks": selected_for_section,
+                        "audit": retrieval_audit(section, queries, selected_for_section, fallback_used=False),
+                    }
+                packs.append(pack)
+                document_knowledge_packs.append(pack)
+            template_packs.append(packs)
+
+        unique_chunks: dict[str, dict] = {}
+        for pack in document_knowledge_packs:
+            for chunk in pack.get("chunks", []):
+                unique_chunks[str(chunk.get("knowledge_id", ""))] = chunk
+        document_grounding_chunks = list(unique_chunks.values())
+        insufficient = sum(1 for pack in document_knowledge_packs if pack.get("audit", {}).get("status") != "ready")
+        emit_progress(
+            report,
+            "分章知識檢索",
+            30,
+            f"已建立 {len(document_knowledge_packs)} 個章節來源包；{insufficient} 章需要資料不足提示",
+            kind="warning" if insufficient else "progress",
+        )
+
+        store = DocumentCheckpointStore(checkpoint_database)
+        checkpoint_context = {
+            "reasoning_level": reasoning_level,
+            "temperature": temperature,
+            "format_choice": format_choice,
+            "document_strategy": document_strategy,
+            "knowledge_ids": sorted(unique_chunks),
+            "asset_names": sorted(item.get("name", "") for item in (document_assets or [])),
+        }
+        run_key = document_run_key(
+            prompt,
+            model,
+            docx_templates,
+            document_strategy,
+            generation_context=checkpoint_context,
+            protocol_version="document-json-v2-adaptive-batches",
+        )
+        legacy_keys = [
+            document_run_key(
+                prompt, model, docx_templates, document_strategy,
+                generation_context=checkpoint_context, protocol_version=version,
+            )
+            for version in ("document-ir-v2-single-section", "document-ir-v1", "chapter-generation-v3")
+        ]
+        total_sections = sum(len(items) for items in template_sections)
+        estimator = ProgressEstimator(total_sections)
+        completed_sections = 0
+        generation_batches = 0
+        grounding_budget = max(2, min(8, round(total_sections * 0.06)))
+        grounding_used = 0
+        file_blocks: list[str] = []
+
+        def section_document(document: DocumentIR, section_id: str, template_identity: str) -> DocumentIR | None:
+            matched = [section for section in document.sections if section.section_id == section_id and section.blocks]
+            if not matched:
+                return None
+            return DocumentIR(
+                sections=matched,
+                template_id=template_identity,
+                warnings=list(document.warnings),
+                metadata=dict(document.metadata),
+            )
+
+        def section_tables(section: dict) -> list[dict]:
+            return [table for table in section.get("tables", []) if table.get("table_id")]
+
+        def generation_instruction(batch: list[dict], tables: list[dict]) -> dict:
+            schema = document_ir_json_schema(batch, tables)
+            contracts = [
+                {
+                    "section_id": item["section_id"],
+                    "title": item.get("title", ""),
+                    "tables": [
+                        {
+                            "table_id": table.get("table_id"),
+                            "fields": [field.get("field_id") for field in table.get("fields", [])],
+                        }
+                        for table in section_tables(item)
+                    ],
+                }
+                for item in batch
+            ]
+            strategy = {
+                "完整內容優先": "內容完整；必要時可增加段落與表格列。",
+                "嚴格版面": "內容必須符合既有定位容量；不可虛構或建立未要求章節。",
+                "版面優先": "精簡內容以降低分頁漂移，但保留必要事實與引用。",
+                "摘要優先": "只保留摘要、關鍵需求、數字與引用。",
+            }[document_strategy]
+            return {
+                "role": "system",
+                "content": (
+                    "You are producing typed BDBU DocumentIR. Return one JSON object only: no Markdown fence, "
+                    "no FILE marker and no SECTION marker. The JSON must satisfy the supplied schema. "
+                    "Use only listed section_id/table_id values. Each factual paragraph based on knowledge "
+                    "must end with exact [KXXXXXXXXXXXX] IDs. Do not invent facts or IDs. "
+                    f"Strategy: {strategy}\nContracts: {json.dumps(contracts, ensure_ascii=False)}\n"
+                    f"JSON Schema: {json.dumps(schema, ensure_ascii=False)}"
+                ),
+            }
+
+        def generate_batch(
+            batch: list[dict],
+            pack_by_id: dict[str, dict],
+            template_identity: str,
+            *,
+            attempt_no: int,
+            template_no: int,
+            section_indexes: dict[str, int],
+        ) -> dict[str, DocumentIR]:
+            nonlocal generation_batches
+            tables = [table for section in batch for table in section_tables(section)]
+            batch_chunks: dict[str, dict] = {}
+            for section in batch:
+                for chunk in pack_by_id[section["section_id"]].get("chunks", []):
+                    batch_chunks[str(chunk.get("knowledge_id", ""))] = chunk
+            messages = [
+                generation_instruction(batch, tables),
+                *_compact_chapter_messages(request_messages, prompt, list(batch_chunks.values()), batch),
+            ]
+            raw = streamed_text(
+                messages, temperature, False, MODEL_PRIORITY_DOCUMENT, structured_output=True
+            )
+            generation_batches += 1
+            section_ids = [item["section_id"] for item in batch]
+            for section_id in section_ids:
+                store.record_attempt(
+                    run_key, template_no, section_indexes[section_id], attempt_no, [section_id],
+                    raw_output=raw, status="received", error="",
+                )
+            try:
+                parsed = parse_structured_document_ir(
+                    raw,
+                    expected_sections=batch,
+                    allowed_tables=tables,
+                    template_identity=template_identity,
+                    allow_legacy_fallback=True,
+                )
+            except Exception as exc:
+                for section_id in section_ids:
+                    store.record_attempt(
+                        run_key, template_no, section_indexes[section_id], attempt_no, [section_id],
+                        raw_output=raw, status="failed", error=str(exc),
+                    )
+                return {}
+            return {
+                section_id: item
+                for section_id in section_ids
+                if (item := section_document(parsed, section_id, template_identity)) is not None
+            }
+
+        for template_no, (template, sections, packs) in enumerate(zip(docx_templates, template_sections, template_packs)):
+            pack_by_id = {pack["section_id"]: pack for pack in packs}
+            index_by_id = {section["section_id"]: index for index, section in enumerate(sections)}
+            documents: dict[str, DocumentIR] = {}
+            pending: list[dict] = []
+            for section in sections:
+                section_id = section["section_id"]
+                section_index = index_by_id[section_id]
+                cached = store.load_ir(
+                    run_key,
+                    template_no,
+                    section_index,
+                    expected_sections=[section],
+                    allowed_tables=section_tables(section),
+                    template_identity=template["template_id"],
+                )
+                if cached is None:
+                    for legacy_key in legacy_keys:
+                        cached = store.load_section_from_run(
+                            legacy_key, template_no, section_id, template_identity=template["template_id"]
+                        )
+                        if cached is not None:
+                            store.save_ir(
+                                run_key, template_no, section_index, [section_id], cached,
+                                legacy_content=document_ir_to_writer_text(
+                                    cached, [table["table_id"] for table in section_tables(section)]
+                                ),
+                            )
+                            break
+                if cached is None:
+                    pending.append(section)
+                else:
+                    documents[section_id] = cached
+                    completed_sections += 1
+
+            estimator.completed_units = completed_sections
+            emit_progress(
+                report,
+                "長文件生成規劃",
+                35 + int(25 * completed_sections / max(1, total_sections)),
+                f"共 {total_sections} 章；已從檢查點恢復 {completed_sections} 章；"
+                f"待生成 {total_sections - completed_sections} 章",
+            )
+
+            batches = adaptive_section_batches(
+                pending,
+                max_sections=5 if document_strategy != "嚴格版面" else 3,
+                target_complexity=12 if document_strategy != "嚴格版面" else 9,
+            )
+            emit_progress(
+                report,
+                "自適應章節分批",
+                36,
+                f"本範本剩餘 {len(pending)} 章分為 {len(batches)} 個模型批次；複雜章節會單獨生成",
+            )
+            for batch in batches:
+                if cancelled():
+                    raise ChatJobCancelled()
+                generated = generate_batch(
+                    batch,
+                    pack_by_id,
+                    template["template_id"],
+                    attempt_no=1,
+                    template_no=template_no,
+                    section_indexes=index_by_id,
+                )
+                missing = [section for section in batch if section["section_id"] not in generated]
+                for section in missing:
+                    section_id = section["section_id"]
+                    for retry_no in range(2, 4):
+                        emit_progress(
+                            report,
+                            "局部章節重試",
+                            38 + int(20 * completed_sections / max(1, total_sections)),
+                            f"只重試未完成章節 {section_id}（第 {retry_no}/3 次）",
+                        )
+                        repaired = generate_batch(
+                            [section],
+                            pack_by_id,
+                            template["template_id"],
+                            attempt_no=retry_no,
+                            template_no=template_no,
+                            section_indexes=index_by_id,
+                        )
+                        if section_id in repaired:
+                            generated[section_id] = repaired[section_id]
+                            break
+
+                for section in batch:
+                    section_id = section["section_id"]
+                    document = generated.get(section_id)
+                    if document is None:
+                        document = DocumentIR(
+                            sections=[DocumentSection(
+                                section_id=section_id,
+                                title=str(section.get("title") or section_id),
+                                blocks=[DocumentBlock(
+                                    type="paragraph",
+                                    text="本章內容產製未完成；已保留其他成功章節，可從本章檢查點重試。",
+                                )],
+                            )],
+                            template_id=template["template_id"],
+                            warnings=[{
+                                "code": "section_generation_incomplete",
+                                "severity": "recoverable",
+                                "section_id": section_id,
+                                "candidate_preserved": True,
+                            }],
+                            metadata={"checkpoint_saved": False},
+                        )
+                    else:
+                        for generated_section in document.sections:
+                            generated_section.locator_type = str(section.get("source") or "section_id")
+                            generated_section.locator_id = str(
+                                section.get("permanent_id") or section.get("section_id") or ""
+                            )
+                            generated_section.metadata["template_title"] = str(section.get("title") or "")
+                        chunks = list(pack_by_id[section_id].get("chunks", []))
+                        writer_text = document_ir_to_writer_text(
+                            document, [table["table_id"] for table in section_tables(section)]
+                        )
+                        grounding = audit_knowledge_grounding(writer_text, chunks, [section_id])
+                        document.metadata["knowledge_grounding"] = grounding
+                        if grounding.get("status") != "pass":
+                            document.warnings.append({
+                                "code": "knowledge_grounding_needs_review",
+                                "severity": "recoverable",
+                                "section_id": section_id,
+                                "uncited_claims": grounding.get("uncited_claims", 0),
+                                "invalid_citations": grounding.get("invalid_citations", 0),
+                                "model_retry": "deferred_local_review",
+                            })
+                        if _grounding_requires_model_repair(
+                            grounding, section, pack_by_id[section_id].get("audit", {}).get("status", "")
+                        ) and grounding_used < grounding_budget:
+                            # A hard grounding defect is isolated to this one section;
+                            # no successful neighbour is regenerated.
+                            grounding_used += 1
+                            repaired = generate_batch(
+                                [section],
+                                pack_by_id,
+                                template["template_id"],
+                                attempt_no=4,
+                                template_no=template_no,
+                                section_indexes=index_by_id,
+                            ).get(section_id)
+                            if repaired is not None:
+                                repaired_text = document_ir_to_writer_text(
+                                    repaired, [table["table_id"] for table in section_tables(section)]
+                                )
+                                repaired_audit = audit_knowledge_grounding(repaired_text, chunks, [section_id])
+                                current_rank = (
+                                    int(grounding.get("invalid_citations", 0)),
+                                    int(grounding.get("uncited_claims", 0)),
+                                    -int(grounding.get("supported_claims", 0)),
+                                )
+                                repaired_rank = (
+                                    int(repaired_audit.get("invalid_citations", 0)),
+                                    int(repaired_audit.get("uncited_claims", 0)),
+                                    -int(repaired_audit.get("supported_claims", 0)),
+                                )
+                                if repaired_rank < current_rank:
+                                    document = repaired
+                                    document.metadata["knowledge_grounding"] = repaired_audit
+                                    document.warnings.append({
+                                        "code": "knowledge_grounding_repaired",
+                                        "severity": "recoverable",
+                                        "section_id": section_id,
+                                    })
+                        store.save_ir(
+                            run_key,
+                            template_no,
+                            index_by_id[section_id],
+                            [section_id],
+                            document,
+                            legacy_content=document_ir_to_writer_text(
+                                document, [table["table_id"] for table in section_tables(section)]
+                            ),
+                        )
+                    documents[section_id] = document
+                    grounding = document.metadata.get("knowledge_grounding")
+                    if isinstance(grounding, dict):
+                        document_section_audits.append(grounding)
+                    completed_sections += 1
+                    progress_state = estimator.complete(1)
+                    emit_progress(
+                        report,
+                        "長文件自適應生成",
+                        35 + int(25 * completed_sections / max(1, total_sections)),
+                        f"已完成 {completed_sections}/{total_sections} 章；"
+                        f"模型批次 {generation_batches} 次；預估剩餘 {format_eta(progress_state['eta_seconds'])}；"
+                        f"必要模型修復 {grounding_used}/{grounding_budget}",
+                    )
+
+            ordered_documents = [documents[item["section_id"]] for item in sections]
+            merged = merge_document_irs(ordered_documents, template_identity=template["template_id"])
+            merged.metadata.update({
+                "expected_section_ids": [item["section_id"] for item in sections],
+                "knowledge_map": public_knowledge_map(packs),
+                "knowledge_grounding": [
+                    item.metadata.get("knowledge_grounding")
+                    for item in ordered_documents
+                    if isinstance(item.metadata.get("knowledge_grounding"), dict)
+                ],
+                "generation_protocol": "document-json-v2-adaptive-batches",
+                "generation_batches": generation_batches,
+                "total_sections": total_sections,
+            })
+            allowed_table_ids = [
+                table["table_id"] for item in sections for table in section_tables(item)
+            ]
+            for desired_format in infer_formats(prompt) if format_choice == "自動判斷" else [format_choice]:
+                output_suffix = FORMAT_INFO[desired_format][0]
+                output_name = f"{Path(template['name']).stem}_產出.{output_suffix}"
+                long_document_irs[output_name] = merged
+                file_blocks.append(
+                    f"<<<FILE:{output_name}>>>\n"
+                    + document_ir_to_writer_text(merged, allowed_table_ids)
+                    + "\n<<<END_FILE>>>"
+                )
+        return "已依 JSON DocumentIR 自適應分章生成並保存檢查點。\n\n" + "\n\n".join(file_blocks)
+
     agent_result = None
     if agent_tools_enabled:
         emit_progress(report, "Agent 多步驟任務", 30, "模型正在規劃並選擇可用工具")
@@ -1016,7 +1460,7 @@ def generate_response(
             "正在生成完整文件內容" if should_build_file else "正在生成回答",
         )
         try:
-            raw_answer = generate_long_document() or streamed_text(request_messages, temperature, True)
+            raw_answer = generate_structured_long_document() or streamed_text(request_messages, temperature, True)
         except ChatJobCancelled:
             raise
         except Exception as exc:

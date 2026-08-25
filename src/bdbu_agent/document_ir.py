@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable
 
 
-IR_SCHEMA_VERSION = 1
+IR_SCHEMA_VERSION = 2
 _SECTION_RE = re.compile(r"\[\[SECTION:([^\]]+)\]\]", re.IGNORECASE)
 _TABLE_RE = re.compile(r"\[\[TABLE:([^\]]+)\]\]", re.IGNORECASE)
 _IMAGE_RE = re.compile(r"\[\[IMAGE:([^|\]]+)\|([^|\]]+)\|([^\]]*)\]\]", re.IGNORECASE)
@@ -86,6 +86,7 @@ def canonical_document_text(value: str) -> str:
 @dataclass(slots=True)
 class DocumentBlock:
     type: str
+    block_id: str = ""
     text: str = ""
     level: int = 0
     table_id: str = ""
@@ -94,11 +95,13 @@ class DocumentBlock:
     asset_name: str = ""
     caption: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    source_ids: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "DocumentBlock":
         return cls(
             type=str(value.get("type", "paragraph")),
+            block_id=str(value.get("block_id", "")),
             text=str(value.get("text", "")),
             level=int(value.get("level") or 0),
             table_id=str(value.get("table_id", "")),
@@ -107,6 +110,7 @@ class DocumentBlock:
             asset_name=str(value.get("asset_name", "")),
             caption=str(value.get("caption", "")),
             metadata=dict(value.get("metadata") or {}),
+            source_ids=[str(item) for item in value.get("source_ids", [])],
         )
 
 
@@ -115,6 +119,9 @@ class DocumentSection:
     section_id: str
     title: str = ""
     blocks: list[DocumentBlock] = field(default_factory=list)
+    locator_type: str = ""
+    locator_id: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "DocumentSection":
@@ -122,6 +129,9 @@ class DocumentSection:
             section_id=str(value.get("section_id", "")),
             title=str(value.get("title", "")),
             blocks=[DocumentBlock.from_dict(item) for item in value.get("blocks", [])],
+            locator_type=str(value.get("locator_type", "")),
+            locator_id=str(value.get("locator_id", "")),
+            metadata=dict(value.get("metadata") or {}),
         )
 
 
@@ -134,6 +144,7 @@ class DocumentIR:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        ensure_document_ir_ids(self)
         return asdict(self)
 
     def to_json(self) -> str:
@@ -141,13 +152,13 @@ class DocumentIR:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "DocumentIR":
-        return cls(
+        return ensure_document_ir_ids(cls(
             sections=[DocumentSection.from_dict(item) for item in value.get("sections", [])],
             template_id=str(value.get("template_id", "")),
             schema_version=int(value.get("schema_version") or IR_SCHEMA_VERSION),
             warnings=list(value.get("warnings") or []),
             metadata=dict(value.get("metadata") or {}),
-        )
+        ))
 
     @classmethod
     def from_json(cls, value: str) -> "DocumentIR":
@@ -275,7 +286,7 @@ def parse_document_ir(
             raise ValueError("DocumentIR contains unknown template sections: " + ", ".join(unknown))
     if not any(section.blocks for section in ir.sections):
         raise ValueError("DocumentIR contains no writable blocks")
-    return ir
+    return ensure_document_ir_ids(ir)
 
 
 def merge_document_irs(items: Iterable[DocumentIR], *, template_identity: str = "") -> DocumentIR:
@@ -286,13 +297,68 @@ def merge_document_irs(items: Iterable[DocumentIR], *, template_identity: str = 
         for section in item.sections:
             target = by_id.get(section.section_id)
             if target is None:
-                target = DocumentSection(section.section_id, section.title)
+                target = DocumentSection(
+                    section.section_id,
+                    section.title,
+                    locator_type=section.locator_type,
+                    locator_id=section.locator_id,
+                    metadata=dict(section.metadata),
+                )
                 by_id[section.section_id] = target
                 merged.sections.append(target)
             target.blocks.extend(section.blocks)
     if not any(section.blocks for section in merged.sections):
         raise ValueError("Merged DocumentIR contains no content")
+    ensure_document_ir_ids(merged)
     return merged
+
+
+def ensure_document_ir_ids(ir: DocumentIR) -> DocumentIR:
+    """Assign deterministic IDs so checkpoints, writers and QA share identity."""
+    for section in ir.sections:
+        if not section.locator_id:
+            section.locator_id = section.section_id
+        for index, block in enumerate(section.blocks):
+            if not block.block_id:
+                digest = hashlib.sha256(
+                    f"{section.section_id}\0{index}\0{block.type}\0{block.table_id}".encode("utf-8")
+                ).hexdigest()[:12].upper()
+                block.block_id = "BLK" + digest
+            if not block.source_ids:
+                values = [block.text, *block.headers, *(cell for row in block.rows for cell in row)]
+                block.source_ids = list(dict.fromkeys(
+                    match.upper()
+                    for value in values
+                    for match in re.findall(r"K[0-9A-F]{12}", str(value), re.IGNORECASE)
+                ))
+    return ir
+
+
+def document_ir_manifest(ir: DocumentIR) -> dict[str, Any]:
+    ensure_document_ir_ids(ir)
+    return {
+        "schema_version": ir.schema_version,
+        "template_id": ir.template_id,
+        "sections": [
+            {
+                "section_id": section.section_id,
+                "locator_type": section.locator_type,
+                "locator_id": section.locator_id,
+                "blocks": [
+                    {
+                        "block_id": block.block_id,
+                        "type": block.type,
+                        "table_id": block.table_id,
+                        "canonical_units": [unit["canonical"] for unit in document_ir_units(
+                            DocumentIR(sections=[DocumentSection(section.section_id, blocks=[block])])
+                        )],
+                    }
+                    for block in section.blocks
+                ],
+            }
+            for section in ir.sections
+        ],
+    }
 
 
 def document_ir_to_writer_text(ir: DocumentIR, allowed_table_ids: Iterable[str] = ()) -> str:
@@ -329,7 +395,7 @@ def document_ir_to_writer_text(ir: DocumentIR, allowed_table_ids: Iterable[str] 
 
 def document_ir_units(ir: DocumentIR) -> list[dict[str, str]]:
     units: list[dict[str, str]] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str, str]] = set()
     for section in ir.sections:
         for block in section.blocks:
             values: list[str] = []
@@ -348,10 +414,17 @@ def document_ir_units(ir: DocumentIR) -> list[dict[str, str]]:
                 values = [block.caption]
             for value in values:
                 canonical = canonical_document_text(value)
-                if len(canonical) < 4 or canonical in seen:
+                identity = (section.section_id, block.table_id, canonical)
+                if len(canonical) < 4 or identity in seen:
                     continue
-                seen.add(canonical)
-                units.append({"text": value[:240], "canonical": canonical})
+                seen.add(identity)
+                units.append({
+                    "text": value[:240],
+                    "canonical": canonical,
+                    "section_id": section.section_id,
+                    "block_type": block.type,
+                    "table_id": block.table_id,
+                })
     return units
 
 

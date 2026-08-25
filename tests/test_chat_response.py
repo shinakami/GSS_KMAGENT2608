@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from docx import Document
 
 from src.bdbu_agent import chat_response
+import json
 import re
 import sqlite3
 
@@ -143,10 +144,18 @@ def test_long_document_chapters_are_validated_and_checkpointed_as_document_ir(mo
     def fake_completion(client, reasoning, **kwargs):
         model_calls.append(kwargs)
         instruction = kwargs["messages"][0]["content"]
-        section_ids = list(dict.fromkeys(re.findall(r"\[\[SECTION:([^\]]+)\]\]", instruction)))
-        output = "\n".join(
-            f"[[SECTION:{section_id}]]\n完整內容 {section_id}" for section_id in section_ids
-        )
+        contracts = json.loads(re.search(r"Contracts: (.*?)\nJSON Schema:", instruction).group(1))
+        output = json.dumps({
+            "schema_version": 2,
+            "sections": [
+                {
+                    "section_id": item["section_id"],
+                    "title": item["title"],
+                    "blocks": [{"type": "paragraph", "text": f"完整內容 {item['section_id']}"}],
+                }
+                for item in contracts
+            ],
+        }, ensure_ascii=False)
         return iter([SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=output))])])
 
     class FakeArtifactService:
@@ -177,7 +186,7 @@ def test_long_document_chapters_are_validated_and_checkpointed_as_document_ir(mo
         register_cancel_handler=lambda handler: None, checkpoint_database=checkpoint,
     )
 
-    assert len(model_calls) == 7
+    assert len(model_calls) == 2
     assert len(requests) == 1
     assert requests[0].document_ir is not None
     assert len(requests[0].document_ir.sections) == 7
@@ -190,7 +199,7 @@ def test_long_document_chapters_are_validated_and_checkpointed_as_document_ir(mo
     assert ir_rows == 7
     with sqlite3.connect(checkpoint) as connection:
         attempts = connection.execute(
-            "SELECT COUNT(*) FROM document_chapter_attempts WHERE status='accepted'"
+            "SELECT COUNT(*) FROM document_chapter_attempts WHERE status='received'"
         ).fetchone()[0]
     assert attempts == 7
 
@@ -218,13 +227,23 @@ def test_document_retrieves_the_full_index_independently_for_each_section(monkey
         }]
 
     def fake_completion(client, reasoning, **kwargs):
-        message_text = str(kwargs["messages"])
-        section_id = re.search(r"\[\[SECTION:([^\]]+)\]\]", message_text).group(1)
-        knowledge_id = re.search(r"K[0-9A-F]{12}", message_text).group(0)
-        content = (
-            f"[[SECTION:{section_id}]]\n"
-            f"系統必須提供可驗證的完整需求內容。[{knowledge_id}]"
-        )
+        instruction = kwargs["messages"][0]["content"]
+        contracts = json.loads(re.search(r"Contracts: (.*?)\nJSON Schema:", instruction).group(1))
+        knowledge_ids = list(dict.fromkeys(re.findall(r"K[0-9A-F]{12}", str(kwargs["messages"]))))
+        content = json.dumps({
+            "schema_version": 2,
+            "sections": [
+                {
+                    "section_id": item["section_id"],
+                    "title": item["title"],
+                    "blocks": [{
+                        "type": "paragraph",
+                        "text": f"系統必須提供可驗證的完整需求內容。[{knowledge_ids[index]}]",
+                    }],
+                }
+                for index, item in enumerate(contracts)
+            ],
+        }, ensure_ascii=False)
         return iter([SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])])
 
     class FakeArtifactService:
@@ -285,13 +304,22 @@ def test_grounding_model_repair_is_capped_for_large_documents(monkeypatch, tmp_p
 
     def fake_completion(client, reasoning, **kwargs):
         model_calls.append(kwargs)
-        markers = re.findall(r"\[\[SECTION:([^\]]+)\]\]", str(kwargs["messages"]))
-        section_id = next(item for item in reversed(markers) if item != "id")
-        output = (
-            f"[[SECTION:{section_id}]]\n"
-            "第一項需求必須完整實作。[KFFFFFFFFFFFF]\n"
-            "第二項需求必須完成驗證。[KFFFFFFFFFFFF]"
-        )
+        instruction = kwargs["messages"][0]["content"]
+        contracts = json.loads(re.search(r"Contracts: (.*?)\nJSON Schema:", instruction).group(1))
+        output = json.dumps({
+            "schema_version": 2,
+            "sections": [
+                {
+                    "section_id": item["section_id"],
+                    "title": item["title"],
+                    "blocks": [
+                        {"type": "paragraph", "text": "第一項需求必須完整實作。[KFFFFFFFFFFFF]"},
+                        {"type": "paragraph", "text": "第二項需求必須完成驗證。[KFFFFFFFFFFFF]"},
+                    ],
+                }
+                for item in contracts
+            ],
+        }, ensure_ascii=False)
         return iter([SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=output))])])
 
     class FakeArtifactService:
@@ -322,8 +350,8 @@ def test_grounding_model_repair_is_capped_for_large_documents(monkeypatch, tmp_p
         knowledge_search_many=fake_search_many,
     )
 
-    # Twelve primary calls plus a document-wide maximum of two hard repairs.
-    assert len(model_calls) == 14
+    # Twelve sections become three adaptive batches plus at most two local hard repairs.
+    assert len(model_calls) == 5
     assert result["artifacts"][0]["data"] == b"bounded-repairs"
 
 

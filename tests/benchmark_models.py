@@ -1,37 +1,25 @@
+"""Manual benchmark entry point (not part of the pytest suite)."""
+
+import json
 import os
-import time
+from pathlib import Path
+import sys
 
 from dotenv import load_dotenv
-from openai import OpenAI
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.bdbu_agent.model_benchmark import benchmark_models
 
 
-load_dotenv()
-client = OpenAI(
-    base_url=os.environ["LOCAL_LLM_BASE_URL"],
-    api_key=os.environ["LOCAL_LLM_API_KEY"],
-    timeout=180,
-    max_retries=0,
-)
-models = [item.strip() for item in os.environ["LOCAL_LLM_MODELS"].split(",") if item.strip()]
-prompt = "請使用繁體中文，只輸出一行：BDBU測試，17乘以23等於多少？"
-
-for model in models:
-    started = time.perf_counter()
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            reasoning_effort="low",
-            temperature=0.0,
-        )
-        elapsed = time.perf_counter() - started
-        content = (response.choices[0].message.content or "").replace("\n", " ")
-        usage = response.usage
-        print(
-            f"{model}\t{elapsed:.2f}s\t"
-            f"prompt={getattr(usage, 'prompt_tokens', None)}\t"
-            f"completion={getattr(usage, 'completion_tokens', None)}\t"
-            f"{content[:160]}"
-        )
-    except Exception as exc:
-        print(f"{model}\tERROR\t{type(exc).__name__}: {exc}")
+if __name__ == "__main__":
+    load_dotenv()
+    payload = benchmark_models(
+        base_url=os.environ["LOCAL_LLM_BASE_URL"],
+        api_key=os.environ["LOCAL_LLM_API_KEY"],
+        models=[item.strip() for item in os.environ["LOCAL_LLM_MODELS"].split(",") if item.strip()],
+        output_path=ROOT / ".bdbu_data" / "model_benchmarks.json",
+    )
+    print(json.dumps(payload["models"], ensure_ascii=False, indent=2))

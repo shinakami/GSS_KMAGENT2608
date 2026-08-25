@@ -2,8 +2,13 @@ import csv
 import hashlib
 import json
 import re
+import shutil
+import subprocess
+import tempfile
+import zipfile
 from io import BytesIO, StringIO
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 from docx import Document
 from docx.table import Table
@@ -17,6 +22,122 @@ from .input_preflight import validate_file_payload
 
 
 SUPPORTED_TYPES = ["pdf", "docx", "pptx", "xlsx", "csv", "txt", "md", "json"]
+WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+WORD_DRAWING_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+OFFICE_MATH_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+
+def _find_local_tool(name: str, candidates: list[str]) -> str | None:
+    discovered = shutil.which(name)
+    return discovered or next((item for item in candidates if Path(item).is_file()), None)
+
+
+def pdf_ocr_available() -> bool:
+    tesseract = _find_local_tool("tesseract", [
+        "C:/Program Files/Tesseract-OCR/tesseract.exe",
+        "C:/Program Files (x86)/Tesseract-OCR/tesseract.exe",
+        "/opt/homebrew/bin/tesseract",
+        "/usr/local/bin/tesseract",
+    ])
+    pdftoppm = _find_local_tool("pdftoppm", [
+        str(Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/poppler/Library/bin/pdftoppm.exe"),
+    ])
+    return bool(tesseract and pdftoppm)
+
+
+def _ocr_pdf(data: bytes, page_count: int) -> list[str]:
+    if page_count > 100:
+        raise ValueError("掃描 PDF 超過 100 頁 OCR 安全上限，請先拆分檔案")
+    tesseract = _find_local_tool("tesseract", [
+        "C:/Program Files/Tesseract-OCR/tesseract.exe",
+        "C:/Program Files (x86)/Tesseract-OCR/tesseract.exe",
+        "/opt/homebrew/bin/tesseract",
+        "/usr/local/bin/tesseract",
+    ])
+    pdftoppm = _find_local_tool("pdftoppm", [
+        str(Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/poppler/Library/bin/pdftoppm.exe"),
+    ])
+    if not tesseract or not pdftoppm:
+        raise ValueError("PDF 沒有可用文字層，且本機尚未安裝 Tesseract OCR")
+    with tempfile.TemporaryDirectory(prefix="bdbu_pdf_ocr_") as temp_name:
+        temp = Path(temp_name)
+        source = temp / "source.pdf"
+        prefix = temp / "page"
+        source.write_bytes(data)
+        rendered = subprocess.run(
+            [pdftoppm, "-png", "-r", "200", str(source), str(prefix)],
+            capture_output=True, text=True, timeout=300,
+        )
+        images = sorted(temp.glob("page-*.png"))
+        if rendered.returncode != 0 or not images:
+            raise ValueError("PDF OCR 前置渲染失敗：" + (rendered.stderr or rendered.stdout))
+        pages = []
+        for image in images:
+            completed = subprocess.run(
+                [tesseract, str(image), "stdout", "-l", "chi_tra+eng"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+            if completed.returncode != 0:
+                completed = subprocess.run(
+                    [tesseract, str(image), "stdout", "-l", "eng"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                )
+            if completed.returncode != 0:
+                raise ValueError("Tesseract OCR 失敗：" + (completed.stderr or completed.stdout))
+            pages.append(completed.stdout.strip())
+        return pages
+
+
+def _docx_supplementary_text(data: bytes) -> list[str]:
+    """Read Word stories that python-docx does not expose through body paragraphs."""
+    supplements: list[str] = []
+    labels = {
+        "word/footnotes.xml": "註腳",
+        "word/endnotes.xml": "章末註",
+        "word/comments.xml": "註解",
+    }
+    with zipfile.ZipFile(BytesIO(data), "r") as archive:
+        for part_name, label in labels.items():
+            if part_name not in archive.namelist():
+                continue
+            try:
+                root = ET.fromstring(archive.read(part_name))
+            except ET.ParseError:
+                continue
+            for paragraph in root.iter(f"{{{WORD_NS}}}p"):
+                text = "".join(node.text or "" for node in paragraph.iter(f"{{{WORD_NS}}}t")).strip()
+                if text:
+                    supplements.append(f"[{label}] {text}")
+
+        for part_name in archive.namelist():
+            if not part_name.endswith(".xml") or not (
+                part_name == "word/document.xml"
+                or part_name.startswith("word/header")
+                or part_name.startswith("word/footer")
+            ):
+                continue
+            try:
+                root = ET.fromstring(archive.read(part_name))
+            except ET.ParseError:
+                continue
+            for textbox in root.iter(f"{{{WORD_NS}}}txbxContent"):
+                text = " ".join(
+                    node.text.strip() for node in textbox.iter(f"{{{WORD_NS}}}t")
+                    if node.text and node.text.strip()
+                )
+                if text:
+                    supplements.append(f"[文字方塊] {text}")
+            for drawing in root.iter(f"{{{WORD_DRAWING_NS}}}docPr"):
+                alt = (drawing.get("descr") or drawing.get("title") or "").strip()
+                if alt:
+                    supplements.append(f"[圖片替代文字] {alt}")
+            for math_node in root.iter(f"{{{OFFICE_MATH_NS}}}oMath"):
+                text = "".join(
+                    node.text or "" for node in math_node.iter(f"{{{OFFICE_MATH_NS}}}t")
+                ).strip()
+                if text:
+                    supplements.append(f"[公式] {text}")
+    return list(dict.fromkeys(supplements))
 
 
 def safe_filename(name: str) -> str:
@@ -45,9 +166,14 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
             raise ValueError("PDF 已加密，需要先解除密碼保護")
         if len(reader.pages) > 500:
             raise ValueError(f"PDF 共 {len(reader.pages)} 頁，超過 500 頁安全上限")
-        pages = [page.extract_text() or "" for page in reader.pages]
+        pages = []
+        for page in reader.pages:
+            try:
+                pages.append(page.extract_text(extraction_mode="layout") or "")
+            except (TypeError, ValueError):
+                pages.append(page.extract_text() or "")
         if pages and sum(len(page.strip()) for page in pages) < max(20, len(pages) * 5):
-            raise ValueError("PDF 幾乎沒有文字層，可能是掃描影像；目前需要先執行 OCR")
+            pages = _ocr_pdf(data, len(reader.pages))
         return "\n\n".join(f"[第 {index + 1} 頁]\n{text}" for index, text in enumerate(pages))
     if suffix == ".docx":
         doc = Document(BytesIO(data))
@@ -68,6 +194,7 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
                 values = [paragraph.text for paragraph in part.paragraphs if paragraph.text.strip()]
                 if values:
                     lines.append(f"[{label} {section_index + 1}] " + " ".join(values))
+        lines.extend(_docx_supplementary_text(data))
         return "\n".join(lines)
     if suffix == ".pptx":
         presentation = Presentation(BytesIO(data))

@@ -12,6 +12,7 @@ from openai import BadRequestError
 
 from .input_preflight import fit_model_context, validate_model_context
 from .chat_jobs import ChatJobCancelled
+from .token_budget import budget_for_model
 
 
 MODEL_PRIORITY_INTERACTIVE = 10
@@ -373,16 +374,27 @@ def create_completion(
 ):
     """Run a resilient endpoint request through the shared service queue."""
     context_update = kwargs.pop("context_update", None)
-    prepared_messages, context_audit = fit_model_context(kwargs.get("messages") or [])
+    requested_model = str(kwargs.pop("model", ""))
+    structured_output = bool(kwargs.pop("structured_output", False) or kwargs.get("response_format"))
+    requested_output = kwargs.get("max_tokens") or kwargs.get("max_completion_tokens")
+    token_budget = budget_for_model(
+        requested_model,
+        requested_output_tokens=requested_output,
+        structured=structured_output,
+        document=priority >= MODEL_PRIORITY_DOCUMENT,
+    )
+    prepared_messages, context_audit = fit_model_context(
+        kwargs.get("messages") or [], max_tokens=token_budget.max_input_tokens
+    )
     kwargs["messages"] = prepared_messages
-    validate_model_context(prepared_messages)
+    validate_model_context(prepared_messages, max_tokens=token_budget.max_input_tokens)
+    context_audit["budget"] = token_budget.to_dict()
     if context_update:
         try:
             context_update(context_audit)
         except Exception:
             pass
     gate = _service_gate(client)
-    requested_model = str(kwargs.pop("model", ""))
     explicit_fallbacks = kwargs.pop("fallback_models", None)
     configured_fallbacks = [
         item.strip() for item in os.getenv(

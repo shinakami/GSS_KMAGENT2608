@@ -15,13 +15,64 @@ import sqlite3
 import threading
 from pathlib import Path
 
-from openai import OpenAI
-
 from .document_loader import _terms, extract_text, make_chunks
+from .embedding_service import shared_embedding_service
 
 
 VECTOR_DIMENSIONS = 384
 INDEX_FORMAT_VERSION = 3
+DEFAULT_EMBEDDING_MAX_CHARS = 1200
+DEFAULT_EMBEDDING_BATCH_SIZE = 8
+
+
+def _bounded_int(value: str | None, default: int, minimum: int, maximum: int) -> int:
+    try:
+        parsed = int(value or default)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(minimum, min(maximum, parsed))
+
+
+def _normalize_openai_base_url(value: str | None) -> str:
+    base_url = str(value or "").strip().rstrip("/")
+    if re.fullmatch(r"https?://[^/]+", base_url, flags=re.IGNORECASE):
+        return base_url + "/v1"
+    return base_url
+
+
+def _split_embedding_text(text: str, max_chars: int) -> list[str]:
+    """Split long embedding inputs without dropping content.
+
+    The local embedding gateway rejects a single input around 1,700 Chinese
+    characters.  Prefer paragraph or sentence boundaries, then fall back to a
+    hard character boundary so every source character still participates in
+    the pooled chunk vector.
+    """
+    remaining = str(text or "").strip()
+    if not remaining:
+        return [""]
+    segments: list[str] = []
+    while len(remaining) > max_chars:
+        window = remaining[:max_chars]
+        floor = max(1, int(max_chars * 0.6))
+        split_at = max(
+            window.rfind("\n", floor),
+            window.rfind("。", floor),
+            window.rfind("；", floor),
+            window.rfind("!", floor),
+            window.rfind("?", floor),
+        )
+        if split_at < floor:
+            split_at = max_chars
+        else:
+            split_at += 1
+        segment = remaining[:split_at].strip()
+        if segment:
+            segments.append(segment)
+        remaining = remaining[split_at:].strip()
+    if remaining:
+        segments.append(remaining)
+    return segments or [""]
 
 
 def _search_terms(text: str) -> list[str]:
@@ -90,9 +141,29 @@ class KnowledgeIndex:
     ):
         self.database = Path(database)
         self.embedding_model = (embedding_model or os.getenv("LOCAL_EMBEDDING_MODEL", "")).strip()
-        self.embedding_base_url = (embedding_base_url or os.getenv("LOCAL_EMBEDDING_BASE_URL") or os.getenv("LOCAL_LLM_BASE_URL", "")).strip()
+        self.embedding_base_url = _normalize_openai_base_url(
+            embedding_base_url or os.getenv("LOCAL_EMBEDDING_BASE_URL") or os.getenv("LOCAL_LLM_BASE_URL", "")
+        )
         self.embedding_api_key = embedding_api_key or os.getenv("LOCAL_EMBEDDING_API_KEY") or os.getenv("LOCAL_LLM_API_KEY", "")
-        self._embedding_client: OpenAI | None = None
+        self.embedding_max_chars = _bounded_int(
+            os.getenv("LOCAL_EMBEDDING_MAX_CHARS"), DEFAULT_EMBEDDING_MAX_CHARS, 256, 8000
+        )
+        self.embedding_batch_size = _bounded_int(
+            os.getenv("LOCAL_EMBEDDING_BATCH_SIZE"), DEFAULT_EMBEDDING_BATCH_SIZE, 1, 64
+        )
+        # Kept as an injection seam for tests and private deployments.
+        self._embedding_client = None
+        self._embedding_service = (
+            shared_embedding_service(
+                model=self.embedding_model,
+                base_url=self.embedding_base_url,
+                api_key=self.embedding_api_key,
+                cache_database=self.database.with_name("embedding_cache.sqlite3"),
+                batch_size=self.embedding_batch_size,
+            )
+            if self.embedding_model else None
+        )
+        self.embedding_last_audit: dict = {}
         self.embedding_error = ""
         self.database.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -160,6 +231,7 @@ class KnowledgeIndex:
                 (self.embedding_model,),
             ).fetchone() if self.embedding_model else None
         dimensions = len(json.loads(sample[0])) if sample else 0
+        ann_threshold = _bounded_int(os.getenv("LOCAL_VECTOR_ANN_THRESHOLD"), 5000, 1000, 1_000_000)
         return {
             "backend": self.embedding_backend,
             "model": self.embedding_model,
@@ -169,6 +241,17 @@ class KnowledgeIndex:
             "semantic_chunks": semantic,
             "coverage_ratio": round(semantic / max(1, total), 4),
             "dimensions": dimensions,
+            "query_cache": dict(self.embedding_last_audit),
+            "vector_index": {
+                "backend": "exact-cosine",
+                "ann_threshold": ann_threshold,
+                "ann_recommended": total >= ann_threshold,
+                "message": (
+                    "目前資料量適合精確向量搜尋"
+                    if total < ann_threshold
+                    else "資料量已達 ANN 升級門檻；可安裝 sqlite-vec/FAISS 後切換近似索引"
+                ),
+            },
         }
 
     def rebuild_embeddings(self) -> dict:
@@ -179,7 +262,7 @@ class KnowledgeIndex:
             rows = connection.execute(
                 "SELECT path,chunk_no,text FROM chunks ORDER BY path,chunk_no"
             ).fetchall()
-        vectors = self._embed_many([row[2] for row in rows])
+        vectors = self._embed_many([row[2] for row in rows], force_refresh=True)
         if vectors is None:
             return {
                 **self.embedding_status(),
@@ -206,25 +289,48 @@ class KnowledgeIndex:
             connection.commit()
         return {**self.embedding_status(), "status": "rebuilt", "message": "semantic index rebuilt"}
 
-    def _embed_many(self, texts: list[str]) -> list[list[float]] | None:
+    def _embed_many(self, texts: list[str], *, force_refresh: bool = False) -> list[list[float]] | None:
         if not self.embedding_model or not texts:
             return None
         try:
-            if self._embedding_client is None:
-                self._embedding_client = OpenAI(
-                    base_url=self.embedding_base_url or None,
-                    api_key=self.embedding_api_key or "local-no-key",
-                    timeout=120,
+            segments: list[tuple[int, str]] = []
+            for text_index, source_text in enumerate(texts):
+                segments.extend(
+                    (text_index, segment)
+                    for segment in _split_embedding_text(source_text, self.embedding_max_chars)
                 )
-            vectors: list[list[float]] = []
-            for start in range(0, len(texts), 64):
-                response = self._embedding_client.embeddings.create(
-                    model=self.embedding_model,
-                    input=texts[start : start + 64],
-                )
-                vectors.extend([list(item.embedding) for item in response.data])
-            if len(vectors) != len(texts):
+            if self._embedding_service is None:
+                raise ValueError("embedding service is not configured")
+            segment_vectors, service_audit = self._embedding_service.embed_many(
+                [segment for _text_index, segment in segments],
+                client_override=self._embedding_client,
+                force_refresh=force_refresh,
+            )
+            self.embedding_last_audit = {
+                **service_audit,
+                "source_texts": len(texts),
+                "segments": len(segments),
+            }
+            if len(segment_vectors) != len(segments):
                 raise ValueError("embedding endpoint returned an unexpected vector count")
+
+            dimensions = {len(vector) for vector in segment_vectors}
+            if len(dimensions) != 1 or not dimensions or next(iter(dimensions)) == 0:
+                raise ValueError("embedding vectors have inconsistent dimensions")
+            dimension = next(iter(dimensions))
+            sums = [[0.0] * dimension for _ in texts]
+            weights = [0.0] * len(texts)
+            for (text_index, segment), vector in zip(segments, segment_vectors):
+                weight = float(max(1, len(segment)))
+                weights[text_index] += weight
+                for position, value in enumerate(vector):
+                    sums[text_index][position] += float(value) * weight
+
+            vectors: list[list[float]] = []
+            for accumulator, total_weight in zip(sums, weights):
+                pooled = [value / max(1.0, total_weight) for value in accumulator]
+                norm = math.sqrt(sum(value * value for value in pooled)) or 1.0
+                vectors.append([value / norm for value in pooled])
             self.embedding_error = ""
             return vectors
         except Exception as exc:  # Endpoint support is optional; lexical retrieval must remain usable.
@@ -267,6 +373,8 @@ class KnowledgeIndex:
         changed = 0
         removed = 0
         errors: list[dict] = []
+        # Only SQLite mutations hold the lock. File extraction and remote
+        # embedding calls run outside it so chat queries stay responsive.
         with self._lock, self._connect() as connection:
             stored = {
                 row[0]: {"size": row[1], "mtime_ns": row[2], "sha256": row[3], "index_version": row[4]}
@@ -277,75 +385,92 @@ class KnowledgeIndex:
                 connection.execute("DELETE FROM chunks WHERE path=?", (missing,))
                 connection.execute("DELETE FROM files WHERE path=?", (missing,))
                 removed += 1
-            for path_key, path in current.items():
-                stat = path.stat()
-                previous = stored.get(path_key)
-                force_reembed = False
-                if (
-                    previous
-                    and previous["index_version"] == INDEX_FORMAT_VERSION
-                    and previous["size"] == stat.st_size
-                    and previous["mtime_ns"] == stat.st_mtime_ns
-                ):
-                    if not self.embedding_model:
-                        continue
+            connection.commit()
+
+        for path_key, path in current.items():
+            stat = path.stat()
+            previous = stored.get(path_key)
+            force_reembed = False
+            if (
+                previous
+                and previous["index_version"] == INDEX_FORMAT_VERSION
+                and previous["size"] == stat.st_size
+                and previous["mtime_ns"] == stat.st_mtime_ns
+            ):
+                if not self.embedding_model:
+                    continue
+                with self._lock, self._connect() as connection:
                     missing_embedding = connection.execute(
                         "SELECT COUNT(*) FROM chunks WHERE path=? AND (embedding_model<>? OR embedding_json='[]')",
                         (path_key, self.embedding_model),
                     ).fetchone()[0]
-                    if not missing_embedding:
-                        continue
-                    force_reembed = True
-                try:
-                    data = path.read_bytes()
-                    digest = hashlib.sha256(data).hexdigest()
-                except OSError as exc:
-                    errors.append({"source": path.name, "stage": "read", "error": str(exc)})
+                if not missing_embedding:
                     continue
-                if (
-                    previous
-                    and previous["index_version"] == INDEX_FORMAT_VERSION
-                    and previous["sha256"] == digest
-                    and not force_reembed
-                ):
+                force_reembed = True
+            try:
+                data = path.read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
+            except OSError as exc:
+                errors.append({"source": path.name, "stage": "read", "error": str(exc)})
+                continue
+            if (
+                previous
+                and previous["index_version"] == INDEX_FORMAT_VERSION
+                and previous["sha256"] == digest
+                and not force_reembed
+            ):
+                with self._lock, self._connect() as connection:
                     connection.execute(
                         "UPDATE files SET size=?,mtime_ns=? WHERE path=?",
                         (stat.st_size, stat.st_mtime_ns, path_key),
                     )
-                    continue
-                try:
-                    chunks = make_chunks(extract_text(path), path.name)
-                    if not chunks:
-                        raise ValueError("文件沒有可索引文字")
-                except Exception as exc:
-                    # Preserve any previously usable rows for this source.  One
-                    # encrypted/scanned/corrupt file must not block every other
-                    # knowledge source from refreshing.
-                    errors.append({"source": path.name, "stage": "extract", "error": str(exc)})
-                    continue
-                dense_vectors = self._embed_many([chunk["text"] for chunk in chunks])
-                if force_reembed and self.embedding_model and dense_vectors is None:
-                    # Keep the previous, still-queryable index until an entire
-                    # semantic rebuild succeeds. Never replace it with a half
-                    # written empty vector set after a transient API failure.
-                    continue
+                continue
+            try:
+                chunks = make_chunks(extract_text(path), path.name)
+                if not chunks:
+                    raise ValueError("文件沒有可索引文字")
+            except Exception as exc:
+                errors.append({"source": path.name, "stage": "extract", "error": str(exc)})
+                continue
+            dense_vectors = self._embed_many([chunk["text"] for chunk in chunks])
+            if force_reembed and self.embedding_model and dense_vectors is None:
+                errors.append({
+                    "source": path.name,
+                    "stage": "embedding",
+                    "error": self.embedding_error or "embedding service returned no vectors",
+                })
+                continue
+            prepared_rows = []
+            for index, chunk in enumerate(chunks):
+                terms = _search_terms(chunk["text"])
+                dense = dense_vectors[index] if dense_vectors else []
+                prepared_rows.append({
+                    "index": index,
+                    "text": chunk["text"],
+                    "terms": terms,
+                    "vector_json": json.dumps(_vectorize(chunk["text"]), separators=(",", ":")),
+                    "embedding_json": json.dumps(dense, separators=(",", ":")),
+                    "embedding_model": self.embedding_model if dense else "",
+                    "location": _chunk_location(chunk["text"]),
+                })
+
+            with self._lock, self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
                 connection.execute("DELETE FROM chunks_fts WHERE path=?", (path_key,))
                 connection.execute("DELETE FROM chunks WHERE path=?", (path_key,))
-                for index, chunk in enumerate(chunks):
-                    terms = _search_terms(chunk["text"])
-                    vector_json = json.dumps(_vectorize(chunk["text"]), separators=(",", ":"))
-                    dense = dense_vectors[index] if dense_vectors else []
-                    dense_model = self.embedding_model if dense else ""
+                for row in prepared_rows:
                     connection.execute(
-                    """INSERT INTO chunks(path,chunk_no,source,text,terms_json,vector_json,
+                        """INSERT INTO chunks(path,chunk_no,source,text,terms_json,vector_json,
                            embedding_json,embedding_model,location) VALUES(?,?,?,?,?,?,?,?,?)""",
-                        (path_key, index, path.name, chunk["text"], json.dumps(terms, ensure_ascii=False),
-                         vector_json, json.dumps(dense, separators=(",", ":")), dense_model,
-                         _chunk_location(chunk["text"])),
+                        (
+                            path_key, row["index"], path.name, row["text"],
+                            json.dumps(row["terms"], ensure_ascii=False), row["vector_json"],
+                            row["embedding_json"], row["embedding_model"], row["location"],
+                        ),
                     )
                     connection.execute(
                         "INSERT INTO chunks_fts(path,chunk_no,source,text,search_terms) VALUES(?,?,?,?,?)",
-                        (path_key, index, path.name, chunk["text"], " ".join(terms)),
+                        (path_key, row["index"], path.name, row["text"], " ".join(row["terms"])),
                     )
                 connection.execute(
                     """INSERT INTO files(path,source,size,mtime_ns,sha256,index_version) VALUES(?,?,?,?,?,?)
@@ -354,7 +479,10 @@ class KnowledgeIndex:
                        index_version=excluded.index_version""",
                     (path_key, path.name, stat.st_size, stat.st_mtime_ns, digest, INDEX_FORMAT_VERSION),
                 )
-                changed += 1
+                connection.commit()
+            changed += 1
+
+        with self._lock, self._connect() as connection:
             file_count = connection.execute("SELECT COUNT(*) FROM files").fetchone()[0]
             chunk_count = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         return {
@@ -373,13 +501,17 @@ class KnowledgeIndex:
         *,
         min_score: float = 0.02,
         candidate_limit: int | None = None,
+        _dense_query_override: list[float] | None = None,
     ) -> list[dict]:
         terms = _search_terms(query)
         if not terms:
             return []
         query_vector = _vectorize(query)
-        dense_query_result = self._embed_many([query])
-        dense_query = dense_query_result[0] if dense_query_result else []
+        if _dense_query_override is not None:
+            dense_query = list(_dense_query_override)
+        else:
+            dense_query_result = self._embed_many([query])
+            dense_query = dense_query_result[0] if dense_query_result else []
         candidate_limit = candidate_limit or max(100, max(1, top_k) * 20)
         match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms[:80])
         with self._lock, self._connect() as connection:
@@ -475,13 +607,15 @@ class KnowledgeIndex:
             return []
         candidate_count = max(20, min(80, max(1, top_k) * 3))
         merged: dict[str, dict] = {}
-        for query in unique_queries:
+        dense_queries = self._embed_many(unique_queries) if self.embedding_model else None
+        for query_index, query in enumerate(unique_queries):
             for item in self.search(
                 query,
                 top_k=candidate_count,
                 max_chars=max(max_chars * 2, 80_000),
                 min_score=min_score,
                 candidate_limit=max(120, candidate_count * 20),
+                _dense_query_override=(dense_queries[query_index] if dense_queries else None),
             ):
                 knowledge_id = item["knowledge_id"]
                 previous = merged.get(knowledge_id)

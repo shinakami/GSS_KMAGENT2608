@@ -2,12 +2,16 @@ from src.bdbu_agent.artifact_service import (
     ArtifactRequest,
     ArtifactService,
     audit_delivery_completeness,
+    audit_document_ir_completeness,
+    audit_visual_fidelity,
+    classify_qa_findings,
     delivery_content,
 )
 from src.bdbu_agent.document_ir import parse_document_ir, template_id
 from docx import Document
 from io import BytesIO
 import pytest
+from PIL import Image
 
 
 def test_delivery_content_removes_internal_knowledge_ids_only():
@@ -23,6 +27,20 @@ def test_delivery_content_removes_internal_knowledge_ids_only():
     assert "K6BE169A347A2" not in cleaned
     assert "庫存需要每日監測" in cleaned
     assert "[S3]" in cleaned
+
+
+def test_qa_findings_are_separated_into_blocking_recoverable_and_warning_levels():
+    levels = classify_qa_findings({
+        "package_validation": {"status": "valid"},
+        "warnings": [
+            {"severity": "recoverable", "message": "can repair"},
+            {"severity": "warning", "message": "review"},
+        ],
+        "qa": {"warnings": ["font substitution"]},
+    })
+    assert levels["status"] == "repairable"
+    assert levels["counts"] == {"blocking": 0, "recoverable": 1, "warnings": 2}
+    assert levels["candidate_downloadable"] is True
 
 
 def test_delivery_completeness_accepts_reformatted_paragraphs_and_table_values():
@@ -41,6 +59,49 @@ def test_delivery_completeness_accepts_reformatted_paragraphs_and_table_values()
 
     assert audit["status"] == "pass"
     assert audit["missing_units"] == 0
+
+
+def test_document_ir_completeness_detects_content_written_to_wrong_section():
+    document = parse_document_ir(
+        "[[SECTION:first]]\n第一章專屬內容\n[[SECTION:second]]\n第二章專屬內容",
+        expected_sections=["first", "second"],
+    )
+    audit = audit_document_ir_completeness(
+        document,
+        "第一章專屬內容\n第二章專屬內容",
+        position_map={
+            "sections": {
+                "first": "第二章專屬內容",
+                "second": "第一章專屬內容",
+            },
+            "tables": {},
+        },
+    )
+
+    assert audit["missing_units"] == 0
+    assert audit["misplaced_units"] == 2
+    assert audit["position_coverage_ratio"] == 0.0
+    assert audit["status"] == "needs_repair"
+
+
+def test_visual_fidelity_detects_page_chrome_changes():
+    reference = Image.new("RGB", (200, 300), "white")
+    output = Image.new("RGB", (200, 300), "white")
+    for x in range(200):
+        for y in range(20):
+            output.putpixel((x, y), (0, 0, 0))
+    left = BytesIO()
+    right = BytesIO()
+    reference.save(left, format="PNG")
+    output.save(right, format="PNG")
+
+    audit = audit_visual_fidelity(
+        {"images": [left.getvalue()]}, {"images": [right.getvalue()]}
+    )
+
+    assert audit["status"] == "warning"
+    assert audit["page_count_match"] is True
+    assert audit["max_chrome_change_ratio"] > 0.03
 
 
 def test_delivery_completeness_reports_missing_model_content():
@@ -134,6 +195,27 @@ def test_multiple_templates_without_permanent_id_fall_back_to_standard_document(
     assert artifact["data"]
     assert artifact["name"].endswith(".docx")
     assert artifact["warnings"][0]["code"] == "template_pipeline_degraded"
+
+
+def test_strict_layout_never_silently_falls_back_to_generic_docx():
+    templates = []
+    for name in ("a.docx", "b.docx"):
+        document = Document()
+        document.add_heading(name, level=1)
+        document.add_paragraph("body")
+        stream = BytesIO()
+        document.save(stream)
+        templates.append({"name": name, "data": stream.getvalue()})
+    service = ArtifactService(docx_templates=templates, document_strategy="嚴格版面")
+
+    artifact = service.create(ArtifactRequest(
+        name="unrelated.docx", format_label="Word 文件 (.docx)",
+        content="[[SECTION:a.docx]]\n內容",
+    ))
+
+    assert artifact["name"].endswith("_嚴格套版失敗_候選內容.txt")
+    assert artifact["warnings"][0]["code"] == "strict_template_pipeline_failed"
+    assert artifact["quality_gate"]["status"] == "failed"
 
 
 def test_render_qa_failure_is_a_warning_and_keeps_candidate(monkeypatch):

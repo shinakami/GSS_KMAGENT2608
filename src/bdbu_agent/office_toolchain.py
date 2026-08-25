@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import uuid
 import zipfile
+from functools import lru_cache
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -331,9 +332,53 @@ def apply_document_ir_to_docx(
     allowed_table_ids: list[str] | tuple[str, ...] = (),
     document_strategy: str = "完整內容優先",
 ) -> tuple[bytes, dict]:
-    """Write only validated DocumentIR through the existing OOXML engine."""
-    writer_text = document_ir_to_writer_text(document, allowed_table_ids)
-    output, audit = apply_generated_content_to_docx(data, writer_text, document_strategy)
+    """Write typed blocks directly; model-authored marker text is never reparsed."""
+    allowed = {_normalize_slot_id(item) for item in allowed_table_ids}
+    structured_blocks: list[dict] = []
+    generated_tables: list[dict] = []
+    for section in document.sections:
+        section_id = _normalize_slot_id(section.section_id)
+        for block in section.blocks:
+            if block.type == "heading":
+                structured_blocks.append({
+                    "text": _plain_word_text(block.text),
+                    "kind": "heading",
+                    "level": max(1, min(6, block.level or 1)),
+                    "section_id": section_id,
+                    "explicit_target": True,
+                    "block_id": block.block_id,
+                })
+            elif block.type in {"paragraph", "list_item"}:
+                structured_blocks.append({
+                    "text": _plain_word_text(block.text),
+                    "kind": "body",
+                    "level": None,
+                    "section_id": section_id,
+                    "explicit_target": True,
+                    "block_id": block.block_id,
+                })
+            elif block.type == "table" and _normalize_slot_id(block.table_id) in allowed:
+                headers = [_normalize_slot_id(item) for item in block.headers]
+                generated_tables.append({
+                    "table_id": _normalize_slot_id(block.table_id),
+                    "headers": headers,
+                    "rows": [
+                        {
+                            headers[index]: _plain_word_text(value)
+                            for index, value in enumerate(row)
+                            if index < len(headers)
+                        }
+                        for row in block.rows
+                    ],
+                    "block_id": block.block_id,
+                })
+    output, audit = apply_generated_content_to_docx(
+        data,
+        "",
+        document_strategy,
+        structured_blocks=structured_blocks,
+        generated_tables=generated_tables,
+    )
     audit["input_contract"] = "DocumentIR"
     audit["document_ir_schema_version"] = document.schema_version
     audit["document_ir_warnings"] = list(document.warnings)
@@ -694,6 +739,7 @@ def extract_docx_template_schema(data: bytes) -> dict:
         root = ET.fromstring(archive.read("word/document.xml"))
         style_names = _docx_style_names(archive)
     body = root.find(f"{{{WORD_NS}}}body")
+    compiled = _compiled_paragraph_locators(root, style_names)
     sections: list[dict] = []
     tables: list[dict] = []
     current_section = "document"
@@ -705,13 +751,20 @@ def extract_docx_template_schema(data: bytes) -> dict:
                 style = child.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}pStyle")
                 style_id = "" if style is None else style.get(f"{{{WORD_NS}}}val", "")
                 if text and _is_heading_style(style_id, style_names):
-                    section_id, source = _paragraph_stable_locator(child, text, True)
-                    current_section = section_id or _normalize_slot_id(text)
+                    record = compiled.get(_paragraph_xml_path(child), {})
+                    section_id = record.get("section_id") or _normalize_slot_id(text)
+                    source = record.get("source") or "heading"
+                    current_section = section_id
                     sections.append({
                         "section_id": current_section,
+                        "base_section_id": record.get("base_section_id", current_section),
                         "title": text,
-                        "source": source or "heading",
-                        "permanent_id": "S" + hashlib.sha256(current_section.encode()).hexdigest()[:12].upper(),
+                        "source": source,
+                        "permanent_id": record.get("permanent_id") or (
+                            "S" + hashlib.sha256(current_section.encode()).hexdigest()[:12].upper()
+                        ),
+                        "xml_path": record.get("path", _paragraph_xml_path(child)),
+                        "collision_resolved": bool(record.get("collision_resolved")),
                         "tables": [],
                     })
             elif child.tag == f"{{{WORD_NS}}}tbl":
@@ -721,7 +774,16 @@ def extract_docx_template_schema(data: bytes) -> dict:
                 if matching is not None:
                     matching["tables"].append(schema)
                 table_index += 1
-    return {"version": 1, "sections": sections, "tables": tables}
+    collisions: dict[str, list[str]] = {}
+    for section in sections:
+        if section.get("collision_resolved"):
+            collisions.setdefault(section["base_section_id"], []).append(section["section_id"])
+    return {
+        "version": 2,
+        "sections": sections,
+        "tables": tables,
+        "resolved_section_collisions": collisions,
+    }
 
 
 def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
@@ -742,11 +804,16 @@ def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
         }
     section_ids = [item.get("section_id", "") for item in schema.get("sections", [])]
     duplicates = sorted({item for item in section_ids if item and section_ids.count(item) > 1})
+    resolved_collisions = schema.get("resolved_section_collisions", {})
     warnings = []
     if not sections:
         warnings.append("範本沒有可辨識的標題、書籤或內容控制項；內容將只能保留於文件末端")
     if duplicates:
         warnings.append("範本包含重複章節 ID：" + "、".join(duplicates))
+    if resolved_collisions:
+        warnings.append(
+            "已將同名章節編譯為永久唯一 ID：" + "、".join(sorted(resolved_collisions))
+        )
     return {
         "status": "warning" if warnings else "compatible",
         "compatible": True,
@@ -758,6 +825,7 @@ def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
         "tables": len(schema.get("tables", [])),
         "fields": sum(len(item.get("fields", [])) for item in schema.get("tables", [])),
         "duplicate_section_ids": duplicates,
+        "resolved_section_collisions": resolved_collisions,
         "schema_version": schema.get("version", 1),
     }
 
@@ -768,6 +836,20 @@ def _ensure_template_ids(root: ET._Element, schema: dict) -> dict:
     body = root.find(f"{{{WORD_NS}}}body")
     if body is None:
         return {"sections": 0, "tables": 0, "fields": 0}
+    paragraphs_by_path = {
+        _paragraph_xml_path(paragraph): paragraph
+        for paragraph in root.iter(f"{{{WORD_NS}}}p")
+    }
+    for section in schema.get("sections", []):
+        paragraph = paragraphs_by_path.get(section.get("xml_path", ""))
+        if paragraph is None or paragraph.get(f"{{{WORD_2010_NS}}}paraId"):
+            continue
+        permanent_id = str(section.get("permanent_id", ""))
+        paragraph.set(
+            f"{{{WORD_2010_NS}}}paraId",
+            (permanent_id[-8:] if permanent_id else uuid.uuid4().hex[:8]).upper(),
+        )
+        changed += 1
     tables = body.findall(f"{{{WORD_NS}}}tbl")
     for table, table_schema in zip(tables, schema.get("tables", [])):
         properties = table.find(f"{{{WORD_NS}}}tblPr")
@@ -889,6 +971,55 @@ def _paragraph_stable_id(paragraph: ET._Element, text: str, is_heading: bool) ->
     return _paragraph_stable_locator(paragraph, text, is_heading)[0]
 
 
+def _paragraph_xml_path(paragraph: ET._Element) -> str:
+    return paragraph.getroottree().getpath(paragraph)
+
+
+def _compiled_paragraph_locators(root: ET._Element, style_names: dict[str, str]) -> dict[str, dict]:
+    """Compile collision-safe, deterministic locators for writable body paragraphs."""
+    records: list[dict] = []
+    for paragraph in root.iter(f"{{{WORD_NS}}}p"):
+        if any(ancestor.tag == f"{{{WORD_NS}}}tbl" for ancestor in paragraph.iterancestors()):
+            continue
+        nodes = [node for node in paragraph.iter(f"{{{WORD_NS}}}t") if node.text]
+        if not nodes:
+            continue
+        text = "".join(node.text or "" for node in nodes).strip()
+        style = paragraph.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}pStyle")
+        style_id = "" if style is None else style.get(f"{{{WORD_NS}}}val", "")
+        is_heading = _is_heading_style(style_id, style_names)
+        base_id, locator_type = _paragraph_stable_locator(paragraph, text, is_heading)
+        if not base_id:
+            continue
+        records.append({
+            "path": _paragraph_xml_path(paragraph),
+            "base_section_id": base_id,
+            "title": text,
+            "source": locator_type or "heading",
+            "is_heading": is_heading,
+        })
+
+    counts: dict[str, int] = {}
+    for record in records:
+        base_id = record["base_section_id"]
+        counts[base_id] = counts.get(base_id, 0) + 1
+    for record in records:
+        base_id = record["base_section_id"]
+        if counts[base_id] > 1:
+            digest = hashlib.sha256(
+                f"word/document.xml\0{record['path']}\0{base_id}".encode("utf-8")
+            ).hexdigest()[:8].upper()
+            record["section_id"] = f"{base_id}--{digest}"
+            record["collision_resolved"] = True
+        else:
+            record["section_id"] = base_id
+            record["collision_resolved"] = False
+        record["permanent_id"] = "S" + hashlib.sha256(
+            f"word/document.xml\0{record['path']}".encode("utf-8")
+        ).hexdigest()[:12].upper()
+    return {record["path"]: record for record in records}
+
+
 def extract_docx_section_map(data: bytes, max_sections: int = 250) -> list[dict]:
     """Return stable template anchors for chapter-aware generation.
 
@@ -900,54 +1031,93 @@ def extract_docx_section_map(data: bytes, max_sections: int = 250) -> list[dict]
             return []
         root = ET.fromstring(archive.read("word/document.xml"))
         style_names = _docx_style_names(archive)
-    sections: list[dict] = []
-    seen: set[str] = set()
-    for paragraph in root.iter(f"{{{WORD_NS}}}p"):
-        nodes = [node for node in paragraph.iter(f"{{{WORD_NS}}}t") if node.text]
-        if not nodes:
-            continue
-        text = "".join(node.text or "" for node in nodes).strip()
-        style = paragraph.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}pStyle")
-        style_id = "" if style is None else style.get(f"{{{WORD_NS}}}val", "")
-        is_heading = _is_heading_style(style_id, style_names)
-        stable_id = _paragraph_stable_id(paragraph, text, is_heading)
-        if not stable_id or stable_id in seen:
-            continue
-        source = "heading"
-        current = paragraph
-        while current is not None:
-            if current.tag == f"{{{WORD_NS}}}sdt":
-                source = "content_control"
-                break
-            current = current.getparent()
-        if source == "heading" and paragraph.find(f".//{{{WORD_NS}}}bookmarkStart") is not None:
-            source = "bookmark"
-        sections.append({"section_id": stable_id, "title": text, "source": source})
-        seen.add(stable_id)
-        if len(sections) >= max_sections:
-            break
+    compiled = _compiled_paragraph_locators(root, style_names)
+    sections = [
+        {
+            "section_id": record["section_id"],
+            "base_section_id": record["base_section_id"],
+            "title": record["title"],
+            "source": record["source"],
+            "permanent_id": record["permanent_id"],
+            "xml_path": record["path"],
+            "collision_resolved": record["collision_resolved"],
+        }
+        for record in compiled.values()
+    ][:max_sections]
     schema = extract_docx_template_schema(data)
     tables_by_section: dict[str, list[dict]] = {}
     for table in schema.get("tables", []):
         tables_by_section.setdefault(table.get("section_id", "document"), []).append(table)
     for section in sections:
-        section["permanent_id"] = "S" + hashlib.sha256(section["section_id"].encode()).hexdigest()[:12].upper()
         section["tables"] = tables_by_section.get(section["section_id"], [])
     return sections
+
+
+def extract_docx_position_map(data: bytes) -> dict:
+    """Extract text by compiled section and table locator for placement QA."""
+    with zipfile.ZipFile(BytesIO(data), "r") as archive:
+        root = ET.fromstring(archive.read("word/document.xml"))
+        style_names = _docx_style_names(archive)
+    body = root.find(f"{{{WORD_NS}}}body")
+    if body is None:
+        return {"sections": {}, "tables": {}}
+    compiled = _compiled_paragraph_locators(root, style_names)
+    sections: dict[str, list[str]] = {"document": []}
+    current_section = "document"
+    for element in body.iter():
+        if element.tag == f"{{{WORD_NS}}}p":
+            if any(ancestor.tag == f"{{{WORD_NS}}}tbl" for ancestor in element.iterancestors()):
+                continue
+            text = _xml_text(element).strip()
+            if not text:
+                continue
+            record = compiled.get(_paragraph_xml_path(element))
+            if record and record.get("is_heading"):
+                current_section = record["section_id"]
+            sections.setdefault(current_section, []).append(text)
+
+    schema = extract_docx_template_schema(data)
+    table_elements = body.findall(f"{{{WORD_NS}}}tbl")
+    tables: dict[str, str] = {}
+    for table, contract in zip(table_elements, schema.get("tables", [])):
+        tables[contract["table_id"]] = "\n".join(
+            text for text in (_xml_text(cell).strip() for cell in table.iter(f"{{{WORD_NS}}}tc")) if text
+        )
+        section_id = contract.get("section_id", "document")
+        if tables[contract["table_id"]]:
+            sections.setdefault(section_id, []).append(tables[contract["table_id"]])
+    return {
+        "sections": {key: "\n".join(values) for key, values in sections.items()},
+        "tables": tables,
+    }
 
 
 def _set_word_text(nodes: list[ET.Element], value: str) -> int:
     original = "".join(node.text or "" for node in nodes)
     if original == value:
         return 0
-    nodes[0].text = value
-    if value[:1].isspace() or value[-1:].isspace():
-        nodes[0].set(XML_SPACE, "preserve")
-    else:
-        nodes[0].attrib.pop(XML_SPACE, None)
-    for node in nodes[1:]:
-        node.text = ""
-    _remove_instruction_blue(nodes[0].getparent())
+    if not nodes:
+        return 0
+
+    # Preserve every existing run and distribute replacement text according
+    # to the original run lengths.  This retains mixed fonts, emphasis,
+    # colours and hyperlink containers instead of collapsing the paragraph
+    # into the first run.
+    weights = [max(1, len(node.text or "")) for node in nodes]
+    total_weight = sum(weights)
+    cursor = 0
+    cumulative = 0
+    for index, (node, weight) in enumerate(zip(nodes, weights)):
+        cumulative += weight
+        end = len(value) if index == len(nodes) - 1 else round(len(value) * cumulative / total_weight)
+        replacement = value[cursor:end]
+        node.text = replacement
+        if replacement[:1].isspace() or replacement[-1:].isspace():
+            node.set(XML_SPACE, "preserve")
+        else:
+            node.attrib.pop(XML_SPACE, None)
+        _remove_instruction_blue(node.getparent())
+        cursor = end
     return 1
 
 
@@ -996,17 +1166,21 @@ def _set_cell_text(cell: ET._Element, value: str) -> int:
     paragraphs = cell.findall(f"{{{WORD_NS}}}p")
     if not paragraphs:
         paragraphs = [ET.SubElement(cell, f"{{{WORD_NS}}}p")]
-    nodes = [node for node in paragraphs[0].iter(f"{{{WORD_NS}}}t")]
-    if nodes:
-        changed = _set_word_text(nodes, value)
-    else:
-        run = ET.SubElement(paragraphs[0], f"{{{WORD_NS}}}r")
-        text = ET.SubElement(run, f"{{{WORD_NS}}}t")
-        text.text = value
-        changed = 1
-    for paragraph in paragraphs[1:]:
-        for node in paragraph.iter(f"{{{WORD_NS}}}t"):
-            node.text = ""
+    lines = value.replace("\r\n", "\n").split("\n") or [""]
+    while len(paragraphs) < len(lines):
+        clone = _new_word_paragraph_like(paragraphs[-1], "")
+        paragraphs[-1].addnext(clone)
+        paragraphs.append(clone)
+    changed = 0
+    for paragraph, line in zip(paragraphs, lines):
+        nodes = [node for node in paragraph.iter(f"{{{WORD_NS}}}t")]
+        if nodes:
+            changed += _set_word_text(nodes, line)
+        else:
+            run = ET.SubElement(paragraph, f"{{{WORD_NS}}}r")
+            text = ET.SubElement(run, f"{{{WORD_NS}}}t")
+            text.text = line
+            changed += 1
     return changed
 
 
@@ -1161,7 +1335,7 @@ def _apply_generated_tables(
         data_rows = rows[1:]
         if document_strategy == "摘要優先" and incoming_rows:
             incoming_rows = incoming_rows[:max(1, len(data_rows))]
-        if document_strategy == "版面優先" and len(incoming_rows) > len(data_rows):
+        if document_strategy in {"版面優先", "嚴格版面"} and len(incoming_rows) > len(data_rows):
             audit["strategy_omitted_rows"] += len(incoming_rows) - len(data_rows)
             incoming_rows = incoming_rows[:len(data_rows)]
         while len(data_rows) < len(incoming_rows) and document_strategy == "完整內容優先":
@@ -1197,6 +1371,9 @@ def apply_generated_content_to_docx(
     data: bytes,
     content: str,
     document_strategy: str = "完整內容優先",
+    *,
+    structured_blocks: list[dict] | None = None,
+    generated_tables: list[dict] | None = None,
 ) -> tuple[bytes, dict]:
     """Fill an existing DOCX locally without asking a model for replacement JSON.
 
@@ -1204,11 +1381,15 @@ def apply_generated_content_to_docx(
     in the package. Generated blocks are written into the template's body text
     slots in document order. This is deliberately deterministic and fast.
     """
-    structured_blocks = _generated_structured_blocks(content)
-    generated_tables = _generated_table_blocks(content)
+    structured_blocks = (
+        list(structured_blocks) if structured_blocks is not None else _generated_structured_blocks(content)
+    )
+    generated_tables = (
+        list(generated_tables) if generated_tables is not None else _generated_table_blocks(content)
+    )
     if not structured_blocks and not generated_tables:
         raise ValueError("模型沒有產生可寫入 Word 的內容")
-    if document_strategy not in {"完整內容優先", "版面優先", "摘要優先"}:
+    if document_strategy not in {"完整內容優先", "版面優先", "摘要優先", "嚴格版面"}:
         raise ValueError(f"未知的文件產製策略：{document_strategy}")
 
     source = BytesIO(data)
@@ -1219,6 +1400,7 @@ def apply_generated_content_to_docx(
         document_payload = zin.read("word/document.xml")
         root = ET.fromstring(document_payload)
         style_names = _docx_style_names(zin)
+        compiled_locators = _compiled_paragraph_locators(root, style_names)
         template_schema = extract_docx_template_schema(data)
         permanent_ids = _ensure_template_ids(root, template_schema)
         table_audit = _apply_generated_tables(root, template_schema, generated_tables, document_strategy)
@@ -1237,7 +1419,9 @@ def apply_generated_content_to_docx(
                     continue
                 is_heading = _is_heading_style(style_id, style_names)
                 original_text = "".join(node.text or "" for node in nodes)
-                stable_id, locator_type = _paragraph_stable_locator(paragraph, original_text, is_heading)
+                record = compiled_locators.get(_paragraph_xml_path(paragraph), {})
+                stable_id = record.get("section_id", "")
+                locator_type = record.get("source", "")
                 if is_heading and stable_id:
                     current_section = stable_id
                 paragraph_slots.append({
@@ -1247,6 +1431,8 @@ def apply_generated_content_to_docx(
                     "slot_id": stable_id,
                     "section_id": stable_id or current_section,
                     "locator_type": locator_type,
+                    "permanent_id": record.get("permanent_id", ""),
+                    "xml_path": record.get("path", _paragraph_xml_path(paragraph)),
                     "original_text": original_text,
                 })
         if not paragraph_slots:
@@ -1375,13 +1561,18 @@ def apply_generated_content_to_docx(
                             remaining,
                             kind,
                         )
-                    else:
+                    elif document_strategy in {"版面優先", "摘要優先"}:
                         existing = assignments.get(id(slots[-1]), "")
                         merged = "；".join([existing, *(value for _index, value in remaining)]).strip("；")
                         if document_strategy == "摘要優先" and len(merged) > 320:
                             merged = merged[:317].rstrip() + "..."
                         assignments[id(slots[-1])] = merged
                         consumed.update(index for index, _value in remaining)
+                        strategy_omitted_blocks += len(remaining)
+                    else:
+                        # Strict layout never grows or condenses a template
+                        # slot.  Leave overflow unconsumed so placement QA can
+                        # report it as a blocking fidelity issue.
                         strategy_omitted_blocks += len(remaining)
 
         unmatched = [
@@ -1593,6 +1784,94 @@ def audit_document_navigation(data: bytes) -> dict:
         "has_table_of_figures": bool(re.search(r"\bTOC\b[^\n]*\\c", instructions, re.IGNORECASE)),
         "update_fields_on_open": bool(update is not None and update.get(f"{{{WORD_NS}}}val", "true") != "false"),
         "unresolved_image_markers": len(re.findall(r"\[\[(?:IMAGE|REF):", texts, re.IGNORECASE)),
+    }
+
+
+@lru_cache(maxsize=1)
+def _installed_font_names() -> set[str]:
+    names: set[str] = set()
+    if os.name == "nt":
+        try:
+            import winreg
+
+            for hive, key_name in (
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"),
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, key_name) as key:
+                        for index in range(winreg.QueryInfoKey(key)[1]):
+                            display_name, path, _kind = winreg.EnumValue(key, index)
+                            display_name = re.sub(r"\s*\([^)]*\)\s*$", "", display_name).strip()
+                            names.add(display_name.casefold())
+                            names.update(
+                                item.strip().casefold()
+                                for item in re.split(r"\s*&\s*", display_name)
+                                if item.strip()
+                            )
+                            names.add(Path(str(path)).stem.casefold())
+                except OSError:
+                    continue
+        except (ImportError, OSError):
+            pass
+    else:
+        fc_list = shutil.which("fc-list")
+        if fc_list:
+            try:
+                completed = subprocess.run(
+                    [fc_list, ":", "family"], capture_output=True, text=True, timeout=20
+                )
+                for line in completed.stdout.splitlines():
+                    names.update(item.strip().casefold() for item in line.split(",") if item.strip())
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return names
+
+
+def audit_docx_fonts(data: bytes) -> dict:
+    """Report explicit DOCX fonts that are unavailable on the current host."""
+    requested: set[str] = set()
+    with zipfile.ZipFile(BytesIO(data), "r") as archive:
+        for name in archive.namelist():
+            if not name.endswith(".xml") or not (
+                name == "word/document.xml"
+                or name == "word/styles.xml"
+                or name.startswith("word/header")
+                or name.startswith("word/footer")
+            ):
+                continue
+            try:
+                root = ET.fromstring(archive.read(name))
+            except ET.XMLSyntaxError:
+                continue
+            for fonts in root.iter(f"{{{WORD_NS}}}rFonts"):
+                for attribute in ("ascii", "hAnsi", "eastAsia", "cs"):
+                    value = fonts.get(f"{{{WORD_NS}}}{attribute}", "").strip()
+                    if value:
+                        requested.add(value)
+    installed = _installed_font_names()
+    if not installed:
+        return {
+            "status": "not_available",
+            "requested_fonts": sorted(requested),
+            "missing_fonts": [],
+            "message": "無法取得本機字型清單",
+        }
+    aliases = {
+        "新細明體": {"pmingliu", "pmingliu-extb"},
+        "細明體": {"mingliu", "mingliu-extb"},
+        "標楷體": {"dfkai-sb", "kaiu"},
+    }
+    missing = sorted(
+        font for font in requested
+        if font.casefold() not in installed
+        and not (aliases.get(font, set()) & installed)
+    )
+    return {
+        "status": "warning" if missing else "pass",
+        "requested_fonts": sorted(requested),
+        "missing_fonts": missing,
+        "message": "所有明確指定字型均可用" if not missing else "部分 DOCX 字型在本機不存在",
     }
 
 

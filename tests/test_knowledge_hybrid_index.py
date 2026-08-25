@@ -68,3 +68,40 @@ def test_failed_embedding_rebuild_preserves_existing_vectors(tmp_path):
 
     assert result["status"] == "failed_preserved"
     assert after["semantic_chunks"] == before["semantic_chunks"] == 1
+
+
+def test_embedding_splits_long_inputs_and_pools_without_dropping_content(tmp_path):
+    index = KnowledgeIndex(tmp_path / "index.sqlite3", embedding_model="embedding-v1")
+    index.embedding_max_chars = 10
+    index.embedding_batch_size = 2
+    received = []
+
+    class FakeEmbeddings:
+        def create(self, *, model, input):
+            received.extend(input)
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(index=position, embedding=[float(len(text)), 1.0])
+                    for position, text in enumerate(input)
+                ]
+            )
+
+    index._embedding_client = SimpleNamespace(embeddings=FakeEmbeddings())
+    source = "第一段內容。第二段內容。第三段內容。第四段內容。"
+    vectors = index._embed_many([source])
+
+    assert vectors is not None and len(vectors) == 1
+    assert len(received) > 1
+    assert all(len(item) <= 10 for item in received)
+    assert "".join(received) == source
+    assert abs(sum(value * value for value in vectors[0]) - 1.0) < 1e-6
+
+
+def test_embedding_root_base_url_is_normalized_to_openai_v1(tmp_path):
+    index = KnowledgeIndex(
+        tmp_path / "index.sqlite3",
+        embedding_model="embedding-v1",
+        embedding_base_url="https://embedding.example.test",
+    )
+
+    assert index.embedding_base_url == "https://embedding.example.test/v1"

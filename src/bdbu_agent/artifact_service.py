@@ -9,6 +9,7 @@ from typing import Callable
 import re
 
 from openpyxl import load_workbook
+from PIL import Image, ImageChops
 from pptx import Presentation
 
 from .artifact_builder import build_artifact
@@ -18,6 +19,7 @@ from .document_ir import (
     DocumentIR,
     canonical_document_text,
     document_ir_to_writer_text,
+    document_ir_manifest,
     document_ir_units,
     parse_document_ir,
     template_id as calculate_template_id,
@@ -25,9 +27,11 @@ from .document_ir import (
 )
 from .office_toolchain import (
     apply_document_ir_to_docx,
+    audit_docx_fonts,
     audit_document_navigation,
     audit_docx_template_fidelity,
     convert_docx_to_pdf,
+    extract_docx_position_map,
     extract_docx_template_schema,
     insert_document_assets,
     render_preview,
@@ -41,6 +45,80 @@ _KNOWLEDGE_CITATION_RE = re.compile(
     r"\s*\[K[0-9A-F]{12}(?:\s*[,，;；]\s*K[0-9A-F]{12})*\]",
     re.IGNORECASE,
 )
+
+
+def _image_difference_ratio(left: Image.Image, right: Image.Image) -> float:
+    if left.size != right.size:
+        return 1.0
+    difference = ImageChops.difference(left.convert("RGB"), right.convert("RGB")).convert("L")
+    histogram = difference.histogram()
+    changed = sum(histogram[12:])
+    return changed / max(1, left.width * left.height)
+
+
+def audit_visual_fidelity(reference_preview: dict, output_preview: dict) -> dict:
+    """Compare stable page chrome without treating intended body edits as defects."""
+    reference_images = reference_preview.get("images") or []
+    output_images = output_preview.get("images") or []
+    if not reference_images or not output_images:
+        return {
+            "status": "not_available",
+            "reference_pages": len(reference_images),
+            "output_pages": len(output_images),
+            "message": "缺少可比較的逐頁渲染影像",
+        }
+    try:
+        page_results = []
+        for index, (reference_bytes, output_bytes) in enumerate(zip(reference_images, output_images), 1):
+            reference = Image.open(BytesIO(reference_bytes)).convert("RGB")
+            output = Image.open(BytesIO(output_bytes)).convert("RGB")
+            if reference.size != output.size:
+                page_results.append({
+                    "page": index,
+                    "same_geometry": False,
+                    "chrome_change_ratio": 1.0,
+                })
+                continue
+            width, height = reference.size
+            regions = (
+                (0, 0, width, max(1, int(height * 0.10))),
+                (0, max(0, int(height * 0.90)), width, height),
+                (0, 0, max(1, int(width * 0.04)), height),
+                (max(0, int(width * 0.96)), 0, width, height),
+            )
+            ratios = [
+                _image_difference_ratio(reference.crop(box), output.crop(box)) for box in regions
+            ]
+            page_results.append({
+                "page": index,
+                "same_geometry": True,
+                "chrome_change_ratio": round(sum(ratios) / len(ratios), 5),
+            })
+        page_count_match = len(reference_images) == len(output_images)
+        geometry_match = all(item["same_geometry"] for item in page_results)
+        max_chrome_change = max((item["chrome_change_ratio"] for item in page_results), default=0.0)
+        status = "pass" if page_count_match and geometry_match and max_chrome_change <= 0.03 else "warning"
+        return {
+            "status": status,
+            "reference_pages": len(reference_images),
+            "output_pages": len(output_images),
+            "page_count_match": page_count_match,
+            "geometry_match": geometry_match,
+            "max_chrome_change_ratio": round(max_chrome_change, 5),
+            "pages": page_results,
+            "message": (
+                "頁面幾何與固定頁面區域維持穩定"
+                if status == "pass"
+                else "頁數、頁面尺寸或固定頁面區域出現差異"
+            ),
+        }
+    except Exception as exc:
+        return {
+            "status": "not_available",
+            "reference_pages": len(reference_images),
+            "output_pages": len(output_images),
+            "message": f"視覺差異分析未完成：{exc}",
+        }
 
 
 def delivery_content(content: str) -> str:
@@ -105,18 +183,152 @@ def audit_delivery_completeness(content: str, extracted_output: str) -> dict:
     }
 
 
-def audit_document_ir_completeness(document: DocumentIR, extracted_output: str) -> dict:
+def audit_document_ir_completeness(
+    document: DocumentIR,
+    extracted_output: str,
+    *,
+    position_map: dict | None = None,
+) -> dict:
     required = document_ir_units(document)
     output = canonical_document_text(extracted_output)
     missing = [unit for unit in required if unit["canonical"] not in output]
+    section_outputs = {
+        str(key): canonical_document_text(value)
+        for key, value in ((position_map or {}).get("sections") or {}).items()
+    }
+    table_outputs = {
+        str(key): canonical_document_text(value)
+        for key, value in ((position_map or {}).get("tables") or {}).items()
+    }
+    misplaced = []
+    position_checked = []
+    if position_map:
+        for unit in required:
+            target = (
+                table_outputs.get(unit.get("table_id", ""), "")
+                if unit.get("table_id")
+                else section_outputs.get(unit.get("section_id", ""), "")
+            )
+            position_checked.append(unit)
+            if unit["canonical"] not in target:
+                misplaced.append(unit)
+    failed = bool(missing or misplaced)
     return {
-        "status": "pass" if not missing else "needs_repair",
-        "severity": "none" if not missing else "recoverable",
+        "status": "pass" if not failed else "needs_repair",
+        "severity": "none" if not failed else "recoverable",
         "required_units": len(required),
         "matched_units": len(required) - len(missing),
         "missing_units": len(missing),
         "coverage_ratio": round((len(required) - len(missing)) / max(1, len(required)), 4),
         "missing_preview": [item["text"] for item in missing[:12]],
+        "position_checked_units": len(position_checked),
+        "position_matched_units": len(position_checked) - len(misplaced),
+        "misplaced_units": len(misplaced),
+        "position_coverage_ratio": round(
+            (len(position_checked) - len(misplaced)) / max(1, len(position_checked)), 4
+        ) if position_checked else None,
+        "misplaced_preview": [
+            {
+                "text": item["text"],
+                "section_id": item.get("section_id", ""),
+                "table_id": item.get("table_id", ""),
+            }
+            for item in misplaced[:12]
+        ],
+    }
+
+
+def audit_document_ir_round_trip(document: DocumentIR, position_map: dict | None) -> dict:
+    """Compare the typed manifest with section/table text read back from OOXML."""
+    manifest = document_ir_manifest(document)
+    section_outputs = {
+        str(key): canonical_document_text(value)
+        for key, value in ((position_map or {}).get("sections") or {}).items()
+    }
+    table_outputs = {
+        str(key): canonical_document_text(value)
+        for key, value in ((position_map or {}).get("tables") or {}).items()
+    }
+    missing_sections = []
+    missing_blocks = []
+    checked_blocks = 0
+    for section in manifest["sections"]:
+        section_id = section["section_id"]
+        if section_id not in section_outputs:
+            missing_sections.append(section_id)
+        for block in section["blocks"]:
+            units = [item for item in block.get("canonical_units", []) if item]
+            if not units:
+                continue
+            checked_blocks += 1
+            target = (
+                table_outputs.get(block.get("table_id", ""), "")
+                if block.get("table_id") else section_outputs.get(section_id, "")
+            )
+            if not all(unit in target for unit in units):
+                missing_blocks.append({
+                    "section_id": section_id,
+                    "block_id": block["block_id"],
+                    "type": block["type"],
+                    "table_id": block.get("table_id", ""),
+                })
+    failed = bool(missing_sections or missing_blocks)
+    return {
+        "status": "needs_repair" if failed else "pass",
+        "severity": "recoverable" if failed else "none",
+        "schema_version": manifest["schema_version"],
+        "template_id": manifest["template_id"],
+        "expected_sections": len(manifest["sections"]),
+        "matched_sections": len(manifest["sections"]) - len(missing_sections),
+        "missing_sections": missing_sections,
+        "checked_blocks": checked_blocks,
+        "matched_blocks": checked_blocks - len(missing_blocks),
+        "missing_blocks": missing_blocks[:24],
+    }
+
+
+def classify_qa_findings(audit: dict) -> dict:
+    """Separate fatal corruption from repairable defects and review warnings."""
+    blocking: list[dict] = []
+    recoverable: list[dict] = []
+    warnings: list[dict] = []
+    for item in audit.get("warnings", []) or []:
+        normalized = item if isinstance(item, dict) else {"message": str(item)}
+        severity = str(normalized.get("severity") or "warning")
+        if severity == "blocking":
+            blocking.append(normalized)
+        elif severity == "recoverable":
+            recoverable.append(normalized)
+        else:
+            warnings.append(normalized)
+    for source in (audit.get("qa") or {}, audit.get("pdf_qa") or {}):
+        for item in source.get("warnings", []) or []:
+            normalized = {
+                "code": "render_review_warning",
+                "severity": "warning",
+                "message": str(item),
+            }
+            if normalized not in warnings:
+                warnings.append(normalized)
+    package_status = str((audit.get("package_validation") or {}).get("status") or "")
+    if package_status and package_status not in {"valid", "validated", "pass", "not_applicable"}:
+        blocking.append({
+            "code": "invalid_office_package",
+            "severity": "blocking",
+            "message": "Office 套件結構無法安全開啟",
+            "details": audit.get("package_validation"),
+        })
+    return {
+        "status": "blocked" if blocking else ("repairable" if recoverable else ("warning" if warnings else "pass")),
+        "blocking": blocking,
+        "recoverable": recoverable,
+        "warnings": warnings,
+        "counts": {
+            "blocking": len(blocking),
+            "recoverable": len(recoverable),
+            "warnings": len(warnings),
+        },
+        "candidate_downloadable": not blocking,
     }
 
 
@@ -192,7 +404,7 @@ class ArtifactService:
         raise ValueError("有多個 Word 範本，但輸出沒有永久 template_id，無法安全判斷套用對象")
 
     @staticmethod
-    def _qa(data: bytes, name: str) -> dict:
+    def _qa(data: bytes, name: str, *, preview: dict | None = None) -> dict:
         suffix = Path(name).suffix.lower()
         if suffix == ".xlsx":
             try:
@@ -258,7 +470,7 @@ class ArtifactService:
                     "pages": 0,
                     "warnings": [f"PPTX 結構需要檢查：{exc}"],
                 }
-        preview = render_preview(data, name)
+        preview = preview or render_preview(data, name)
         qa = {
             "status": preview.get("status"),
             "message": preview.get("message"),
@@ -382,7 +594,28 @@ class ArtifactService:
                 })
 
         reference = render_preview(template["data"], template["name"])
-        audit["qa"] = self._qa(docx_data, template["name"])
+        candidate_preview = render_preview(docx_data, template["name"])
+        audit["qa"] = self._qa(docx_data, template["name"], preview=candidate_preview)
+        audit["visual_fidelity"] = audit_visual_fidelity(reference, candidate_preview)
+        audit["font_fidelity"] = audit_docx_fonts(docx_data)
+        if audit["visual_fidelity"].get("status") == "warning":
+            audit.setdefault("warnings", []).append({
+                "code": "visual_fidelity_needs_review",
+                "severity": "blocking" if self.document_strategy == "嚴格版面" else "recoverable",
+                "message": audit["visual_fidelity"].get("message", "視覺差異需要檢查"),
+                "details": {
+                    "page_count_match": audit["visual_fidelity"].get("page_count_match"),
+                    "geometry_match": audit["visual_fidelity"].get("geometry_match"),
+                    "max_chrome_change_ratio": audit["visual_fidelity"].get("max_chrome_change_ratio"),
+                },
+            })
+        if audit["font_fidelity"].get("status") == "warning":
+            audit.setdefault("warnings", []).append({
+                "code": "missing_document_fonts",
+                "severity": "blocking" if self.document_strategy == "嚴格版面" else "recoverable",
+                "message": "輸出文件使用了本機沒有的字型",
+                "details": audit["font_fidelity"].get("missing_fonts", []),
+            })
         reference_pages = len(reference.get("images", []))
         output_pages = audit["qa"]["pages"]
         allowed_drift = max(2, int(reference_pages * 0.35))
@@ -404,10 +637,14 @@ class ArtifactService:
                 "candidate_preserved": True,
             })
 
+        output_position_map = extract_docx_position_map(docx_data)
         content_audit = audit_document_ir_completeness(
-            document, extract_text_from_bytes("output.docx", docx_data)
+            document,
+            extract_text_from_bytes("output.docx", docx_data),
+            position_map=output_position_map,
         )
         audit["delivery_completeness"] = content_audit
+        audit["round_trip"] = audit_document_ir_round_trip(document, output_position_map)
         if content_audit["status"] != "pass":
             audit.setdefault("warnings", []).append({
                 "code": "document_content_needs_repair",
@@ -416,13 +653,29 @@ class ArtifactService:
                 "details": content_audit["missing_preview"],
             })
         audit["quality_gate"] = {
-            "status": "warning" if audit.get("warnings") else "pass",
+            "status": (
+                "failed"
+                if self.document_strategy == "嚴格版面" and (
+                    audit.get("omitted_targeted_blocks")
+                    or audit.get("fallback_appended_blocks")
+                    or content_audit["status"] != "pass"
+                    or audit["round_trip"]["status"] != "pass"
+                    or audit["visual_fidelity"].get("status") == "warning"
+                    or audit["font_fidelity"].get("status") == "warning"
+                )
+                else ("warning" if audit.get("warnings") else "pass")
+            ),
             "hard_checks": {
                 "package": audit["package_validation"].get("status", "validated"),
                 "template_fidelity": audit["template_fidelity"].get("status"),
                 "render": audit["qa"].get("status"),
+                "visual_fidelity": audit["visual_fidelity"].get("status"),
+                "fonts": audit["font_fidelity"].get("status"),
             },
-            "recoverable_checks": {"content": content_audit["status"]},
+            "recoverable_checks": {
+                "content": content_audit["status"],
+                "round_trip": audit["round_trip"]["status"],
+            },
             "candidate_preserved": True,
         }
         audit["qa_categories"] = {
@@ -438,11 +691,16 @@ class ArtifactService:
             },
             "writing": {
                 "status": "pass"
-                if not audit.get("omitted_targeted_blocks") and content_audit["status"] == "pass"
+                if not audit.get("omitted_targeted_blocks")
+                and content_audit["status"] == "pass"
+                and audit["round_trip"]["status"] == "pass"
                 else "warning",
-                "message": "Word 定位寫入與內容完整性",
+                "message": "Word 定位寫入、DocumentIR round-trip 與內容完整性",
                 "omitted_targeted_blocks": audit.get("omitted_targeted_blocks", 0),
                 "missing_units": content_audit.get("missing_units", 0),
+                "misplaced_units": content_audit.get("misplaced_units", 0),
+                "missing_sections": audit["round_trip"].get("missing_sections", []),
+                "missing_blocks": audit["round_trip"].get("missing_blocks", []),
             },
             "rendering": {
                 "status": "warning" if audit["qa"].get("warnings") else audit["qa"].get("status"),
@@ -450,6 +708,7 @@ class ArtifactService:
                 "warnings": audit["qa"].get("warnings", []),
             },
         }
+        audit["qa_levels"] = classify_qa_findings(audit)
 
         requested_suffix = Path(request.name).suffix.lower()
         if request.format_label == "PDF 文件 (.pdf)":
@@ -468,7 +727,8 @@ class ArtifactService:
                     "message": f"Word 轉 PDF 後有 {pdf_content_audit['missing_units']} 個內容單位需要檢查",
                     "details": pdf_content_audit["missing_preview"],
                 })
-            audit["quality_gate"]["status"] = "warning" if audit.get("warnings") else "pass"
+            if audit["quality_gate"].get("status") != "failed":
+                audit["quality_gate"]["status"] = "warning" if audit.get("warnings") else "pass"
             audit["quality_gate"]["hard_checks"]["pdf_render"] = audit["pdf_qa"].get("status")
             audit["quality_gate"]["recoverable_checks"]["pdf_content"] = pdf_content_audit["status"]
             audit["qa_categories"]["writing"]["pdf_missing_units"] = pdf_content_audit.get("missing_units", 0)
@@ -477,6 +737,7 @@ class ArtifactService:
                 "message": audit["pdf_qa"].get("message", ""),
                 "warnings": audit["pdf_qa"].get("warnings", []),
             }
+            audit["qa_levels"] = classify_qa_findings(audit)
             return data, name, "application/pdf", audit
         name = request.name if requested_suffix == ".docx" else f"{Path(template['name']).stem}_產出.docx"
         return docx_data, name, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", audit
@@ -495,6 +756,47 @@ class ArtifactService:
                 # original template remains untouched and the warning makes
                 # the degraded format explicit to the user.
                 prepared_content = delivery_content(request.content)
+                if self.document_strategy == "嚴格版面":
+                    name = f"{Path(request.name).stem or 'knowledge_output'}_嚴格套版失敗_候選內容.txt"
+                    artifact = {
+                        "name": name,
+                        "data": prepared_content.encode("utf-8-sig", errors="replace"),
+                        "mime": "text/plain",
+                        "warnings": [{
+                            "code": "strict_template_pipeline_failed",
+                            "severity": "blocking",
+                            "message": "嚴格版面模式未通過，未改用可能破壞範本的標準版面",
+                            "details": str(exc),
+                            "candidate_preserved": True,
+                        }],
+                        "quality_gate": {
+                            "status": "failed",
+                            "candidate_preserved": True,
+                            "degraded_from_template": False,
+                        },
+                        "qa_categories": {
+                            "retrieval": {
+                                "status": (self.knowledge_audit or {}).get("status", "not_applicable"),
+                                "message": "知識檢索與來源覆蓋",
+                            },
+                            "generation": {"status": "pass", "message": "已保留生成內容"},
+                            "writing": {
+                                "status": "failed",
+                                "message": "嚴格套版失敗，沒有建立偽裝成正式成果的降級 DOCX/PDF",
+                                "error": str(exc),
+                            },
+                            "rendering": {"status": "not_run", "message": "嚴格套版失敗，未進入渲染"},
+                        },
+                    }
+                    artifact["qa_levels"] = classify_qa_findings(artifact)
+                    if self.workspace is not None:
+                        try:
+                            artifact["saved_to"] = str(save_bytes(
+                                self.workspace, f"outputs/{artifact['name']}", artifact["data"]
+                            ))
+                        except OSError:
+                            pass
+                    return artifact
                 try:
                     data, generated_name, mime = build_artifact(
                         prepared_content,
@@ -642,6 +944,8 @@ class ArtifactService:
                         "warnings": artifact["qa"].get("warnings", []),
                     },
                 }
+        if "qa_levels" not in artifact and "template_audit" not in artifact:
+            artifact["qa_levels"] = classify_qa_findings(artifact)
         if self.workspace is not None:
             try:
                 artifact["saved_to"] = str(save_bytes(

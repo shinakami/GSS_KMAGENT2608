@@ -65,7 +65,7 @@ def test_real_reference_template_pipeline_when_fixture_is_available(monkeypatch)
         expected_sections=[section], template_identity=identity,
     )
     monkeypatch.setattr(
-        ArtifactService, "_qa", staticmethod(lambda _data, _name: {
+        ArtifactService, "_qa", staticmethod(lambda _data, _name, **_kwargs: {
             "status": "rendered", "message": "test", "pages": 1, "warnings": []
         })
     )

@@ -1,4 +1,5 @@
 from io import BytesIO
+import zipfile
 
 from docx import Document
 
@@ -29,3 +30,27 @@ def test_docx_extraction_preserves_heading_and_table_locators():
 def test_short_utf8_cjk_text_is_not_misdetected():
     extracted = extract_text_from_bytes("short.txt", "藥品缺貨預警".encode("utf-8"))
     assert extracted == "藥品缺貨預警"
+
+
+def test_docx_extraction_includes_supplementary_word_stories():
+    document = Document()
+    document.add_paragraph("本文")
+    source = BytesIO()
+    document.save(source)
+    enriched = BytesIO()
+    comments = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:comment w:id="0"><w:p><w:r><w:t>審查者補充內容</w:t></w:r></w:p></w:comment>'
+        '</w:comments>'
+    ).encode("utf-8")
+    with zipfile.ZipFile(BytesIO(source.getvalue()), "r") as archive_in:
+        with zipfile.ZipFile(enriched, "w", zipfile.ZIP_DEFLATED) as archive_out:
+            for item in archive_in.infolist():
+                archive_out.writestr(item, archive_in.read(item.filename))
+            archive_out.writestr("word/comments.xml", comments)
+
+    extracted = extract_text_from_bytes("review.docx", enriched.getvalue())
+
+    assert "本文" in extracted
+    assert "[註解] 審查者補充內容" in extracted

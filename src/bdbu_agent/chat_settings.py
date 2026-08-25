@@ -61,7 +61,7 @@ def normalize_mode_settings(scope: str, value: object, available_models: list[st
     settings["computer_use_max_steps"] = max(1, min(30, int(settings["computer_use_max_steps"])))
     settings["top_k"] = max(3, min(30, int(settings["top_k"])))
     settings["knowledge_rerank_enabled"] = bool(settings.get("knowledge_rerank_enabled", False))
-    if settings["document_strategy"] not in {"完整內容優先", "版面優先", "摘要優先"}:
+    if settings["document_strategy"] not in {"完整內容優先", "版面優先", "摘要優先", "嚴格版面"}:
         settings["document_strategy"] = "完整內容優先"
     if settings["response_speed"] not in {"快速", "平衡", "完整"}:
         settings["response_speed"] = "平衡"

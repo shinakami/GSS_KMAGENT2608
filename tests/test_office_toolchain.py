@@ -15,6 +15,7 @@ from src.bdbu_agent.office_toolchain import (
     apply_generated_content_to_docx,
     apply_template,
     audit_docx_template_fidelity,
+    audit_docx_fonts,
     convert_docx_to_pdf,
     extract_docx_section_map,
     extract_docx_template_schema,
@@ -323,6 +324,80 @@ def test_docx_to_pdf_conversion_uses_office_layout_engine():
     assert audit["engine"] == "libreoffice"
     assert "ReportLab" not in str(reader.metadata.producer or "")
     assert "Template-preserving PDF" in (reader.pages[0].extract_text() or "")
+
+
+def test_duplicate_heading_titles_compile_to_distinct_permanent_section_ids():
+    source = Document()
+    source.add_heading("需求說明", level=1)
+    source.add_paragraph("第一個定位")
+    source.add_heading("需求說明", level=1)
+    source.add_paragraph("第二個定位")
+    stream = BytesIO()
+    source.save(stream)
+
+    section_map = extract_docx_section_map(stream.getvalue())
+    matching = [item for item in section_map if item["base_section_id"] == "需求說明"]
+
+    assert len(matching) == 2
+    assert len({item["section_id"] for item in matching}) == 2
+    assert all(item["collision_resolved"] for item in matching)
+    assert all(item["permanent_id"].startswith("S") for item in matching)
+
+
+def test_word_writer_preserves_mixed_run_formatting_during_replacement():
+    source = Document()
+    source.add_heading("Format", level=1)
+    paragraph = source.add_paragraph()
+    first = paragraph.add_run("AAAA")
+    first.bold = True
+    first.font.name = "Arial"
+    second = paragraph.add_run("BBBB")
+    second.italic = True
+    second.font.name = "Times New Roman"
+    stream = BytesIO()
+    source.save(stream)
+
+    output, _audit = apply_generated_content_to_docx(
+        stream.getvalue(), "[[SECTION:format]]\n混合格式 replacement text"
+    )
+    rendered = Document(BytesIO(output)).paragraphs[1]
+
+    assert rendered.text == "混合格式 replacement text"
+    assert rendered.runs[0].text and rendered.runs[0].bold is True
+    assert rendered.runs[0].font.name == "Arial"
+    assert rendered.runs[1].text and rendered.runs[1].italic is True
+    assert rendered.runs[1].font.name == "Times New Roman"
+
+
+def test_docx_font_audit_reports_explicit_fonts():
+    source = Document()
+    run = source.add_paragraph().add_run("font audit")
+    run.font.name = "Arial"
+    stream = BytesIO()
+    source.save(stream)
+
+    audit = audit_docx_fonts(stream.getvalue())
+
+    assert "Arial" in audit["requested_fonts"]
+    assert audit["status"] in {"pass", "warning", "not_available"}
+
+
+def test_strict_layout_reports_overflow_without_inserting_or_condensing_paragraphs():
+    source = Document()
+    source.add_heading("Strict", level=1)
+    source.add_paragraph("single slot")
+    stream = BytesIO()
+    source.save(stream)
+
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        "[[SECTION:strict]]\nfirst\nsecond\nthird",
+        document_strategy="嚴格版面",
+    )
+
+    assert [item.text for item in Document(BytesIO(output)).paragraphs] == ["Strict", "first"]
+    assert audit["inserted_paragraphs"] == 0
+    assert audit["omitted_targeted_blocks"] == 2
 
 
 def test_semantic_table_mapping_writes_each_field_to_its_column_and_expands_rows():
