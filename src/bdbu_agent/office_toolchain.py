@@ -721,6 +721,17 @@ def _table_schema(table: ET._Element, section_id: str, table_index: int) -> dict
             }
             for index, header in enumerate(headers)
         ]
+    if is_decorative:
+        required = False
+    elif is_form:
+        required = any(
+            int(field.get("row", 0)) < len(rows)
+            and int(field.get("column", 0)) < len(rows[int(field.get("row", 0))])
+            and not _xml_text(rows[int(field.get("row", 0))][int(field.get("column", 0))])
+            for field in fields
+        )
+    else:
+        required = len(rows) <= 1 or any(not _xml_text(cell) for row in rows[1:] for cell in row)
     return {
         "table_id": stable,
         "section_id": section_id,
@@ -728,6 +739,7 @@ def _table_schema(table: ET._Element, section_id: str, table_index: int) -> dict
         "headers": headers,
         "fields": fields,
         "layout": "decorative" if is_decorative else ("form" if is_form else "records"),
+        "required": required,
         "rows": max(0, len(rows) - 1),
         "permanent_id": "T" + hashlib.sha256(stable.encode()).hexdigest()[:12].upper(),
     }
@@ -745,7 +757,21 @@ def extract_docx_template_schema(data: bytes) -> dict:
     current_section = "document"
     table_index = 0
     if body is not None:
+        ordered_elements: list[ET._Element] = []
         for child in body:
+            if child.tag == f"{{{WORD_NS}}}sdt":
+                ordered_elements.extend(
+                    item for item in child.iter()
+                    if item.tag in {f"{{{WORD_NS}}}p", f"{{{WORD_NS}}}tbl"}
+                    and not any(
+                        ancestor.tag in {f"{{{WORD_NS}}}p", f"{{{WORD_NS}}}tbl"}
+                        for ancestor in item.iterancestors()
+                        if ancestor is not child
+                    )
+                )
+            else:
+                ordered_elements.append(child)
+        for child in ordered_elements:
             if child.tag == f"{{{WORD_NS}}}p":
                 text = _xml_text(child)
                 style = child.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}pStyle")
@@ -831,7 +857,7 @@ def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
 
 
 def _ensure_template_ids(root: ET._Element, schema: dict) -> dict:
-    """Embed Word-native persistent table captions and paragraph IDs in the output copy."""
+    """Embed Word-native persistent section controls, table captions and paragraph IDs."""
     changed = 0
     body = root.find(f"{{{WORD_NS}}}body")
     if body is None:
@@ -842,14 +868,36 @@ def _ensure_template_ids(root: ET._Element, schema: dict) -> dict:
     }
     for section in schema.get("sections", []):
         paragraph = paragraphs_by_path.get(section.get("xml_path", ""))
-        if paragraph is None or paragraph.get(f"{{{WORD_2010_NS}}}paraId"):
+        if paragraph is None:
             continue
         permanent_id = str(section.get("permanent_id", ""))
-        paragraph.set(
-            f"{{{WORD_2010_NS}}}paraId",
-            (permanent_id[-8:] if permanent_id else uuid.uuid4().hex[:8]).upper(),
+        desired_para_id = (permanent_id[-8:] if permanent_id else uuid.uuid4().hex[:8]).upper()
+        if paragraph.get(f"{{{WORD_2010_NS}}}paraId") != desired_para_id:
+            paragraph.set(f"{{{WORD_2010_NS}}}paraId", desired_para_id)
+            changed += 1
+        normalized_section = _normalize_slot_id(section["section_id"])
+        if len(normalized_section) > 30:
+            normalized_section = normalized_section[:20] + hashlib.sha256(
+                normalized_section.encode("utf-8")
+            ).hexdigest()[:8]
+        bookmark_name = f"BDBU_S_{normalized_section}"
+        existing_bookmark = next(
+            (
+                item for item in paragraph.findall(f".//{{{WORD_NS}}}bookmarkStart")
+                if item.get(f"{{{WORD_NS}}}name", "").startswith("BDBU_S_")
+            ),
+            None,
         )
-        changed += 1
+        if existing_bookmark is None:
+            numeric_id = str(int(hashlib.sha256(bookmark_name.encode()).hexdigest()[:7], 16))
+            start = ET.Element(f"{{{WORD_NS}}}bookmarkStart")
+            start.set(f"{{{WORD_NS}}}id", numeric_id)
+            start.set(f"{{{WORD_NS}}}name", bookmark_name)
+            end = ET.Element(f"{{{WORD_NS}}}bookmarkEnd")
+            end.set(f"{{{WORD_NS}}}id", numeric_id)
+            paragraph.insert(0, start)
+            paragraph.append(end)
+            changed += 1
     tables = body.findall(f"{{{WORD_NS}}}tbl")
     for table, table_schema in zip(tables, schema.get("tables", [])):
         properties = table.find(f"{{{WORD_NS}}}tblPr")
@@ -871,7 +919,7 @@ def _ensure_template_ids(root: ET._Element, schema: dict) -> dict:
             if cell is None:
                 continue
             paragraph = cell.find(f"{{{WORD_NS}}}p")
-            if paragraph is not None and not paragraph.get(f"{{{WORD_2010_NS}}}paraId"):
+            if paragraph is not None and paragraph.get(f"{{{WORD_2010_NS}}}paraId") != field["permanent_id"][-8:]:
                 paragraph.set(f"{{{WORD_2010_NS}}}paraId", field["permanent_id"][-8:])
                 changed += 1
     return {
@@ -957,12 +1005,17 @@ def _paragraph_stable_locator(paragraph: ET._Element, text: str, is_heading: boo
             alias = current.find(f"{{{WORD_NS}}}sdtPr/{{{WORD_NS}}}alias")
             marker = tag if tag is not None else alias
             if marker is not None and marker.get(f"{{{WORD_NS}}}val"):
-                return _normalize_slot_id(marker.get(f"{{{WORD_NS}}}val")), "content_control"
+                value = marker.get(f"{{{WORD_NS}}}val", "")
+                if value.startswith("BDBU_SECTION:"):
+                    return value.removeprefix("BDBU_SECTION:"), "content_control"
+                return _normalize_slot_id(value), "content_control"
         current = current.getparent()
     bookmark = paragraph.find(f".//{{{WORD_NS}}}bookmarkStart")
     if bookmark is not None:
         name = bookmark.get(f"{{{WORD_NS}}}name", "")
         if name and not name.startswith("_"):
+            if name.startswith("BDBU_S_"):
+                return name.removeprefix("BDBU_S_"), "bookmark"
             return _normalize_slot_id(name), "bookmark"
     return (_normalize_slot_id(text), "heading") if is_heading else ("", "")
 
@@ -1135,7 +1188,59 @@ def _remove_instruction_blue(run: ET._Element | None) -> None:
         run_properties.remove(color)
 
 
-def _new_word_paragraph_like(prototype: ET._Element, value: str) -> ET._Element:
+def _direct_font_points(paragraph: ET._Element) -> float:
+    values: list[float] = []
+    for size in paragraph.findall(f".//{{{WORD_NS}}}rPr/{{{WORD_NS}}}sz"):
+        try:
+            values.append(int(size.get(f"{{{WORD_NS}}}val", "0")) / 2)
+        except ValueError:
+            continue
+    return max(values or [0.0])
+
+
+def _body_prototype_is_safe(paragraph: ET._Element) -> bool:
+    text = _xml_text(paragraph)
+    properties = paragraph.find(f"{{{WORD_NS}}}pPr")
+    alignment = None if properties is None else properties.find(f"{{{WORD_NS}}}jc")
+    alignment_value = "" if alignment is None else alignment.get(f"{{{WORD_NS}}}val", "")
+    return (
+        _direct_font_points(paragraph) <= 14
+        and not (len(text) >= 40 and alignment_value in {"center", "right"})
+        and "內容產製未完成" not in text
+    )
+
+
+def _sanitize_cloned_paragraph_properties(properties: ET._Element, kind: str) -> None:
+    for section_properties in properties.findall(f"{{{WORD_NS}}}sectPr"):
+        properties.remove(section_properties)
+    if kind != "body":
+        return
+    for tag in ("jc", "pageBreakBefore", "keepNext", "keepLines"):
+        element = properties.find(f"{{{WORD_NS}}}{tag}")
+        if element is not None:
+            if tag != "jc" or element.get(f"{{{WORD_NS}}}val", "") in {"center", "right"}:
+                properties.remove(element)
+
+
+def _sanitize_cloned_run_properties(properties: ET._Element, kind: str) -> None:
+    if kind != "body":
+        return
+    for tag in ("b", "bCs", "i", "iCs", "caps", "smallCaps", "vertAlign"):
+        element = properties.find(f"{{{WORD_NS}}}{tag}")
+        if element is not None:
+            properties.remove(element)
+    for tag in ("sz", "szCs"):
+        element = properties.find(f"{{{WORD_NS}}}{tag}")
+        if element is None:
+            continue
+        try:
+            if int(element.get(f"{{{WORD_NS}}}val", "0")) > 28:
+                properties.remove(element)
+        except ValueError:
+            properties.remove(element)
+
+
+def _new_word_paragraph_like(prototype: ET._Element, value: str, *, kind: str = "body") -> ET._Element:
     """Create a text-only paragraph while preserving the template's local style.
 
     Drawings, fields, bookmarks and section breaks are deliberately not cloned.
@@ -1145,15 +1250,16 @@ def _new_word_paragraph_like(prototype: ET._Element, value: str) -> ET._Element:
     paragraph_properties = prototype.find(f"{{{WORD_NS}}}pPr")
     if paragraph_properties is not None:
         copied_properties = deepcopy(paragraph_properties)
-        for section_properties in copied_properties.findall(f"{{{WORD_NS}}}sectPr"):
-            copied_properties.remove(section_properties)
+        _sanitize_cloned_paragraph_properties(copied_properties, kind)
         paragraph.append(copied_properties)
     run = ET.SubElement(paragraph, f"{{{WORD_NS}}}r")
     prototype_run = next(iter(prototype.iter(f"{{{WORD_NS}}}r")), None)
     if prototype_run is not None:
         run_properties = prototype_run.find(f"{{{WORD_NS}}}rPr")
         if run_properties is not None:
-            run.append(deepcopy(run_properties))
+            copied_run_properties = deepcopy(run_properties)
+            _sanitize_cloned_run_properties(copied_run_properties, kind)
+            run.append(copied_run_properties)
     _remove_instruction_blue(run)
     text_node = ET.SubElement(run, f"{{{WORD_NS}}}t")
     text_node.text = value
@@ -1241,6 +1347,76 @@ def _resolve_table_schema(requested_id: str, schemas: list[dict]) -> dict | None
     return section_matches[0] if len(section_matches) == 1 else None
 
 
+def _table_content_signature(table: ET._Element) -> str:
+    values = [normalize_document_text(_xml_text(cell)) for row in _table_rows(table) for cell in row]
+    return hashlib.sha256("\0".join(values).encode("utf-8")).hexdigest()
+
+
+def _usable_page_width(root: ET._Element) -> int:
+    section = next(reversed(root.findall(f".//{{{WORD_NS}}}sectPr")), None)
+    if section is None:
+        return 9360
+    size = section.find(f"{{{WORD_NS}}}pgSz")
+    margins = section.find(f"{{{WORD_NS}}}pgMar")
+    try:
+        width = int(size.get(f"{{{WORD_NS}}}w", "12240")) if size is not None else 12240
+        left = int(margins.get(f"{{{WORD_NS}}}left", "1440")) if margins is not None else 1440
+        right = int(margins.get(f"{{{WORD_NS}}}right", "1440")) if margins is not None else 1440
+        return max(1440, width - left - right)
+    except ValueError:
+        return 9360
+
+
+def _normalize_table_geometry(table: ET._Element, usable_width: int) -> dict:
+    grid_columns = table.findall(f"{{{WORD_NS}}}tblGrid/{{{WORD_NS}}}gridCol")
+    widths: list[int] = []
+    for column in grid_columns:
+        try:
+            widths.append(int(column.get(f"{{{WORD_NS}}}w", "0")))
+        except ValueError:
+            widths.append(0)
+    total = sum(widths)
+    if not widths or total <= usable_width or total <= 0:
+        return {"changed": False, "before_width": total, "after_width": total, "usable_width": usable_width}
+    scaled = [max(240, round(value * usable_width / total)) for value in widths]
+    scaled[-1] += usable_width - sum(scaled)
+    for column, value in zip(grid_columns, scaled):
+        column.set(f"{{{WORD_NS}}}w", str(value))
+    for row in _table_rows(table):
+        column_index = 0
+        for cell in row:
+            grid_span = cell.find(f"{{{WORD_NS}}}tcPr/{{{WORD_NS}}}gridSpan")
+            try:
+                span = max(1, int(grid_span.get(f"{{{WORD_NS}}}val", "1"))) if grid_span is not None else 1
+            except ValueError:
+                span = 1
+            cell_width = sum(scaled[column_index:column_index + span])
+            properties = cell.find(f"{{{WORD_NS}}}tcPr")
+            if properties is None:
+                properties = ET.Element(f"{{{WORD_NS}}}tcPr")
+                cell.insert(0, properties)
+            width = properties.find(f"{{{WORD_NS}}}tcW")
+            if width is None:
+                width = ET.SubElement(properties, f"{{{WORD_NS}}}tcW")
+            width.set(f"{{{WORD_NS}}}type", "dxa")
+            width.set(f"{{{WORD_NS}}}w", str(cell_width))
+            column_index += span
+    properties = table.find(f"{{{WORD_NS}}}tblPr")
+    if properties is None:
+        properties = ET.Element(f"{{{WORD_NS}}}tblPr")
+        table.insert(0, properties)
+    table_width = properties.find(f"{{{WORD_NS}}}tblW")
+    if table_width is None:
+        table_width = ET.SubElement(properties, f"{{{WORD_NS}}}tblW")
+    table_width.set(f"{{{WORD_NS}}}type", "dxa")
+    table_width.set(f"{{{WORD_NS}}}w", str(usable_width))
+    layout = properties.find(f"{{{WORD_NS}}}tblLayout")
+    if layout is None:
+        layout = ET.SubElement(properties, f"{{{WORD_NS}}}tblLayout")
+    layout.set(f"{{{WORD_NS}}}type", "fixed")
+    return {"changed": True, "before_width": total, "after_width": usable_width, "usable_width": usable_width}
+
+
 def _apply_generated_tables(
     root: ET._Element,
     schema: dict,
@@ -1256,17 +1432,30 @@ def _apply_generated_tables(
         "written_rows": 0, "inserted_rows": 0, "written_cells": 0,
         "inserted_tables": 0,
         "unmatched_tables": [], "unmatched_fields": [], "strategy_omitted_rows": 0,
+        "blank_requested_tables": [], "unchanged_requested_tables": [],
+        "changed_tables": [], "written_nonempty_cells": 0, "geometry": [],
     }
+    usable_width = _usable_page_width(root)
     for generated in generated_tables:
-        target = _resolve_table_schema(generated.get("table_id", ""), schemas)
+        requested_table_id = generated.get("table_id", "")
+        target = _resolve_table_schema(requested_table_id, schemas)
         if target is None:
-            audit["unmatched_tables"].append(generated.get("table_id", ""))
+            audit["unmatched_tables"].append(requested_table_id)
+            continue
+        incoming_rows_all = list(generated.get("rows", []))
+        if not any(
+            normalize_document_text(value)
+            for incoming in incoming_rows_all
+            for value in incoming.values()
+        ):
+            audit["blank_requested_tables"].append(target["table_id"])
             continue
         table_index = schemas.index(target)
         if table_index >= len(elements):
             audit["unmatched_tables"].append(generated.get("table_id", ""))
             continue
         table = elements[table_index]
+        before_signature = _table_content_signature(table)
         row_elements = table.findall(f"{{{WORD_NS}}}tr")
         rows = _table_rows(table)
         if not rows:
@@ -1306,6 +1495,9 @@ def _apply_generated_tables(
                 current_rows = _table_rows(current_table)
                 wrote_row = False
                 for incoming_field, value in incoming.items():
+                    cleaned_value = _plain_word_text(value)
+                    if not cleaned_value:
+                        continue
                     normalized = _normalize_slot_id(incoming_field)
                     semantic = _semantic_field_id(incoming_field)
                     field = field_targets.get(semantic) or normalized_targets.get(normalized) or title_targets.get(normalized)
@@ -1317,13 +1509,18 @@ def _apply_generated_tables(
                     if row_index >= len(current_rows) or column >= len(current_rows[row_index]):
                         audit["unmatched_fields"].append({"table_id": target["table_id"], "field": incoming_field})
                         continue
-                    audit["written_cells"] += _set_cell_text(
-                        current_rows[row_index][column], _plain_word_text(value)
-                    )
+                    audit["written_cells"] += _set_cell_text(current_rows[row_index][column], cleaned_value)
+                    audit["written_nonempty_cells"] += 1
                     wrote_row = True
                 if wrote_row:
                     audit["written_rows"] += 1
             audit["matched_tables"] += 1
+            after_signature = _table_content_signature(table)
+            if after_signature == before_signature:
+                audit["unchanged_requested_tables"].append(target["table_id"])
+            else:
+                audit["changed_tables"].append(target["table_id"])
+            audit["geometry"].append({"table_id": target["table_id"], **_normalize_table_geometry(table, usable_width)})
             continue
         field_columns = {item["field_id"]: item["column"] for item in fields}
         normalized_field_columns = {
@@ -1353,17 +1550,30 @@ def _apply_generated_tables(
             cells = data_rows[row_index]
             wrote_row = False
             for incoming_field, value in incoming.items():
+                cleaned_value = _plain_word_text(value)
+                if not cleaned_value:
+                    continue
                 normalized = _normalize_slot_id(incoming_field)
                 semantic = _semantic_field_id(incoming_field)
                 column = field_columns.get(semantic, normalized_field_columns.get(normalized, title_columns.get(normalized)))
                 if column is None or column >= len(cells):
                     audit["unmatched_fields"].append({"table_id": target["table_id"], "field": incoming_field})
                     continue
-                audit["written_cells"] += _set_cell_text(cells[column], _plain_word_text(value))
+                audit["written_cells"] += _set_cell_text(cells[column], cleaned_value)
+                audit["written_nonempty_cells"] += 1
                 wrote_row = True
             if wrote_row:
                 audit["written_rows"] += 1
         audit["matched_tables"] += 1
+        after_signature = _table_content_signature(table)
+        if after_signature == before_signature:
+            audit["unchanged_requested_tables"].append(target["table_id"])
+        else:
+            audit["changed_tables"].append(target["table_id"])
+        audit["geometry"].append({"table_id": target["table_id"], **_normalize_table_geometry(table, usable_width)})
+    audit["required_failures"] = sorted(set(
+        audit["unmatched_tables"] + audit["blank_requested_tables"] + audit["unchanged_requested_tables"]
+    ))
     return audit
 
 
@@ -1491,6 +1701,12 @@ def apply_generated_content_to_docx(
 
         def nearest_prototype(anchor: ET._Element, kind: str) -> ET._Element:
             candidates = [slot for slot in paragraph_slots if slot["kind"] == kind]
+            if kind == "body":
+                safe_candidates = [
+                    slot for slot in candidates if _body_prototype_is_safe(slot["paragraph"])
+                ]
+                if safe_candidates:
+                    candidates = safe_candidates
             if not candidates and kind == "body":
                 candidates = [slot for slot in paragraph_slots if slot["kind"] == "heading"]
             if not candidates:
@@ -1513,7 +1729,7 @@ def apply_generated_content_to_docx(
             nonlocal matched_stable_slots
             current_anchor = anchor
             for index, value in values:
-                inserted = _new_word_paragraph_like(prototype, value)
+                inserted = _new_word_paragraph_like(prototype, value, kind=kind)
                 current_anchor.addnext(inserted)
                 current_anchor = inserted
                 consumed.add(index)
@@ -1588,7 +1804,7 @@ def apply_generated_content_to_docx(
             current_anchor = paragraph_slots[-1]["paragraph"]
             for index, item in unmatched:
                 prototype = nearest_prototype(current_anchor, item["kind"])
-                inserted = _new_word_paragraph_like(prototype, item["text"])
+                inserted = _new_word_paragraph_like(prototype, item["text"], kind=item["kind"])
                 current_anchor.addnext(inserted)
                 current_anchor = inserted
                 consumed.add(index)
@@ -1604,6 +1820,8 @@ def apply_generated_content_to_docx(
         )
         omitted_targeted_blocks += len(table_audit.get("unmatched_tables", []))
         omitted_targeted_blocks += len(table_audit.get("unmatched_fields", []))
+        omitted_targeted_blocks += len(table_audit.get("blank_requested_tables", []))
+        omitted_targeted_blocks += len(table_audit.get("unchanged_requested_tables", []))
 
         section_mapping = []
         for section_id in dict.fromkeys(
@@ -1629,6 +1847,7 @@ def apply_generated_content_to_docx(
                 continue
             changed_nodes += _set_word_text(slot["nodes"], assignments[id(slot)])
         changed_nodes += sum(inserted_by_kind.values())
+        changed_nodes += int(table_audit.get("written_cells", 0))
 
         replacement_payload = ET.tostring(root, encoding="utf-8", xml_declaration=True)
         for item in zin.infolist():
@@ -1872,6 +2091,113 @@ def audit_docx_fonts(data: bytes) -> dict:
         "requested_fonts": sorted(requested),
         "missing_fonts": missing,
         "message": "所有明確指定字型均可用" if not missing else "部分 DOCX 字型在本機不存在",
+    }
+
+
+def audit_docx_layout(data: bytes, *, reference_data: bytes | None = None) -> dict:
+    """Detect newly introduced structural outliers that commonly produce Word reflow."""
+    with zipfile.ZipFile(BytesIO(data), "r") as archive:
+        root = ET.fromstring(archive.read("word/document.xml"))
+        style_names = _docx_style_names(archive)
+    usable_width = _usable_page_width(root)
+    oversized_body: list[dict] = []
+    centered_long_text: list[dict] = []
+    for index, paragraph in enumerate(root.iter(f"{{{WORD_NS}}}p"), 1):
+        if any(ancestor.tag == f"{{{WORD_NS}}}tbl" for ancestor in paragraph.iterancestors()):
+            continue
+        text = _xml_text(paragraph)
+        if not text:
+            continue
+        style = paragraph.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}pStyle")
+        style_id = "" if style is None else style.get(f"{{{WORD_NS}}}val", "")
+        if _is_heading_style(style_id, style_names):
+            continue
+        points = _direct_font_points(paragraph)
+        if len(text) >= 40 and points > 16:
+            oversized_body.append({"paragraph": index, "font_points": points, "preview": text[:80]})
+        alignment = paragraph.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}jc")
+        if (
+            len(text) >= 80
+            and alignment is not None
+            and alignment.get(f"{{{WORD_NS}}}val", "") in {"center", "right"}
+        ):
+            centered_long_text.append({"paragraph": index, "preview": text[:80]})
+    overwide_tables: list[dict] = []
+    for index, table in enumerate(root.iter(f"{{{WORD_NS}}}tbl"), 1):
+        width = sum(
+            int(column.get(f"{{{WORD_NS}}}w", "0"))
+            for column in table.findall(f"{{{WORD_NS}}}tblGrid/{{{WORD_NS}}}gridCol")
+            if column.get(f"{{{WORD_NS}}}w", "0").isdigit()
+        )
+        if width > usable_width + 20:
+            overwide_tables.append({"table": index, "width": width, "usable_width": usable_width})
+    joined_text = "\n".join(_xml_text(paragraph) for paragraph in root.iter(f"{{{WORD_NS}}}p"))
+    leaked_knowledge_ids = sorted(set(re.findall(r"K[0-9A-F]{12}", joined_text, re.IGNORECASE)))
+    baseline = audit_docx_layout(reference_data) if reference_data is not None else None
+    new_counts = {
+        "oversized_body_paragraphs": max(
+            0, len(oversized_body) - len((baseline or {}).get("oversized_body_paragraphs", []))
+        ),
+        "centered_long_paragraphs": max(
+            0, len(centered_long_text) - len((baseline or {}).get("centered_long_paragraphs", []))
+        ),
+        "overwide_tables": max(0, len(overwide_tables) - len((baseline or {}).get("overwide_tables", []))),
+        "leaked_knowledge_ids": len([
+            value for value in leaked_knowledge_ids
+            if value not in (baseline or {}).get("leaked_knowledge_ids", [])
+        ]),
+    }
+    blocking = any(new_counts.values())
+    return {
+        "status": "failed" if blocking else "pass",
+        "severity": "blocking" if blocking else "none",
+        "oversized_body_paragraphs": oversized_body,
+        "centered_long_paragraphs": centered_long_text,
+        "overwide_tables": overwide_tables,
+        "leaked_knowledge_ids": leaked_knowledge_ids,
+        "usable_width": usable_width,
+        "new_outlier_counts": new_counts,
+        "baseline_counts": None if baseline is None else {
+            "oversized_body_paragraphs": len(baseline.get("oversized_body_paragraphs", [])),
+            "centered_long_paragraphs": len(baseline.get("centered_long_paragraphs", [])),
+            "overwide_tables": len(baseline.get("overwide_tables", [])),
+            "leaked_knowledge_ids": len(baseline.get("leaked_knowledge_ids", [])),
+        },
+    }
+
+
+def audit_docx_permanent_anchors(data: bytes, expected_schema: dict) -> dict:
+    """Verify that section and table locators survive the write round trip."""
+    with zipfile.ZipFile(BytesIO(data), "r") as archive:
+        root = ET.fromstring(archive.read("word/document.xml"))
+    section_markers = {
+        marker.get(f"{{{WORD_NS}}}name", "").removeprefix("BDBU_S_")
+        for marker in root.findall(f".//{{{WORD_NS}}}bookmarkStart")
+        if marker.get(f"{{{WORD_NS}}}name", "").startswith("BDBU_S_")
+    }
+    table_markers = {
+        _table_caption_id(table) for table in root.iter(f"{{{WORD_NS}}}tbl") if _table_caption_id(table)
+    }
+    expected_section_markers = {}
+    for item in expected_schema.get("sections", []):
+        marker = _normalize_slot_id(item["section_id"])
+        if len(marker) > 30:
+            marker = marker[:20] + hashlib.sha256(marker.encode("utf-8")).hexdigest()[:8]
+        expected_section_markers[item["section_id"]] = marker
+    missing_sections = [
+        section_id for section_id, marker in expected_section_markers.items() if marker not in section_markers
+    ]
+    missing_tables = [
+        item["table_id"] for item in expected_schema.get("tables", [])
+        if _normalize_slot_id(item["table_id"]) not in {_normalize_slot_id(value) for value in table_markers}
+    ]
+    return {
+        "status": "failed" if missing_sections or missing_tables else "pass",
+        "severity": "blocking" if missing_sections or missing_tables else "none",
+        "missing_sections": missing_sections,
+        "missing_tables": missing_tables,
+        "section_anchors": len(section_markers),
+        "table_anchors": len(table_markers),
     }
 
 

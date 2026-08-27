@@ -74,31 +74,21 @@ st.markdown("<style>.block-container{max-width:1100px;padding-top:1.5rem}[data-t
 
 def render_artifact_download(artifact: dict, key: str) -> None:
     """Avoid reading persisted artifact bytes until the user asks for them."""
-    cache_key = f"prepared_artifact_{key}"
-    data = artifact.get("data")
-    if not isinstance(data, bytes):
-        data = st.session_state.get(cache_key)
-    if not isinstance(data, bytes):
-        if st.button(f"準備下載 {artifact['name']}", key=f"prepare_{key}"):
-            try:
-                st.session_state[cache_key] = load_artifact_bytes(CONVERSATION_DIR, artifact)
-                st.rerun()
-            except (OSError, ValueError) as exc:
-                st.error(f"無法讀取產物：{exc}")
-        return
-    st.download_button(
-        f"⬇️ 下載 {artifact['name']}", data=data, file_name=artifact["name"],
-        mime=artifact.get("mime", "application/octet-stream"), key=f"download_{key}",
-    )
     audit = artifact.get("template_audit") or artifact
     warnings = audit.get("warnings") or []
     completeness = audit.get("pdf_delivery_completeness") or audit.get("delivery_completeness")
     qa_categories = audit.get("qa_categories") or artifact.get("qa_categories")
     qa_levels = audit.get("qa_levels") or artifact.get("qa_levels")
+    formal_binary = Path(artifact.get("name", "")).suffix.lower() in {".docx", ".pdf"}
+    blocked = formal_binary and bool(
+        (qa_levels or {}).get("status") == "blocked"
+        or (qa_levels or {}).get("candidate_downloadable") is False
+        or (audit.get("quality_gate") or {}).get("status") == "failed"
+    )
     if completeness and completeness.get("status") != "pass":
-        st.warning(
-            f"內容 QA 需要檢查：{completeness.get('missing_units', 0)} 個內容單位；"
-            "候選文件已保留，可先下載檢視。"
+        st.error(
+            f"內容 QA 未通過：{completeness.get('missing_units', 0)} 個內容單位未完成或位置錯誤；"
+            "已保留任務檢查點，請修復或續跑後再產製。"
         )
     if warnings:
         with st.expander(f"⚠️ 文件產製警告（{len(warnings)}）"):
@@ -115,6 +105,25 @@ def render_artifact_download(artifact: dict, key: str) -> None:
             st.warning("文件 QA：" + label)
         else:
             st.success("文件 QA：通過")
+    if blocked:
+        st.error("正式 DOCX/PDF 已阻斷下載；系統不會交付缺章、空表、錯位或跑版的候選檔。")
+    else:
+        cache_key = f"prepared_artifact_{key}"
+        data = artifact.get("data")
+        if not isinstance(data, bytes):
+            data = st.session_state.get(cache_key)
+        if not isinstance(data, bytes):
+            if st.button(f"準備下載 {artifact['name']}", key=f"prepare_{key}"):
+                try:
+                    st.session_state[cache_key] = load_artifact_bytes(CONVERSATION_DIR, artifact)
+                    st.rerun()
+                except (OSError, ValueError) as exc:
+                    st.error(f"無法讀取產物：{exc}")
+        else:
+            st.download_button(
+                f"⬇️ 下載 {artifact['name']}", data=data, file_name=artifact["name"],
+                mime=artifact.get("mime", "application/octet-stream"), key=f"download_{key}",
+            )
     if qa_categories:
         labels = {
             "retrieval": "知識檢索 QA",

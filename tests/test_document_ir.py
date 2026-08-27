@@ -55,3 +55,35 @@ def test_shared_normalizer_preserves_windows_paths_and_empty_citation_columns_ar
     assert "資料類別" in units
     assert "藥品資料" in units
     assert "參考來源" not in units
+
+
+def test_document_ir_blocks_checkpoint_placeholders_and_missing_required_tables():
+    ir = parse_document_ir(
+        "[[SECTION:design]]\n本章內容產製未完成；已保留其他成功章節，可從本章檢查點重試。",
+        expected_sections=[{"section_id": "design", "title": "系統設計"}],
+    )
+
+    audit = validate_document_ir(
+        ir,
+        expected_section_ids=["design"],
+        required_table_ids=["design_table"],
+    )
+
+    assert audit["status"] == "failed"
+    assert audit["severity"] == "blocking"
+    assert audit["missing_sections"] == ["design"]
+    assert audit["incomplete_sections"][0]["section_id"] == "design"
+    assert audit["missing_required_tables"] == ["design_table"]
+
+
+def test_document_ir_treats_all_blank_rows_as_empty_table():
+    ir = parse_document_ir(
+        "[[SECTION:req]]\n[[TABLE:req_table]]\n代碼 | 說明\n--- | ---\n | \n[[END_TABLE]]",
+        expected_sections=["req"],
+        allowed_tables=[{"table_id": "req_table", "section_id": "req"}],
+    )
+
+    audit = validate_document_ir(ir, required_table_ids=["req_table"])
+
+    assert audit["status"] == "failed"
+    assert audit["empty_tables"] == [{"section_id": "req", "table_id": "req_table"}]

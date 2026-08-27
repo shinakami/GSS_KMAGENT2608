@@ -4,7 +4,8 @@ from zipfile import ZipFile
 
 import pytest
 from docx import Document
-from docx.shared import RGBColor
+from docx.shared import RGBColor, Inches, Pt
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from PIL import Image
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -16,6 +17,8 @@ from src.bdbu_agent.office_toolchain import (
     apply_template,
     audit_docx_template_fidelity,
     audit_docx_fonts,
+    audit_docx_layout,
+    audit_docx_permanent_anchors,
     convert_docx_to_pdf,
     extract_docx_section_map,
     extract_docx_template_schema,
@@ -304,6 +307,75 @@ def test_word_fill_expands_overflow_with_cloned_template_paragraphs():
     assert audit["overflow_blocks"] == 2
     assert audit["inserted_paragraphs"] == 2
     assert audit["omitted_targeted_blocks"] == 0
+
+
+def test_overflow_body_does_not_clone_large_centered_display_formatting():
+    document = Document()
+    document.add_heading("Overview", level=1)
+    display = document.add_paragraph("short display slot")
+    display.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    display.runs[0].font.size = Pt(28)
+    display.runs[0].bold = True
+    source = BytesIO()
+    document.save(source)
+
+    output, _audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        "[[SECTION:overview]]\n第一段正文\n" + "這是必須維持正常正文格式的長段落。" * 8,
+    )
+    result = Document(BytesIO(output))
+    inserted = result.paragraphs[-1]
+
+    assert inserted.alignment not in {WD_ALIGN_PARAGRAPH.CENTER, WD_ALIGN_PARAGRAPH.RIGHT}
+    assert inserted.runs[0].bold is not True
+    assert inserted.runs[0].font.size is None or inserted.runs[0].font.size.pt <= 14
+    assert audit_docx_layout(output)["status"] == "pass"
+
+
+def test_blank_generated_table_is_not_counted_as_successful_write():
+    document = Document()
+    document.add_heading("需求", level=1)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "需求編號"
+    table.cell(0, 1).text = "需求說明"
+    source = BytesIO()
+    document.save(source)
+    contract = extract_docx_template_schema(source.getvalue())["tables"][0]
+
+    _output, audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n需求編號 | 需求說明\n--- | ---\n | \n[[END_TABLE]]",
+    )
+
+    mapping = audit["table_mapping"]
+    assert mapping["written_nonempty_cells"] == 0
+    assert mapping["blank_requested_tables"] == [contract["table_id"]]
+    assert mapping["required_failures"] == [contract["table_id"]]
+
+
+def test_writer_scales_changed_table_to_page_width_and_persists_anchors():
+    document = Document()
+    document.add_heading("需求清單", level=1)
+    table = document.add_table(rows=2, cols=4)
+    for index, value in enumerate(["需求編號", "模組", "說明", "備註"]):
+        table.cell(0, index).text = value
+    for cell in table.rows[1].cells:
+        cell.width = Inches(3)
+    source = BytesIO()
+    document.save(source)
+    schema = extract_docx_template_schema(source.getvalue())
+    contract = schema["tables"][0]
+
+    output, audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n"
+        "需求編號 | 模組 | 說明 | 備註\n--- | --- | --- | ---\nR01 | 庫存 | 低庫存警示 | 必填\n[[END_TABLE]]",
+    )
+
+    assert audit["table_mapping"]["changed_tables"] == [contract["table_id"]]
+    assert audit_docx_layout(output)["overwide_tables"] == []
+    assert audit_docx_permanent_anchors(output, schema)["status"] == "pass"
+    assert extract_docx_section_map(output)[0]["source"] == "bookmark"
 
 
 def test_docx_to_pdf_conversion_uses_office_layout_engine():

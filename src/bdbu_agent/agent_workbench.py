@@ -164,7 +164,17 @@ def render_agent_workbench(
                             f"建議輪次：{route.get('recommended_rounds')}"
                         )
                     for artifact_index, artifact in enumerate(step.get("artifacts", [])):
-                        st.download_button(f"⬇️ {artifact['name']}", artifact["data"], artifact["name"], artifact["mime"], key=f"agent_artifact_{index}_{artifact_index}")
+                        artifact_audit = artifact.get("template_audit") or artifact
+                        levels = artifact_audit.get("qa_levels") or artifact.get("qa_levels") or {}
+                        blocked = Path(artifact.get("name", "")).suffix.lower() in {".docx", ".pdf"} and (
+                            levels.get("status") == "blocked"
+                            or levels.get("candidate_downloadable") is False
+                            or (artifact_audit.get("quality_gate") or {}).get("status") == "failed"
+                        )
+                        if blocked:
+                            st.error(f"{artifact['name']} 未通過文件 QA，已阻斷下載。")
+                        else:
+                            st.download_button(f"⬇️ {artifact['name']}", artifact["data"], artifact["name"], artifact["mime"], key=f"agent_artifact_{index}_{artifact_index}")
                     if step.get("sources"):
                         with st.expander("網路來源"):
                             for source_index, source in enumerate(step["sources"], 1):

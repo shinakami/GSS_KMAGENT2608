@@ -21,6 +21,10 @@ _IMAGE_RE = re.compile(r"\[\[IMAGE:([^|\]]+)\|([^|\]]+)\|([^\]]*)\]\]", re.IGNOR
 _CITATION_RE = re.compile(
     r"\s*\[K[0-9A-F]{12}(?:\s*[,，;；]\s*K[0-9A-F]{12})*\]", re.IGNORECASE
 )
+_INCOMPLETE_CONTENT_RE = re.compile(
+    r"(?:本章)?內容產製未完成|已保留其他成功章節|從(?:本章)?檢查點重試",
+    re.IGNORECASE,
+)
 
 
 def normalize_id(value: str) -> str:
@@ -428,19 +432,72 @@ def document_ir_units(ir: DocumentIR) -> list[dict[str, str]]:
     return units
 
 
-def validate_document_ir(ir: DocumentIR, *, expected_section_ids: Iterable[str] = ()) -> dict[str, Any]:
+def validate_document_ir(
+    ir: DocumentIR,
+    *,
+    expected_section_ids: Iterable[str] = (),
+    required_table_ids: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Validate the generation contract before any binary document is delivered.
+
+    A table that contains one or more all-blank rows is still empty.  Likewise,
+    the checkpoint placeholder used after a failed section call is not authored
+    content and must never make an expected section look complete.
+    """
     expected = {normalize_id(item): item for item in expected_section_ids}
-    present = {normalize_id(section.section_id) for section in ir.sections if section.blocks}
+    required_tables = {normalize_id(item): item for item in required_table_ids if normalize_id(item)}
+
+    def block_has_content(block: DocumentBlock) -> bool:
+        if block.type == "table":
+            return any(any(normalize_document_text(cell) for cell in row) for row in block.rows)
+        if block.type == "image":
+            return bool(block.asset_name.strip())
+        text = normalize_document_text(block.text)
+        return bool(text) and not _INCOMPLETE_CONTENT_RE.search(text)
+
+    present = {
+        normalize_id(section.section_id)
+        for section in ir.sections
+        if any(block_has_content(block) for block in section.blocks)
+    }
     missing = [value for key, value in expected.items() if key not in present]
     empty_tables = [
         {"section_id": section.section_id, "table_id": block.table_id}
         for section in ir.sections for block in section.blocks
-        if block.type == "table" and not block.rows
+        if block.type == "table"
+        and not any(any(normalize_document_text(cell) for cell in row) for row in block.rows)
     ]
+    incomplete_sections = [
+        {
+            "section_id": section.section_id,
+            "blocks": [
+                block.block_id for block in section.blocks
+                if block.type != "table" and _INCOMPLETE_CONTENT_RE.search(normalize_document_text(block.text))
+            ],
+        }
+        for section in ir.sections
+        if any(
+            block.type != "table" and _INCOMPLETE_CONTENT_RE.search(normalize_document_text(block.text))
+            for block in section.blocks
+        )
+    ]
+    present_nonempty_tables = {
+        normalize_id(block.table_id)
+        for section in ir.sections for block in section.blocks
+        if block.type == "table"
+        and any(any(normalize_document_text(cell) for cell in row) for row in block.rows)
+    }
+    missing_required_tables = [
+        value for key, value in required_tables.items() if key not in present_nonempty_tables
+    ]
+    failed = bool(missing or incomplete_sections or missing_required_tables)
     return {
-        "status": "failed" if missing else ("warning" if empty_tables or ir.warnings else "pass"),
+        "status": "failed" if failed else ("warning" if empty_tables or ir.warnings else "pass"),
+        "severity": "blocking" if failed else ("warning" if empty_tables or ir.warnings else "none"),
         "missing_sections": missing,
         "empty_tables": empty_tables,
+        "incomplete_sections": incomplete_sections,
+        "missing_required_tables": missing_required_tables,
         "warnings": list(ir.warnings),
         "sections": len(ir.sections),
         "blocks": sum(len(section.blocks) for section in ir.sections),

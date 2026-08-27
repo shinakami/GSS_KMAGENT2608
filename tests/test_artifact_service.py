@@ -43,6 +43,17 @@ def test_qa_findings_are_separated_into_blocking_recoverable_and_warning_levels(
     assert levels["candidate_downloadable"] is True
 
 
+def test_unresolved_render_markers_block_formal_document_delivery():
+    levels = classify_qa_findings({
+        "package_validation": {"status": "valid"},
+        "qa": {"warnings": ["unresolved Markdown bold markers"]},
+    })
+
+    assert levels["status"] == "blocked"
+    assert levels["candidate_downloadable"] is False
+    assert levels["blocking"][0]["code"] == "render_review_warning"
+
+
 def test_delivery_completeness_accepts_reformatted_paragraphs_and_table_values():
     generated = """[[SECTION:monitoring]]
 ## 監控機制
@@ -171,6 +182,49 @@ def test_template_pipeline_uses_document_ir_and_shared_latex_normalization():
     assert "≥ 75" in "\n".join(paragraph.text for paragraph in rendered.paragraphs)
     assert artifact["template_audit"]["input_contract"] == "DocumentIR"
     assert artifact["template_audit"]["delivery_completeness"]["status"] == "pass"
+
+
+def test_template_pipeline_blocks_docx_when_required_table_is_missing(monkeypatch):
+    template = Document()
+    template.add_heading("需求規格", level=1)
+    template.add_paragraph("舊內容")
+    table = template.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "需求編號"
+    table.cell(0, 1).text = "需求說明"
+    stream = BytesIO()
+    template.save(stream)
+    data = stream.getvalue()
+    identity = template_id(data)
+    document = parse_document_ir(
+        "[[SECTION:需求規格]]\n完整章節文字",
+        expected_sections=[{"section_id": "需求規格", "title": "需求規格"}],
+        template_identity=identity,
+    )
+    preview_image = BytesIO()
+    Image.new("RGB", (100, 140), "white").save(preview_image, format="PNG")
+    monkeypatch.setattr(
+        "src.bdbu_agent.artifact_service.render_preview",
+        lambda _data, _name: {
+            "status": "rendered", "message": "test", "images": [preview_image.getvalue()],
+            "warnings": [], "pdf": b"%PDF-test",
+        },
+    )
+    service = ArtifactService(docx_templates=[{
+        "name": "requirements.docx", "data": data, "template_id": identity,
+    }])
+
+    artifact = service.create(ArtifactRequest(
+        name="requirements_output.docx",
+        format_label="Word 文件 (.docx)",
+        template_id=identity,
+        document_ir=document,
+        content="",
+    ))
+
+    audit = artifact["template_audit"]
+    assert audit["document_ir_validation"]["missing_required_tables"]
+    assert audit["qa_levels"]["status"] == "blocked"
+    assert audit["qa_levels"]["candidate_downloadable"] is False
 
 
 def test_multiple_templates_without_permanent_id_fall_back_to_standard_document(monkeypatch):

@@ -64,6 +64,16 @@ def _remove_task_files(workspace_root: Path, task_id: str) -> None:
 
 
 def _render_download(state_dir: Path, artifact: dict, key: str) -> None:
+    audit = artifact.get("template_audit") or artifact
+    levels = audit.get("qa_levels") or artifact.get("qa_levels") or {}
+    formal_binary = Path(artifact.get("name", "")).suffix.lower() in {".docx", ".pdf"}
+    if formal_binary and (
+        levels.get("status") == "blocked"
+        or levels.get("candidate_downloadable") is False
+        or (audit.get("quality_gate") or {}).get("status") == "failed"
+    ):
+        st.error("文件 QA 未通過，正式 DOCX/PDF 已阻斷下載；請修復或續跑任務。")
+        return
     cache_key = f"agent_artifact_{key}"
     data = artifact.get("data") or st.session_state.get(cache_key)
     if not isinstance(data, bytes):

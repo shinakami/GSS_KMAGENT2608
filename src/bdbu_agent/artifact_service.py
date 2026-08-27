@@ -28,6 +28,8 @@ from .document_ir import (
 from .office_toolchain import (
     apply_document_ir_to_docx,
     audit_docx_fonts,
+    audit_docx_layout,
+    audit_docx_permanent_anchors,
     audit_document_navigation,
     audit_docx_template_fidelity,
     convert_docx_to_pdf,
@@ -303,13 +305,22 @@ def classify_qa_findings(audit: dict) -> dict:
             warnings.append(normalized)
     for source in (audit.get("qa") or {}, audit.get("pdf_qa") or {}):
         for item in source.get("warnings", []) or []:
+            message = str(item)
+            is_blocking_render_defect = any(
+                marker in message.casefold()
+                for marker in (
+                    "unresolved markdown", "unresolved latex", "unresolved other latex",
+                    "unresolved section markers", "excess blank pages",
+                )
+            )
             normalized = {
                 "code": "render_review_warning",
-                "severity": "warning",
-                "message": str(item),
+                "severity": "blocking" if is_blocking_render_defect else "warning",
+                "message": message,
             }
-            if normalized not in warnings:
-                warnings.append(normalized)
+            target = blocking if is_blocking_render_defect else warnings
+            if normalized not in target:
+                target.append(normalized)
     package_status = str((audit.get("package_validation") or {}).get("status") or "")
     if package_status and package_status not in {"valid", "validated", "pass", "not_applicable"}:
         blocking.append({
@@ -513,6 +524,9 @@ class ArtifactService:
         ir_validation = validate_document_ir(
             document,
             expected_section_ids=[item["section_id"] for item in base_schema.get("sections", [])],
+            required_table_ids=[
+                item["table_id"] for item in base_schema.get("tables", []) if item.get("required")
+            ],
         )
         writer_text = document_ir_to_writer_text(
             document, [item["table_id"] for item in base_schema.get("tables", [])]
@@ -543,10 +557,22 @@ class ArtifactService:
         }
         audit["document_assets"] = asset_audit
         audit["navigation"] = audit_document_navigation(docx_data)
+        if ir_validation.get("status") == "failed":
+            audit.setdefault("warnings", []).append({
+                "code": "document_ir_contract_incomplete",
+                "severity": "blocking",
+                "message": "DocumentIR 尚有未完成章節或必填表格，已阻斷正式文件交付",
+                "details": {
+                    "missing_sections": ir_validation.get("missing_sections", []),
+                    "incomplete_sections": ir_validation.get("incomplete_sections", []),
+                    "missing_required_tables": ir_validation.get("missing_required_tables", []),
+                },
+                "candidate_preserved": True,
+            })
         if audit.get("fallback_appended_blocks", 0):
             audit.setdefault("warnings", []).append({
                 "code": "template_content_appended",
-                "severity": "recoverable",
+                "severity": "blocking",
                 "message": (
                     f"有 {audit['fallback_appended_blocks']} 個內容區塊無法安全寫入原定位，"
                     "已保留於文件末端"
@@ -565,9 +591,13 @@ class ArtifactService:
                         for item in table_audit["unmatched_fields"]
                     )
                 )
+            if table_audit.get("blank_requested_tables"):
+                details.append("空白必填表格：" + "、".join(table_audit["blank_requested_tables"]))
+            if table_audit.get("unchanged_requested_tables"):
+                details.append("表格寫入前後無差異：" + "、".join(table_audit["unchanged_requested_tables"]))
             audit.setdefault("warnings", []).append({
                 "code": "template_targets_need_repair",
-                "severity": "recoverable",
+                "severity": "blocking",
                 "message": (
                     f"有 {audit['omitted_targeted_blocks']} 個定位內容區塊未寫入原定位"
                     + (("；" + "；".join(details)) if details else "")
@@ -585,7 +615,7 @@ class ArtifactService:
             if self.knowledge_audit.get("status") != "pass":
                 audit.setdefault("warnings", []).append({
                     "code": "knowledge_coverage_needs_review",
-                    "severity": "recoverable",
+                    "severity": "blocking",
                     "message": (
                         f"有 {len(self.knowledge_audit.get('missing_sections', []))} 個章節"
                         "尚未通過知識依據檢查"
@@ -598,6 +628,21 @@ class ArtifactService:
         audit["qa"] = self._qa(docx_data, template["name"], preview=candidate_preview)
         audit["visual_fidelity"] = audit_visual_fidelity(reference, candidate_preview)
         audit["font_fidelity"] = audit_docx_fonts(docx_data)
+        audit["layout_integrity"] = audit_docx_layout(
+            docx_data, reference_data=template["data"]
+        )
+        audit["permanent_anchors"] = audit_docx_permanent_anchors(docx_data, template_schema)
+        for code, result, message in (
+            ("layout_integrity_failed", audit["layout_integrity"], "Word 版面結構出現異常字級、長文置中、超寬表格或內部引用碼"),
+            ("permanent_anchor_failed", audit["permanent_anchors"], "Word 永久章節或表格定位未能通過 round-trip"),
+        ):
+            if result.get("status") == "failed":
+                audit.setdefault("warnings", []).append({
+                    "code": code,
+                    "severity": "blocking",
+                    "message": message,
+                    "details": result,
+                })
         if audit["visual_fidelity"].get("status") == "warning":
             audit.setdefault("warnings", []).append({
                 "code": "visual_fidelity_needs_review",
@@ -629,10 +674,17 @@ class ArtifactService:
             if reference_pages and page_drift > allowed_drift
             else "within_template_tolerance",
         }
+        if reference_pages and page_drift > allowed_drift:
+            audit.setdefault("warnings", []).append({
+                "code": "pagination_drift_exceeded",
+                "severity": "blocking",
+                "message": f"輸出頁數與範本相差 {page_drift} 頁，超過允許值 {allowed_drift} 頁",
+                "details": audit["pagination_fidelity"],
+            })
         if audit.get("changed_nodes", 0) == 0:
             audit.setdefault("warnings", []).append({
                 "code": "template_unchanged_candidate",
-                "severity": "recoverable",
+                "severity": "blocking",
                 "message": f"範本 {template['name']} 沒有成功寫入任何內容",
                 "candidate_preserved": True,
             })
@@ -648,22 +700,21 @@ class ArtifactService:
         if content_audit["status"] != "pass":
             audit.setdefault("warnings", []).append({
                 "code": "document_content_needs_repair",
-                "severity": "recoverable",
+                "severity": "blocking",
                 "message": f"有 {content_audit['missing_units']} 個內容單位需要檢查",
                 "details": content_audit["missing_preview"],
             })
+        if audit["round_trip"]["status"] != "pass":
+            audit.setdefault("warnings", []).append({
+                "code": "document_round_trip_failed",
+                "severity": "blocking",
+                "message": "DocumentIR 寫入 Word 後無法完整依章節與區塊讀回",
+                "details": audit["round_trip"],
+            })
+        preliminary_levels = classify_qa_findings(audit)
         audit["quality_gate"] = {
-            "status": (
-                "failed"
-                if self.document_strategy == "嚴格版面" and (
-                    audit.get("omitted_targeted_blocks")
-                    or audit.get("fallback_appended_blocks")
-                    or content_audit["status"] != "pass"
-                    or audit["round_trip"]["status"] != "pass"
-                    or audit["visual_fidelity"].get("status") == "warning"
-                    or audit["font_fidelity"].get("status") == "warning"
-                )
-                else ("warning" if audit.get("warnings") else "pass")
+            "status": "failed" if preliminary_levels["status"] == "blocked" else (
+                "warning" if audit.get("warnings") else "pass"
             ),
             "hard_checks": {
                 "package": audit["package_validation"].get("status", "validated"),
@@ -671,6 +722,8 @@ class ArtifactService:
                 "render": audit["qa"].get("status"),
                 "visual_fidelity": audit["visual_fidelity"].get("status"),
                 "fonts": audit["font_fidelity"].get("status"),
+                "layout": audit["layout_integrity"].get("status"),
+                "anchors": audit["permanent_anchors"].get("status"),
             },
             "recoverable_checks": {
                 "content": content_audit["status"],
@@ -694,7 +747,7 @@ class ArtifactService:
                 if not audit.get("omitted_targeted_blocks")
                 and content_audit["status"] == "pass"
                 and audit["round_trip"]["status"] == "pass"
-                else "warning",
+                else "failed",
                 "message": "Word 定位寫入、DocumentIR round-trip 與內容完整性",
                 "omitted_targeted_blocks": audit.get("omitted_targeted_blocks", 0),
                 "missing_units": content_audit.get("missing_units", 0),
@@ -723,7 +776,7 @@ class ArtifactService:
             if pdf_content_audit["status"] != "pass":
                 audit.setdefault("warnings", []).append({
                     "code": "pdf_content_needs_repair",
-                    "severity": "recoverable",
+                    "severity": "blocking",
                     "message": f"Word 轉 PDF 後有 {pdf_content_audit['missing_units']} 個內容單位需要檢查",
                     "details": pdf_content_audit["missing_preview"],
                 })
