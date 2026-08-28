@@ -129,12 +129,14 @@ def run_computer_task(
     *,
     client: OpenAI,
     model: str,
+    fallback_models: list[str] | None = None,
     reasoning_level: str,
     task: str,
     max_steps: int,
     report: Callable[[str], None],
     cancelled: Callable[[], bool],
     register_cancel_handler: Callable[[Callable[[], None]], None],
+    context_update: Callable[[dict], None] | None = None,
 ) -> dict:
     """Run a bounded screenshot/action loop and return an auditable result."""
     audit: list[str] = []
@@ -171,6 +173,8 @@ def run_computer_task(
             reasoning_level,
             cancelled=cancelled,
             model=model,
+            fallback_models=fallback_models or [],
+            context_update=context_update,
             messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}],
             temperature=0.0,
             stream=True,

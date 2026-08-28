@@ -5,6 +5,7 @@ from docx import Document
 
 from src.bdbu_agent import chat_response
 import json
+import pytest
 import re
 import sqlite3
 
@@ -38,7 +39,62 @@ def test_plain_single_section_output_is_bound_by_application():
     assert "這是模型正文" in result
 
 
-def test_chapter_messages_keep_relevant_knowledge_and_drop_history():
+def test_pdf_conversion_constraint_reaches_artifact_request_and_delivery_audit(monkeypatch):
+    constraints = [{
+        "source_name": "source.pdf",
+        "capability": "content_rebuild_only",
+        "preserve_layout_requested": True,
+    }]
+    requests = []
+
+    def fake_completion(_client, _reasoning, **_kwargs):
+        content = "<<<FILE:converted.docx>>>\n重建內容\n<<<END_FILE>>>"
+        return iter([SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])])
+
+    class FakeArtifactService:
+        def __init__(self, **_kwargs):
+            pass
+
+        def create(self, request):
+            requests.append(request)
+            return {
+                "data": b"candidate", "name": "converted_候選.docx",
+                "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "candidate_only": True,
+                "capability_constraints": request.capability_constraints,
+                "warnings": [{"code": "pdf_content_rebuild_only", "severity": "blocking"}],
+                "qa_levels": {"status": "blocked"},
+            }
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(chat_response, "ArtifactService", FakeArtifactService)
+    request_text = (
+        "請轉成 Word\n<artifact_capability_constraints>[]</artifact_capability_constraints>\n"
+        "<artifact_capability_constraints>"
+        + json.dumps(constraints, ensure_ascii=False)
+        + "</artifact_capability_constraints>"
+    )
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="中",
+        request_messages=[{"role": "user", "content": request_text}],
+        temperature=0.2, prompt="請將 PDF 轉成 Word 並保持排版相同",
+        should_build_file=True, format_choice="Word 文件 (.docx)", sources=[],
+        docx_templates=[], report=lambda *_args, **_kwargs: None,
+        cancelled=lambda: False, register_cancel_handler=lambda _handler: None,
+    )
+
+    assert requests[0].capability_constraints == constraints
+    assert "本次交付不可宣稱同版" in result["content"]
+    audit = result["artifacts"][0]["template_audit"]
+    assert audit["candidate_only"] is True
+    assert audit["qa_levels"]["status"] == "blocked"
+    assert audit["warnings"][0]["code"] == "pdf_content_rebuild_only"
+
+
+def test_chapter_messages_keep_section_owned_evidence_and_drop_history():
     chunks = [
         {
             "knowledge_id": f"K{index:012X}",
@@ -62,17 +118,78 @@ def test_chapter_messages_keep_relevant_knowledge_and_drop_history():
             ),
         },
     ]
-    chapter = [{"section_id": "inventory", "title": "藥品庫存與缺貨監測", "tables": []}]
+    chapter = [
+        {"section_id": "inventory", "title": "藥品庫存與缺貨監測", "tables": []},
+        {"section_id": "security", "title": "系統安全", "tables": []},
+    ]
+    by_section = {
+        "inventory": chunks[:8],
+        "security": chunks[8:],
+    }
 
     compact = chat_response._compact_chapter_messages(
-        request_messages, "產生規格書", chunks, chapter
+        request_messages,
+        "產生規格書",
+        chunks,
+        chapter,
+        evidence_by_section=by_section,
+        chapter_top_k=8,
     )
     compact_text = chat_response._message_text(compact[-1]["content"])
 
     assert "old history" not in str(compact)
     assert "template facts" in compact_text
+    assert "Evidence for section_id=inventory" in compact_text
+    assert "Evidence for section_id=security" in compact_text
     assert "K000000000007" in compact_text
-    assert len(compact_text) < len(all_context) * 0.7
+    assert "K00000000000B" in compact_text
+
+
+def test_chapter_messages_drop_all_template_contract_and_keep_active_template_section():
+    global_contract = "\n".join(
+        f"- section_id=section_{index} title=章節{index} locator=heading"
+        for index in range(150)
+    )
+    request_messages = [
+        {
+            "role": "system",
+            "content": (
+                "base system\n<template_structure_contract>\n"
+                + global_contract
+                + "\n</template_structure_contract>\nbehavior"
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                "<task_attachments>reference facts</task_attachments>"
+                "<web_sources>（沒有）</web_sources>"
+            ),
+        },
+    ]
+    chapter = [{
+        "section_id": "section_42",
+        "title": "功能規格",
+        "tables": [],
+        "template_content": "CURRENT_SECTION_ONLY",
+        "template_tables": {},
+    }]
+
+    compact = chat_response._compact_chapter_messages(
+        request_messages,
+        "產生文件",
+        [],
+        chapter,
+        evidence_by_section={"section_42": []},
+    )
+    compact_text = str(compact)
+
+    assert "<template_structure_contract>" not in compact_text
+    assert "section_149" not in compact_text
+    assert "base system" in compact_text
+    assert "behavior" in compact_text
+    assert "CURRENT_SECTION_ONLY" in compact_text
+    assert "reference facts" in compact_text
 
 
 def test_template_document_uses_one_model_call_and_local_word_fill(monkeypatch, tmp_path):
@@ -140,11 +257,16 @@ def test_long_document_chapters_are_validated_and_checkpointed_as_document_ir(mo
     template.save(stream)
     requests = []
     model_calls = []
+    batch_search_calls = []
+
+    def fake_search_many_batch(requests):
+        batch_search_calls.append(requests)
+        return [[] for _request in requests]
 
     def fake_completion(client, reasoning, **kwargs):
         model_calls.append(kwargs)
         instruction = kwargs["messages"][0]["content"]
-        contracts = json.loads(re.search(r"Contracts: (.*?)\nJSON Schema:", instruction).group(1))
+        contracts = json.loads(re.search(r"Contracts: ([^\n]+)", instruction).group(1))
         output = json.dumps({
             "schema_version": 2,
             "sections": [
@@ -184,9 +306,11 @@ def test_long_document_chapters_are_validated_and_checkpointed_as_document_ir(mo
         docx_templates=[{"name": "long-template.docx", "data": stream.getvalue()}],
         report=lambda *args, **kwargs: None, cancelled=lambda: False,
         register_cancel_handler=lambda handler: None, checkpoint_database=checkpoint,
+        knowledge_search_many_batch=fake_search_many_batch,
     )
 
     assert len(model_calls) == 2
+    assert [len(items) for items in batch_search_calls] == [7, 7]
     assert len(requests) == 1
     assert requests[0].document_ir is not None
     assert len(requests[0].document_ir.sections) == 7
@@ -199,9 +323,216 @@ def test_long_document_chapters_are_validated_and_checkpointed_as_document_ir(mo
     assert ir_rows == 7
     with sqlite3.connect(checkpoint) as connection:
         attempts = connection.execute(
-            "SELECT COUNT(*) FROM document_chapter_attempts WHERE status='received'"
+            "SELECT COUNT(*) FROM document_chapter_attempts WHERE status='validated'"
         ).fetchone()[0]
     assert attempts == 7
+    assert all(
+        "response_format" in call and call["response_format"]["type"] == "json_schema"
+        for call in model_calls
+    )
+    assert all(
+        "JSON Schema: {" not in call["messages"][0]["content"]
+        for call in model_calls
+    )
+
+
+def test_document_schema_is_added_to_prompt_only_after_response_format_rejection(
+    monkeypatch, tmp_path
+):
+    template = Document()
+    template.add_heading("Requirements", level=1)
+    template.add_paragraph("old body")
+    stream = BytesIO()
+    template.save(stream)
+    calls = []
+
+    def fake_completion(_client, _reasoning, **kwargs):
+        calls.append(kwargs)
+        if "response_format" in kwargs:
+            raise TypeError("response_format json_schema is unsupported")
+        instruction = kwargs["messages"][0]["content"]
+        contracts = json.loads(re.search(r"Contracts: ([^\n]+)", instruction).group(1))
+        if kwargs.get("context_update"):
+            kwargs["context_update"]({
+                "status": "unchanged",
+                "active_model": "schema-qualified-fallback",
+                "original_estimated_tokens": 100,
+                "final_estimated_tokens": 100,
+                "kept_evidence_ids": [],
+            })
+        payload = {
+            "schema_version": 2,
+            "sections": [{
+                "section_id": item["section_id"],
+                "title": item["title"],
+                "blocks": [{"type": "paragraph", "text": "complete requirements"}],
+            } for item in contracts],
+        }
+        return iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=json.dumps(payload))
+        )])])
+
+    class FakeArtifactService:
+        def __init__(self, **_kwargs):
+            pass
+
+        def create(self, request):
+            return {
+                "data": b"schema-fallback", "name": request.name,
+                "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "template_audit": {},
+            }
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(chat_response, "ArtifactService", FakeArtifactService)
+    checkpoint = tmp_path / "schema-fallback.sqlite3"
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="primary", fallback_models=["schema-qualified-fallback"],
+        reasoning_level="中",
+        request_messages=[{"role": "user", "content": "產生 Word"}],
+        temperature=0.2, prompt="依範本產生 Word", should_build_file=True,
+        format_choice="Word 文件 (.docx)", sources=[],
+        docx_templates=[{"name": "template.docx", "data": stream.getvalue()}],
+        report=lambda *_args, **_kwargs: None, cancelled=lambda: False,
+        register_cancel_handler=lambda _handler: None,
+        checkpoint_database=checkpoint,
+    )
+
+    assert len(calls) == 2
+    native_call, prompt_call = calls
+    assert native_call["fallback_models"] == ["schema-qualified-fallback"]
+    assert prompt_call["fallback_models"] == ["schema-qualified-fallback"]
+    assert "response_format" in native_call
+    assert "JSON Schema: {" not in native_call["messages"][0]["content"]
+    assert "response_format" not in prompt_call
+    full_schema = json.dumps(
+        native_call["response_format"]["json_schema"]["schema"], ensure_ascii=False
+    )
+    assert prompt_call["messages"][0]["content"].count(full_schema) == 1
+    assert result["actual_model"] == "schema-qualified-fallback"
+    with sqlite3.connect(checkpoint) as connection:
+        actual_model, context_json = connection.execute(
+            "SELECT actual_model,context_audit_json FROM document_chapter_attempts "
+            "WHERE status='validated'"
+        ).fetchone()
+    assert actual_model == "schema-qualified-fallback"
+    assert json.loads(context_json)["response_format_mode"] == "prompt_fallback"
+
+
+def test_formal_document_fails_closed_and_marks_needs_repair_after_invalid_json(monkeypatch, tmp_path):
+    template = Document()
+    template.add_heading("Requirements", level=1)
+    template.add_paragraph("old body")
+    stream = BytesIO()
+    template.save(stream)
+    artifact_calls = []
+
+    def fake_completion(_client, _reasoning, **_kwargs):
+        return iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content="[[SECTION:requirements]]\nlegacy body")
+        )])])
+
+    class ForbiddenArtifactService:
+        def __init__(self, **_kwargs):
+            artifact_calls.append("constructed")
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(chat_response, "ArtifactService", ForbiddenArtifactService)
+    checkpoint = tmp_path / "strict-checkpoints.sqlite3"
+
+    with pytest.raises(ValueError, match="needs_repair|strict JSON"):
+        chat_response.generate_response(
+            base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+            model="test-model", reasoning_level="中",
+            request_messages=[{"role": "user", "content": "產生 Word"}],
+            temperature=0.2, prompt="依範本產生 Word", should_build_file=True,
+            format_choice="Word 文件 (.docx)", sources=[],
+            docx_templates=[{"name": "template.docx", "data": stream.getvalue()}],
+            report=lambda *args, **kwargs: None, cancelled=lambda: False,
+            register_cancel_handler=lambda handler: None,
+            checkpoint_database=checkpoint,
+        )
+
+    assert artifact_calls == []
+    with sqlite3.connect(checkpoint) as connection:
+        status = connection.execute(
+            "SELECT status FROM document_chapters"
+        ).fetchone()[0]
+        attempt_statuses = {
+            row[0] for row in connection.execute(
+                "SELECT status FROM document_chapter_attempts"
+            )
+        }
+    assert status == "needs_repair"
+    assert attempt_statuses == {"failed"}
+
+
+def test_multiple_templates_produce_separate_artifacts_with_strict_json_fixture(monkeypatch, tmp_path):
+    templates = []
+    for index in range(2):
+        template = Document()
+        template.add_heading(f"Template {index + 1}", level=1)
+        template.add_paragraph("old body")
+        stream = BytesIO()
+        template.save(stream)
+        templates.append({"name": f"template-{index + 1}.docx", "data": stream.getvalue()})
+    model_calls = []
+
+    def fake_completion(_client, _reasoning, **kwargs):
+        model_calls.append(kwargs)
+        instruction = kwargs["messages"][0]["content"]
+        contracts = json.loads(re.search(r"Contracts: ([^\n]+)", instruction).group(1))
+        payload = {
+            "schema_version": 2,
+            "sections": [{
+                "section_id": contract["section_id"],
+                "title": contract["title"],
+                "blocks": [{
+                    "type": "paragraph",
+                    "text": f"strict content for {contract['section_id']}",
+                }],
+            } for contract in contracts],
+        }
+        return iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=json.dumps(payload))
+        )])])
+
+    class FakeArtifactService:
+        def __init__(self, **_kwargs):
+            pass
+
+        def create(self, request):
+            return {
+                "data": request.name.encode(),
+                "name": request.name,
+                "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "template_audit": {"input_contract": "DocumentIR"},
+            }
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(chat_response, "ArtifactService", FakeArtifactService)
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="中",
+        request_messages=[{"role": "user", "content": "產生兩份 Word"}],
+        temperature=0.2, prompt="依兩個範本產生 Word", should_build_file=True,
+        format_choice="Word 文件 (.docx)", sources=[], docx_templates=templates,
+        report=lambda *args, **kwargs: None, cancelled=lambda: False,
+        register_cancel_handler=lambda handler: None,
+        checkpoint_database=tmp_path / "multi.sqlite3",
+    )
+
+    assert len(model_calls) == 2
+    assert [item["name"] for item in result["artifacts"]] == [
+        "template-1_產出.docx", "template-2_產出.docx",
+    ]
+    assert all("response_format" in call for call in model_calls)
 
 
 def test_document_retrieves_the_full_index_independently_for_each_section(monkeypatch, tmp_path):
@@ -228,7 +559,7 @@ def test_document_retrieves_the_full_index_independently_for_each_section(monkey
 
     def fake_completion(client, reasoning, **kwargs):
         instruction = kwargs["messages"][0]["content"]
-        contracts = json.loads(re.search(r"Contracts: (.*?)\nJSON Schema:", instruction).group(1))
+        contracts = json.loads(re.search(r"Contracts: ([^\n]+)", instruction).group(1))
         knowledge_ids = list(dict.fromkeys(re.findall(r"K[0-9A-F]{12}", str(kwargs["messages"]))))
         content = json.dumps({
             "schema_version": 2,
@@ -282,6 +613,14 @@ def test_document_retrieves_the_full_index_independently_for_each_section(monkey
     assert len(result["knowledge_map"]) == 2
     assert result["knowledge_audit"]["coverage_ratio"] == 1.0
     assert artifact_requests[0][1]["status"] == "pass"
+    prompt_ids = {
+        section.section_id: section.metadata.get("prompt_evidence_ids")
+        for section in artifact_requests[0][0].document_ir.sections
+    }
+    assert prompt_ids == {
+        "inventorymonitoring": ["K000000000001"],
+        "securitydesign": ["K000000000002"],
+    }
 
 
 def test_grounding_model_repair_is_capped_for_large_documents(monkeypatch, tmp_path):
@@ -305,7 +644,7 @@ def test_grounding_model_repair_is_capped_for_large_documents(monkeypatch, tmp_p
     def fake_completion(client, reasoning, **kwargs):
         model_calls.append(kwargs)
         instruction = kwargs["messages"][0]["content"]
-        contracts = json.loads(re.search(r"Contracts: (.*?)\nJSON Schema:", instruction).group(1))
+        contracts = json.loads(re.search(r"Contracts: ([^\n]+)", instruction).group(1))
         output = json.dumps({
             "schema_version": 2,
             "sections": [
@@ -355,7 +694,8 @@ def test_grounding_model_repair_is_capped_for_large_documents(monkeypatch, tmp_p
     assert result["artifacts"][0]["data"] == b"bounded-repairs"
 
 
-def test_direct_model_failure_returns_recoverable_response_instead_of_failed_job(monkeypatch):
+@pytest.mark.parametrize("should_build_file", [False, True])
+def test_direct_model_failure_propagates_to_failed_job(monkeypatch, should_build_file):
     monkeypatch.setattr(chat_response, "OpenAI", lambda **kwargs: object())
     monkeypatch.setattr(
         chat_response,
@@ -363,15 +703,14 @@ def test_direct_model_failure_returns_recoverable_response_instead_of_failed_job
         lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError("model timeout")),
     )
 
-    result = chat_response.generate_response(
-        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
-        model="test-model", reasoning_level="中",
-        request_messages=[{"role": "user", "content": "請回答"}],
-        temperature=0.2, prompt="請回答", should_build_file=False,
-        format_choice="自動判斷", sources=[], docx_templates=[],
-        report=lambda *args, **kwargs: None, cancelled=lambda: False,
-        register_cancel_handler=lambda handler: None,
-    )
-
-    assert "模型生成未能完成" in result["content"]
-    assert result["warnings"][0]["code"] == "model_generation_degraded"
+    with pytest.raises(TimeoutError, match="model timeout"):
+        chat_response.generate_response(
+            base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+            model="test-model", reasoning_level="中",
+            request_messages=[{"role": "user", "content": "請回答"}],
+            temperature=0.2, prompt="請回答", should_build_file=should_build_file,
+            format_choice="Word 文件 (.docx)" if should_build_file else "自動判斷",
+            sources=[], docx_templates=[],
+            report=lambda *args, **kwargs: None, cancelled=lambda: False,
+            register_cancel_handler=lambda handler: None,
+        )

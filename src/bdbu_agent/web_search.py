@@ -17,6 +17,7 @@ from ddgs import DDGS
 from pypdf import PdfReader
 
 from .chat_jobs import ChatJobCancelled, emit_progress
+from .knowledge_grounding import extract_facts
 
 
 USER_AGENT = "BDBU-Agent/1.0 (+web research; user-initiated)"
@@ -24,6 +25,7 @@ TRACKING_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid"}
 _CACHE_LOCK = threading.RLock()
 _SEARCH_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _FETCH_CACHE: dict[str, tuple[float, dict]] = {}
+_WEB_CITATION_GROUP = re.compile(r"\[(?=[^\]]*\bS\d+\b)[^\]]+\]", re.IGNORECASE)
 
 
 def canonical_url(url: str) -> str:
@@ -335,6 +337,8 @@ def sources_as_context(
     )
     for fallback_index, source in ordered:
         citation_id = source.get("citation_id", fallback_index)
+        if not isinstance(citation_id, int) or isinstance(citation_id, bool) or citation_id <= 0:
+            continue
         evidence = source.get("full_text") or source.get("snippet") or ""
         section = (
             f"[S{citation_id}] 標題：{source['title']}\n"
@@ -351,26 +355,37 @@ def sources_as_context(
 
 
 def _evidence_tokens(text: str) -> set[str]:
-    cleaned = re.sub(r"\[S?\d+\]", "", text.lower())
+    cleaned = _WEB_CITATION_GROUP.sub("", text.lower())
     latin = set(re.findall(r"[a-z0-9][a-z0-9_.%/-]{1,}", cleaned))
     chinese = re.sub(r"[^\u3400-\u9fff]", "", cleaned)
     return latin | {chinese[index:index + 2] for index in range(max(0, len(chinese) - 1))}
 
 
 def _sentences(text: str) -> list[str]:
-    text = re.sub(r"([。！？!?])\s*((?:\[S\d+\])+)", r"\2\1", text)
+    group_pattern = r"\[(?=[^\]]*\bS\d+\b)[^\]]+\]"
+    text = re.sub(rf"([。！？!?])\s*((?:{group_pattern})+)", r"\2\1", text, flags=re.IGNORECASE)
     parts = re.split(r"(?<=[。！？!?])|(?<=\.)\s+|\n+", text)
     return [part.strip(" \t-*#") for part in parts if len(part.strip(" \t-*#")) >= 8]
 
 
 def validate_citations(text: str, sources: list[dict]) -> dict:
     """Audit every meaningful sentence for citation presence and lexical evidence support."""
-    source_map = {int(item.get("citation_id", index)): item for index, item in enumerate(sources, 1)}
+    source_map = {
+        citation_id: item
+        for index, item in enumerate(sources, 1)
+        for citation_id in [item.get("citation_id", index)]
+        if isinstance(citation_id, int) and not isinstance(citation_id, bool) and citation_id > 0
+    }
     details = []
     for sentence in _sentences(text):
-        ids = [int(value) for value in re.findall(r"\[S(\d+)\]", sentence)]
+        ids = list(dict.fromkeys(
+            int(value)
+            for group in _WEB_CITATION_GROUP.findall(sentence)
+            for value in re.findall(r"\bS(\d+)\b", group, re.IGNORECASE)
+        ))
         invalid = [value for value in ids if value not in source_map]
         claim_tokens = _evidence_tokens(sentence)
+        claim_facts = extract_facts(sentence)
         support = []
         for citation_id in ids:
             source = source_map.get(citation_id)
@@ -379,7 +394,14 @@ def validate_citations(text: str, sources: list[dict]) -> dict:
             evidence = " ".join((source.get("title", ""), source.get("snippet", ""), source.get("full_text", "")))
             evidence_tokens = _evidence_tokens(evidence)
             overlap = len(claim_tokens & evidence_tokens) / max(1, len(claim_tokens))
-            support.append({"citation_id": citation_id, "overlap": round(overlap, 3), "supported": overlap >= 0.12})
+            evidence_facts = extract_facts(evidence)
+            fact_mismatches = sorted(claim_facts - evidence_facts)
+            support.append({
+                "citation_id": citation_id,
+                "overlap": round(overlap, 3),
+                "fact_mismatches": fact_mismatches,
+                "supported": overlap >= 0.20 and not fact_mismatches,
+            })
         status = "ok" if ids and not invalid and any(item["supported"] for item in support) else "invalid"
         if not ids:
             status = "uncited"

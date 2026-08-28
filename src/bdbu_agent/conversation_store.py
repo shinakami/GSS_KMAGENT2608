@@ -5,11 +5,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 _TYPE_KEY = "__bdbu_type__"
@@ -20,6 +23,62 @@ _GENERAL_CHAT_ID = re.compile(r"^[0-9a-f]{32}$")
 
 def _safe_component(value: str) -> str:
     return re.sub(r"[^\w.()\-\u4e00-\u9fff]", "_", Path(value).name)[:120] or "artifact"
+
+
+def _job_receipt_path(store_dir: Path, conversation_id: str, job_id: str) -> Path:
+    return (
+        store_dir.parent
+        / "job_receipts"
+        / _safe_component(conversation_id)
+        / f"{_safe_component(job_id)}.json"
+    )
+
+
+def conversation_has_job_result(store_dir: Path, conversation_id: str, job_id: str) -> bool:
+    """Return whether a background result was durably committed to its conversation."""
+    receipt = _job_receipt_path(store_dir, conversation_id, job_id)
+    with _locked_path(receipt):
+        if receipt.is_file():
+            try:
+                value = json.loads(receipt.read_text(encoding="utf-8"))
+                if value.get("conversation_id") == conversation_id and value.get("job_id") == job_id:
+                    return True
+            except (OSError, TypeError, ValueError):
+                pass
+    return any(
+        item.get("role") == "assistant" and item.get("job_id") == job_id
+        for item in load_conversation(store_dir, conversation_id)
+    )
+
+
+def conversation_references_job(store_dir: Path, conversation_id: str, job_id: str) -> bool:
+    """Protect job/run records still reachable from conversation history."""
+    receipt = _job_receipt_path(store_dir, conversation_id, job_id)
+    conversation_path = store_dir / f"{conversation_id}.json"
+    # Keep the same conversation -> receipt lock order as append_job_result so
+    # a concurrent callback cannot be committed between the reference check
+    # and orphan-receipt cleanup.
+    with _locked_path(conversation_path):
+        referenced = any(
+            item.get("job_id") == job_id
+            for item in _load_conversation_unlocked(
+                store_dir, conversation_id, strict=True
+            )
+        )
+        if not referenced and receipt.is_file():
+            # A receipt proves that a callback once committed, but an
+            # edit/delete may intentionally remove that message.  Do not let
+            # orphan receipts pin jobs and run-ledger rows forever.
+            with _locked_path(receipt):
+                receipt.unlink(missing_ok=True)
+        return referenced
+
+
+def _write_job_receipt(store_dir: Path, conversation_id: str, job_id: str) -> None:
+    _write_json_atomic(_job_receipt_path(store_dir, conversation_id, job_id), {
+        "conversation_id": conversation_id,
+        "job_id": job_id,
+    })
 
 
 def _externalize_artifacts(store_dir: Path, conversation_id: str, messages: list[dict]) -> list[dict]:
@@ -57,11 +116,50 @@ def _externalize_artifacts(store_dir: Path, conversation_id: str, messages: list
         return value
 
     serialized = walk(messages)
-    if artifact_root.exists():
-        for path in artifact_root.iterdir():
-            if path.is_file() and path.resolve() not in referenced:
-                path.unlink()
     return serialized
+
+
+def _garbage_collect_artifacts(store_dir: Path, conversation_id: str, serialized: Any) -> None:
+    """Remove unreferenced files only after conversation metadata has committed."""
+    artifact_root = store_dir.parent / "artifacts" / _safe_component(conversation_id)
+    if not artifact_root.exists():
+        return
+    referenced: set[Path] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            relative = value.get("artifact_path")
+            if isinstance(relative, str):
+                target = (store_dir.parent / relative).resolve()
+                if target.is_relative_to(store_dir.parent.resolve()):
+                    referenced.add(target)
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(serialized)
+    backup = (store_dir / f"{conversation_id}.json").with_suffix(".json.bak")
+    try:
+        # The backup is the recovery source used by load_conversation.  Keep
+        # its artifacts for one generation so a metadata rollback is complete,
+        # not a conversation whose downloads have already been collected.
+        walk(_decode(json.loads(backup.read_text(encoding="utf-8"))))
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        paths = list(artifact_root.iterdir())
+    except OSError:
+        return
+    for path in paths:
+        try:
+            if path.is_file() and path.resolve() not in referenced:
+                path.unlink(missing_ok=True)
+        except OSError:
+            # Metadata is already committed. Retaining an orphan is safer than
+            # reporting the successful conversation write as failed.
+            continue
 
 
 def _hydrate_artifacts(store_dir: Path, value: Any) -> Any:
@@ -84,15 +182,62 @@ def _path_lock(path: Path) -> threading.RLock:
         return _store_locks.setdefault(lock_key, threading.RLock())
 
 
-def _write_json_atomic(path: Path, value: Any) -> None:
+@contextmanager
+def _locked_path(path: Path):
+    """Serialize one JSON transaction across threads and app processes."""
+    thread_lock = _path_lock(path)
+    lock_path = path.with_name(f".{path.name}.lock")
+    with thread_lock:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+b") as stream:
+            stream.seek(0, os.SEEK_END)
+            if stream.tell() == 0:
+                stream.write(b"\0")
+                stream.flush()
+            stream.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"conversation lock timed out: {path.name}")
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:  # pragma: no cover - exercised on macOS/Linux deployments.
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _write_json_atomic_unlocked(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock = _path_lock(path)
-    with lock:
-        temporary = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
-        temporary.write_text(json.dumps(_encode(value), ensure_ascii=False, indent=2), encoding="utf-8")
-        if path.is_file():
-            shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
-        temporary.replace(path)
+    temporary = path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+    temporary.write_text(
+        json.dumps(_encode(value), ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    if path.is_file():
+        shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
+    temporary.replace(path)
+
+
+def _write_json_atomic(path: Path, value: Any) -> None:
+    with _locked_path(path):
+        _write_json_atomic_unlocked(path, value)
 
 
 def _encode(value: Any) -> Any:
@@ -133,46 +278,144 @@ def load_artifact_bytes(store_dir: Path, artifact: dict) -> bytes:
     return data
 
 
+def _load_conversation_unlocked(
+    store_dir: Path,
+    conversation_id: str,
+    *,
+    hydrate_artifacts: bool = False,
+    strict: bool = False,
+) -> list[dict]:
+    path = store_dir / f"{conversation_id}.json"
+    data = None
+    read_failure: BaseException | None = None
+    found_metadata = False
+    for candidate in (path, path.with_suffix(path.suffix + ".bak")):
+        try:
+            raw = candidate.read_text(encoding="utf-8")
+            found_metadata = True
+            data = _decode(json.loads(raw))
+            break
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, TypeError) as exc:
+            read_failure = exc
+            continue
+    if data is None:
+        if strict and (found_metadata or read_failure is not None):
+            raise ValueError("conversation metadata is unreadable or corrupt") from read_failure
+        return []
+    if strict and read_failure is not None:
+        # A backup may be readable while a newer primary is temporarily
+        # unreadable.  Retention cannot prove absence from that newer file and
+        # therefore must fail closed instead of pruning its job audit.
+        raise ValueError("primary conversation metadata could not be verified") from read_failure
+    if hydrate_artifacts:
+        data = _hydrate_artifacts(store_dir, data)
+    if not isinstance(data, list):
+        if strict:
+            raise ValueError("conversation metadata must be a list")
+        return []
+    return [item for item in data if isinstance(item, dict) and item.get("role") in {"user", "assistant"}]
+
+
 def load_conversation(store_dir: Path, conversation_id: str, *, hydrate_artifacts: bool = False) -> list[dict]:
     """Load one conversation, returning an empty list when absent or invalid."""
     path = store_dir / f"{conversation_id}.json"
-    with _path_lock(path):
-        data = None
-        for candidate in (path, path.with_suffix(path.suffix + ".bak")):
-            try:
-                data = _decode(json.loads(candidate.read_text(encoding="utf-8")))
-                break
-            except (OSError, ValueError, TypeError):
-                continue
-        if data is None:
-            return []
-        if hydrate_artifacts:
-            data = _hydrate_artifacts(store_dir, data)
-    if not isinstance(data, list):
-        return []
-    return [item for item in data if isinstance(item, dict) and item.get("role") in {"user", "assistant"}]
+    with _locked_path(path):
+        return _load_conversation_unlocked(
+            store_dir, conversation_id, hydrate_artifacts=hydrate_artifacts
+        )
 
 
 def save_conversation(store_dir: Path, conversation_id: str, messages: list[dict]) -> Path:
     """Atomically save metadata while keeping generated files outside JSON."""
     path = store_dir / f"{conversation_id}.json"
-    with _path_lock(path):
+    with _locked_path(path):
         serialized = _externalize_artifacts(store_dir, conversation_id, messages)
-        _write_json_atomic(path, serialized)
+        _write_json_atomic_unlocked(path, serialized)
+        _garbage_collect_artifacts(store_dir, conversation_id, serialized)
     return path
+
+
+def mutate_conversation(
+    store_dir: Path,
+    conversation_id: str,
+    mutation: Callable[[list[dict]], list[dict]],
+) -> list[dict]:
+    """Apply one read-modify-write transaction to the latest durable history.
+
+    UI session snapshots can be stale when the same chat is open in two
+    browsers.  Callers that append, retry, or truncate must use this operation
+    rather than overwriting the file with their cached list.
+    """
+    path = store_dir / f"{conversation_id}.json"
+    with _locked_path(path):
+        current = _load_conversation_unlocked(
+            store_dir, conversation_id, strict=True
+        )
+        updated = mutation(current)
+        if not isinstance(updated, list) or not all(
+            isinstance(item, dict) for item in updated
+        ):
+            raise TypeError("conversation mutation must return a list of messages")
+        serialized = _externalize_artifacts(store_dir, conversation_id, updated)
+        _write_json_atomic_unlocked(path, serialized)
+        _garbage_collect_artifacts(store_dir, conversation_id, serialized)
+        return _decode(serialized)
+
+
+def append_conversation_message(
+    store_dir: Path, conversation_id: str, message: dict
+) -> list[dict]:
+    stored = dict(message)
+    return mutate_conversation(
+        store_dir, conversation_id, lambda current: [*current, stored]
+    )
+
+
+def remove_conversation_job(
+    store_dir: Path, conversation_id: str, job_id: str
+) -> list[dict]:
+    return mutate_conversation(
+        store_dir,
+        conversation_id,
+        lambda current: [item for item in current if item.get("job_id") != job_id],
+    )
+
+
+def truncate_conversation_at_job(
+    store_dir: Path,
+    conversation_id: str,
+    job_id: str,
+    *,
+    message_id: Any = None,
+) -> list[dict]:
+    def truncate(current: list[dict]) -> list[dict]:
+        for index, item in enumerate(current):
+            matches_job = bool(job_id) and item.get("job_id") == job_id
+            matches_legacy_id = (
+                message_id is not None and item.get("id") == message_id
+            )
+            if item.get("role") == "user" and (matches_job or matches_legacy_id):
+                return current[:index]
+        # A stale UI must not truncate an unrelated newer history if its target
+        # has already been removed by another session.
+        return current
+
+    return mutate_conversation(store_dir, conversation_id, truncate)
 
 
 def delete_conversation(store_dir: Path, conversation_id: str) -> bool:
     """Delete exactly one locally persisted conversation."""
     path = store_dir / f"{conversation_id}.json"
-    with _path_lock(path):
-        try:
-            path.unlink()
-            path.with_suffix(path.suffix + ".bak").unlink(missing_ok=True)
-            shutil.rmtree(store_dir.parent / "artifacts" / _safe_component(conversation_id), ignore_errors=True)
-            return True
-        except FileNotFoundError:
-            return False
+    with _locked_path(path):
+        backup = path.with_suffix(path.suffix + ".bak")
+        existed = path.is_file() or backup.is_file()
+        path.unlink(missing_ok=True)
+        backup.unlink(missing_ok=True)
+        shutil.rmtree(store_dir.parent / "artifacts" / _safe_component(conversation_id), ignore_errors=True)
+        shutil.rmtree(store_dir.parent / "job_receipts" / _safe_component(conversation_id), ignore_errors=True)
+        return existed
 
 
 def normalize_general_chat_index(value: Any) -> list[dict]:
@@ -205,29 +448,43 @@ def append_job_result(
 ) -> bool:
     """Append a background answer only while its originating user message still exists."""
     path = store_dir / f"{conversation_id}.json"
-    with _path_lock(path):
-        messages = load_conversation(store_dir, conversation_id)
+    with _locked_path(path):
+        messages = _load_conversation_unlocked(
+            store_dir, conversation_id, strict=True
+        )
         user_still_exists = any(
             item.get("role") == "user" and item.get("job_id") == job_id for item in messages
         )
         answer_already_saved = any(
             item.get("role") == "assistant" and item.get("job_id") == job_id for item in messages
         )
-        if not user_still_exists or answer_already_saved:
+        if answer_already_saved:
+            _write_job_receipt(store_dir, conversation_id, job_id)
             return False
-        assistant_message["job_id"] = job_id
-        messages.append(assistant_message)
-        _write_json_atomic(path, _externalize_artifacts(store_dir, conversation_id, messages))
+        if not user_still_exists:
+            return False
+        stored_message = dict(assistant_message)
+        stored_message["job_id"] = job_id
+        user_index = next(
+            index for index, item in enumerate(messages)
+            if item.get("role") == "user" and item.get("job_id") == job_id
+        )
+        messages.insert(user_index + 1, stored_message)
+        serialized = _externalize_artifacts(store_dir, conversation_id, messages)
+        _write_json_atomic_unlocked(path, serialized)
+        _garbage_collect_artifacts(store_dir, conversation_id, serialized)
+        _write_job_receipt(store_dir, conversation_id, job_id)
         return True
 
 
 def load_state(store_dir: Path, state_id: str, default: Any = None) -> Any:
     """Load a persisted workbench state value."""
     path = store_dir / f"{state_id}.json"
-    try:
-        return _decode(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        return default
+    with _locked_path(path):
+        try:
+            return _decode(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            return default
 
 
 def save_state(store_dir: Path, state_id: str, value: Any) -> Path:
@@ -235,6 +492,28 @@ def save_state(store_dir: Path, state_id: str, value: Any) -> Path:
     path = store_dir / f"{state_id}.json"
     _write_json_atomic(path, value)
     return path
+
+
+def mutate_state(
+    store_dir: Path,
+    state_id: str,
+    mutation: Callable[[Any], Any],
+    *,
+    default: Any = None,
+) -> Any:
+    """Atomically mutate the latest state value across app sessions."""
+    path = store_dir / f"{state_id}.json"
+    with _locked_path(path):
+        try:
+            current = _decode(json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            current = default
+        except (OSError, ValueError, TypeError) as exc:
+            # Never let a stale session overwrite an unreadable newer index.
+            raise ValueError(f"state metadata is unreadable: {state_id}") from exc
+        updated = mutation(current)
+        _write_json_atomic_unlocked(path, updated)
+        return updated
 
 
 def as_model_messages(messages: list[dict]) -> list[dict]:

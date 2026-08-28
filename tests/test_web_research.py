@@ -49,6 +49,53 @@ def test_validate_citations_checks_each_sentence_and_evidence():
     assert audit["uncited_sentences"] == 1
 
 
+def test_validate_citations_rejects_unsupported_numeric_claim():
+    sources = [{
+        "citation_id": 1, "title": "BDBU 年度報告",
+        "url": "https://example.com/report",
+        "full_text": "BDBU 2026 年營收成長 20%。",
+    }]
+
+    audit = web_search.validate_citations("BDBU 2026 年營收成長 80%。[S1]", sources)
+
+    assert audit["supported_sentences"] == 0
+    assert audit["invalid_sentences"] == 1
+    assert "80%" in audit["details"][0]["support"][0]["fact_mismatches"]
+
+
+def test_validate_citations_checks_chinese_adjacent_sla_and_date_facts():
+    sources = [{
+        "citation_id": 1,
+        "title": "SLA",
+        "url": "https://example.com/sla",
+        "full_text": "CP4111F03 規定回應低於5秒，日期為2026年12月31日。",
+    }]
+
+    audit = web_search.validate_citations(
+        "CP4111F03 規定回應低於1秒，日期為2026年12月31日。[S1]",
+        sources,
+    )
+
+    mismatches = audit["details"][0]["support"][0]["fact_mismatches"]
+    assert "1秒" in mismatches
+    assert "cp4111f03" not in mismatches
+
+
+def test_validate_citations_accepts_multiple_sources_in_one_bracket():
+    sources = [
+        {"citation_id": 1, "title": "A", "url": "https://example.com/a", "full_text": "藥品庫存每日監測。"},
+        {"citation_id": 2, "title": "B", "url": "https://example.com/b", "full_text": "異常時發送採購通知。"},
+    ]
+
+    audit = web_search.validate_citations(
+        "藥品庫存每日監測，異常時發送採購通知。[S1, S2]",
+        sources,
+    )
+
+    assert audit["details"][0]["citations"] == [1, 2]
+    assert audit["invalid_sentences"] == 0
+
+
 def test_research_plan_uses_multiple_queries_and_keeps_existing_ids(monkeypatch):
     def fake_search(query, _max_results):
         suffix = "a" if query == "市場規模" else "b"
@@ -117,3 +164,14 @@ def test_source_context_respects_total_character_budget():
     context = web_search.sources_as_context(sources, max_text_per_source=2000, max_total_chars=7000)
     assert len(context) <= 7000
     assert "[S1]" in context
+
+
+def test_invalid_registered_source_is_not_exposed_as_snone():
+    invalid = [{
+        "citation_id": None, "citation_error": "invalid_source_url",
+        "title": "bad", "url": "", "snippet": "private",
+    }]
+
+    assert web_search.sources_as_context(invalid) == ""
+    audit = web_search.validate_citations("可驗證的敘述。[S1]", invalid)
+    assert audit["invalid_sentences"] == 1

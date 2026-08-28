@@ -1,5 +1,5 @@
 from src.bdbu_agent.document_checkpoints import DocumentCheckpointStore, document_run_key
-from src.bdbu_agent.document_ir import parse_document_ir
+from src.bdbu_agent.document_ir import DocumentBlock, DocumentIR, DocumentSection, parse_document_ir
 import sqlite3
 
 
@@ -54,7 +54,11 @@ def test_document_ir_checkpoint_round_trip_and_legacy_migration(tmp_path):
     assert loaded.sections[0].blocks[0].text == "完整內容"
 
     store.save("legacy", 0, 0, ["chapter1"], "[[SECTION:chapter1]]\n舊格式內容")
-    migrated = store.load_ir("legacy", 0, 0, expected_sections=["chapter1"])
+    migrated = store.load_ir(
+        "legacy", 0, 0,
+        expected_sections=["chapter1"],
+        allow_legacy_migration=True,
+    )
     assert migrated is not None
     assert migrated.sections[0].blocks[0].text == "舊格式內容"
 
@@ -79,9 +83,95 @@ def test_single_section_checkpoint_migrates_from_old_multi_section_row(tmp_path)
     )
     store.save_ir("old-run", 0, 0, ["first", "second"], old)
 
-    migrated = store.load_section_from_run("old-run", 0, "second")
+    migrated = store.load_section_from_run(
+        "old-run", 0, "second", allow_legacy_migration=True
+    )
 
     assert migrated is not None
     assert [section.section_id for section in migrated.sections] == ["second"]
     assert migrated.sections[0].blocks[0].text == "第二章"
     assert migrated.warnings[-1]["code"] == "migrated_multi_section_checkpoint"
+
+
+def test_legacy_checkpoint_is_isolated_until_explicit_migration(tmp_path):
+    store = DocumentCheckpointStore(tmp_path / "checkpoints.sqlite3")
+    store.save("legacy", 0, 0, ["chapter1"], "[[SECTION:chapter1]]\n舊內容")
+
+    assert store.load_ir("legacy", 0, 0, expected_sections=["chapter1"]) is None
+    with sqlite3.connect(tmp_path / "checkpoints.sqlite3") as connection:
+        status = connection.execute(
+            "SELECT status FROM document_chapters WHERE run_key='legacy'"
+        ).fetchone()[0]
+    assert status == "needs_repair"
+
+
+def test_invalid_checkpoint_is_saved_as_needs_repair_and_never_loaded(tmp_path):
+    store = DocumentCheckpointStore(tmp_path / "checkpoints.sqlite3")
+    contract = [{
+        "section_id": "requirements",
+        "tables": [{
+            "table_id": "req_table",
+            "section_id": "requirements",
+            "required": True,
+            "fields": [{"field_id": "id"}, {"field_id": "description"}],
+        }],
+    }]
+    invalid = DocumentIR(sections=[DocumentSection(
+        "requirements",
+        blocks=[DocumentBlock("paragraph", text="只有正文，缺少必填表格")],
+    )])
+    audit = store.save_ir(
+        "strict", 0, 0, ["requirements"], invalid,
+        expected_sections=contract,
+        allowed_tables=contract[0]["tables"],
+    )
+
+    assert audit["status"] == "failed"
+    assert store.load_ir(
+        "strict", 0, 0,
+        expected_sections=contract,
+        allowed_tables=contract[0]["tables"],
+    ) is None
+    assert store.progress("strict") == {
+        "completed": 0,
+        "needs_repair": 1,
+        "chapters": store.progress("strict")["chapters"],
+    }
+
+
+def test_run_key_uses_content_and_system_contract_identity():
+    templates = [{"name": "template.docx", "data": b"template"}]
+    base = document_run_key(
+        "request", "model", templates,
+        job_spec={"system_sha256": "a", "knowledge": [{"content_sha256": "one"}]},
+    )
+    assert base != document_run_key(
+        "request", "model", templates,
+        job_spec={"system_sha256": "b", "knowledge": [{"content_sha256": "one"}]},
+    )
+    assert base != document_run_key(
+        "request", "model", templates,
+        job_spec={"system_sha256": "a", "knowledge": [{"content_sha256": "two"}]},
+    )
+
+
+def test_unfinished_received_attempt_is_marked_orphaned_on_restart(tmp_path):
+    database = tmp_path / "checkpoints.sqlite3"
+    store = DocumentCheckpointStore(database)
+    store.record_attempt(
+        "run", 0, 0, 1, ["section"], raw_output="raw",
+        status="received",
+    )
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE document_chapter_attempts SET updated_at=datetime('now','-10 minutes')"
+        )
+
+    DocumentCheckpointStore(database)
+
+    with sqlite3.connect(database) as connection:
+        status, error = connection.execute(
+            "SELECT status,error FROM document_chapter_attempts"
+        ).fetchone()
+    assert status == "orphaned"
+    assert "before DocumentIR validation" in error

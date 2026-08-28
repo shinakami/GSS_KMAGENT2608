@@ -1,10 +1,12 @@
 from io import BytesIO
 from copy import copy
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 from docx import Document
 from docx.shared import RGBColor, Inches, Pt
+from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from PIL import Image
 from docx.oxml import OxmlElement
@@ -21,6 +23,7 @@ from src.bdbu_agent.office_toolchain import (
     audit_docx_permanent_anchors,
     convert_docx_to_pdf,
     extract_docx_section_map,
+    extract_docx_position_map,
     extract_docx_template_schema,
     insert_document_assets,
     audit_document_navigation,
@@ -48,6 +51,47 @@ def test_docx_preflight_compiles_sections_and_tables():
     assert audit["compatible"] is True
     assert audit["sections"] == 1
     assert audit["tables"] == 1
+    assert audit["compiled_data"] == source.getvalue()
+
+
+def test_docx_preflight_repairs_duplicate_zero_nonvisual_ids_before_strict_validation():
+    document = Document()
+    paragraph = document.add_paragraph("drawing ids")
+    for _index in range(2):
+        drawing = OxmlElement("w:drawing")
+        inline = OxmlElement("wp:inline")
+        doc_property = OxmlElement("wp:docPr")
+        doc_property.set("id", "0")
+        doc_property.set("name", "duplicate")
+        picture = OxmlElement("pic:pic")
+        picture_property = OxmlElement("pic:cNvPr")
+        picture_property.set("id", "0")
+        picture_property.set("name", "duplicate")
+        picture.append(picture_property)
+        inline.extend([doc_property, picture])
+        drawing.append(inline)
+        paragraph._p.append(drawing)
+    stream = BytesIO()
+    document.save(stream)
+
+    audit = preflight_docx_template(stream.getvalue(), "repairable.docx")
+
+    assert audit["compatible"] is True
+    assert audit["template_repairs"]["count"] == 4
+    assert any("重新編號" in warning for warning in audit["warnings"])
+    assert validate_docx_package(audit["compiled_data"])["status"] == "valid"
+
+
+def test_real_cp4111_template_is_repaired_without_mocking_preflight():
+    path = Path(r"C:\Users\shina_chung\Downloads\CP4111F03-系統需求分析規格書v5.1.docx")
+    if not path.is_file():
+        pytest.skip("real CP4111 regression template is unavailable")
+
+    audit = preflight_docx_template(path.read_bytes(), path.name)
+
+    assert audit["compatible"] is True
+    assert audit["template_repairs"]["count"] >= 1
+    assert validate_docx_package(audit["compiled_data"])["status"] == "valid"
 
 
 def test_docx_replacement_preserves_package_and_cross_run_text():
@@ -378,6 +422,56 @@ def test_writer_scales_changed_table_to_page_width_and_persists_anchors():
     assert extract_docx_section_map(output)[0]["source"] == "bookmark"
 
 
+def test_table_width_uses_its_own_section_and_unchanged_table_grid_is_not_rewritten():
+    document = Document()
+    first_section = document.sections[0]
+    first_section.orientation = WD_ORIENT.LANDSCAPE
+    first_section.page_width = Inches(11)
+    first_section.page_height = Inches(8.5)
+    document.add_heading("Landscape", level=1)
+    landscape_table = document.add_table(rows=2, cols=2)
+    landscape_table.cell(0, 0).text = "name"
+    landscape_table.cell(0, 1).text = "description"
+    for cell in landscape_table.rows[1].cells:
+        cell.text = ""
+        cell.width = Inches(4)
+    document.add_section(WD_SECTION.NEW_PAGE)
+    document.add_heading("Portrait", level=1)
+    portrait_table = document.add_table(rows=2, cols=2)
+    portrait_table.cell(0, 0).text = "key"
+    portrait_table.cell(0, 1).text = "value"
+    portrait_table.cell(1, 0).text = "existing"
+    portrait_table.cell(1, 1).text = "must stay"
+    for cell in portrait_table.rows[1].cells:
+        cell.width = Inches(4)
+    stream = BytesIO()
+    document.save(stream)
+    contract = extract_docx_template_schema(stream.getvalue())["tables"][0]
+
+    def grids(data):
+        from lxml import etree
+        with ZipFile(BytesIO(data)) as archive:
+            root = etree.fromstring(archive.read("word/document.xml"))
+        return [
+            table.xpath(".//*[local-name()='gridCol']/@w:w", namespaces={
+                "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+            })
+            for table in root.xpath("//*[local-name()='body']/*[local-name()='tbl']")
+        ]
+
+    before_grids = grids(stream.getvalue())
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\nname | description\n--- | ---\nA | B\n[[END_TABLE]]",
+    )
+    after_grids = grids(output)
+    geometry = audit["table_mapping"]["geometry"][0]
+
+    assert geometry["usable_width"] > 10_000
+    assert geometry["changed"] is False
+    assert after_grids[1] == before_grids[1]
+
+
 def test_docx_to_pdf_conversion_uses_office_layout_engine():
     document = Document()
     document.add_heading("Template-preserving PDF", level=1)
@@ -414,6 +508,151 @@ def test_duplicate_heading_titles_compile_to_distinct_permanent_section_ids():
     assert len({item["section_id"] for item in matching}) == 2
     assert all(item["collision_resolved"] for item in matching)
     assert all(item["permanent_id"].startswith("S") for item in matching)
+
+
+def test_duplicate_heading_collision_ids_survive_write_and_position_round_trip():
+    source = Document()
+    source.add_heading("需求說明", level=1)
+    source.add_paragraph("第一個定位")
+    source.add_heading("需求說明", level=1)
+    source.add_paragraph("第二個定位")
+    stream = BytesIO()
+    source.save(stream)
+    original_sections = extract_docx_section_map(stream.getvalue())
+    section_ids = [item["section_id"] for item in original_sections]
+
+    output, _audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[SECTION:{section_ids[0]}]]\n第一章新內容\n"
+        f"[[SECTION:{section_ids[1]}]]\n第二章新內容",
+    )
+    round_trip_ids = [item["section_id"] for item in extract_docx_section_map(output)]
+    positions = extract_docx_position_map(output)["sections"]
+
+    assert round_trip_ids == section_ids
+    assert "第一章新內容" in positions[section_ids[0]]
+    assert "第二章新內容" in positions[section_ids[1]]
+    assert validate_docx_package(output)["status"] == "valid"
+
+
+def test_front_matter_table_has_synthetic_section_and_is_filled_without_appending_to_end():
+    source = Document()
+    source.add_paragraph("封面摘要")
+    table = source.add_table(rows=2, cols=4)
+    for row, labels in zip(table.rows, (("專案名稱", "", "版本", ""), ("負責單位", "", "日期", ""))):
+        for cell, value in zip(row.cells, labels):
+            cell.text = value
+    source.add_heading("本文", level=1)
+    source.add_paragraph("本文舊內容")
+    stream = BytesIO()
+    source.save(stream)
+    schema = extract_docx_template_schema(stream.getvalue())
+    front = schema["sections"][0]
+    contract = front["tables"][0]
+    fields = [field["field_id"] for field in contract["fields"]]
+
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        "[[SECTION:document]]\n封面新摘要\n"
+        f"[[TABLE:{contract['table_id']}]]\n"
+        + " | ".join(fields)
+        + "\n"
+        + " | ".join("---" for _ in fields)
+        + "\n藥品監測 | 5.1 | BDBU | 2026-08-28\n[[END_TABLE]]",
+    )
+    result = Document(BytesIO(output))
+    position_map = extract_docx_position_map(output)
+
+    assert front["section_id"] == "document" and front["synthetic"] is True
+    assert contract["required"] is True
+    assert result.paragraphs[0].text == "封面新摘要"
+    assert result.paragraphs[-1].text == "本文舊內容"
+    assert audit["table_mapping"]["required_failures"] == []
+    assert "藥品監測" in position_map["tables"][contract["table_id"]]
+    assert audit_docx_permanent_anchors(output, schema)["status"] == "pass"
+
+
+def test_gridspan_record_table_maps_logical_columns_without_overwriting_middle_cell():
+    source = Document()
+    source.add_heading("需求", level=1)
+    table = source.add_table(rows=2, cols=3)
+    merged_header = table.cell(0, 0).merge(table.cell(0, 1))
+    merged_header.text = "需求摘要"
+    table.cell(0, 2).text = "Owner"
+    for cell in table.rows[1].cells:
+        cell.text = ""
+    stream = BytesIO()
+    source.save(stream)
+    contract = extract_docx_template_schema(stream.getvalue())["tables"][0]
+
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n"
+        + " | ".join(field["field_id"] for field in contract["fields"])
+        + "\n--- | ---\n供應風險預警 | BDBU\n[[END_TABLE]]",
+    )
+    result = Document(BytesIO(output))
+
+    assert contract["layout"] == "records"
+    assert [field["grid_column"] for field in contract["fields"]] == [0, 2]
+    assert result.tables[0].cell(1, 0).text == "供應風險預警"
+    assert result.tables[0].cell(1, 1).text == ""
+    assert result.tables[0].cell(1, 2).text == "BDBU"
+    assert audit["table_mapping"]["unmatched_fields"] == []
+
+
+def test_vmerge_continuation_is_never_overwritten_as_an_independent_record_cell():
+    source = Document()
+    source.add_heading("垂直合併", level=1)
+    table = source.add_table(rows=3, cols=2)
+    table.cell(0, 0).text = "id"
+    table.cell(0, 1).text = "description"
+    table.cell(1, 0).merge(table.cell(2, 0)).text = ""
+    table.cell(1, 1).text = ""
+    table.cell(2, 1).text = ""
+    stream = BytesIO()
+    source.save(stream)
+    contract = extract_docx_template_schema(stream.getvalue())["tables"][0]
+
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n"
+        "id | description\n--- | ---\nR1 | first\nR2 | second\n[[END_TABLE]]",
+    )
+    result = Document(BytesIO(output))
+    unmatched = audit["table_mapping"]["unmatched_fields"]
+
+    assert contract["has_vertical_merge"] is True
+    assert contract["required"] is False
+    assert result.tables[0].cell(1, 0).text == "R1"
+    assert "R2" not in result.tables[0].cell(2, 0).text
+    assert any(item["field"] == "id" for item in unmatched)
+
+
+def test_exact_table_id_wins_when_normalized_aliases_collide():
+    source = Document()
+    source.add_heading("資料", level=1)
+    for table_id in ("risk-table", "risktable"):
+        table = source.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "value"
+        table.cell(0, 1).text = "note"
+        table.cell(1, 0).text = ""
+        table.cell(1, 1).text = ""
+        caption = OxmlElement("w:tblCaption")
+        caption.set(qn("w:val"), f"BDBU_TABLE:{table_id}")
+        table._tbl.tblPr.append(caption)
+    stream = BytesIO()
+    source.save(stream)
+
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        "[[TABLE:risk-table]]\nvalue | note\n--- | ---\nfirst only | selected\n[[END_TABLE]]",
+    )
+    result = Document(BytesIO(output))
+
+    assert result.tables[0].cell(1, 0).text == "first only"
+    assert result.tables[1].cell(1, 0).text == ""
+    assert audit["table_mapping"]["matched_tables"] == 1
 
 
 def test_word_writer_preserves_mixed_run_formatting_during_replacement():
@@ -711,3 +950,282 @@ def test_unmatched_explicit_section_is_preserved_at_document_end():
     rendered = Document(BytesIO(output))
     assert "不可遺失的新內容" in "\n".join(p.text for p in rendered.paragraphs)
     assert audit["fallback_appended_blocks"] == 1
+
+
+def test_sdt_wrapped_table_uses_same_schema_writer_and_round_trip_locator():
+    document = Document()
+    document.add_heading("需求表", level=1)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "name"
+    table.cell(0, 1).text = "description"
+    table.cell(1, 0).text = "old"
+    table.cell(1, 1).text = "old description"
+    table_xml = table._tbl
+    parent = table_xml.getparent()
+    position = parent.index(table_xml)
+    parent.remove(table_xml)
+    sdt = OxmlElement("w:sdt")
+    properties = OxmlElement("w:sdtPr")
+    identifier = OxmlElement("w:id")
+    identifier.set(qn("w:val"), "91")
+    properties.append(identifier)
+    content = OxmlElement("w:sdtContent")
+    content.append(table_xml)
+    sdt.extend([properties, content])
+    parent.insert(position, sdt)
+    stream = BytesIO()
+    document.save(stream)
+
+    schema = extract_docx_template_schema(stream.getvalue())
+    table_id = schema["tables"][0]["table_id"]
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[TABLE:{table_id}]]\n|name|description|\n|---|---|\n|New|Written through SDT|\n[[END_TABLE]]",
+    )
+    positions = extract_docx_position_map(output)
+
+    assert audit["table_mapping"]["matched_tables"] == 1
+    assert "New" in positions["tables"][table_id]
+    assert "Written through SDT" in positions["tables"][table_id]
+    assert validate_docx_package(output)["status"] == "valid"
+
+
+def test_filled_form_round_trip_uses_immutable_schema_for_cloned_occurrences():
+    document = Document()
+    document.add_heading("人員資料", level=1)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "姓名"
+    table.cell(0, 1).text = ""
+    table.cell(1, 0).text = "部門"
+    table.cell(1, 1).text = ""
+    stream = BytesIO()
+    document.save(stream)
+    schema = extract_docx_template_schema(stream.getvalue())
+    contract = schema["tables"][0]
+    assert contract["layout"] == "form"
+
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n"
+        "|姓名|部門|\n|---|---|\n|王小明|BDBU|\n|陳小華|GSS|\n[[END_TABLE]]",
+    )
+    positions = extract_docx_position_map(output, template_schema=schema)
+    cells = positions["table_cells"][contract["table_id"]]
+
+    assert audit["table_mapping"]["inserted_tables"] == 1
+    assert [
+        (item["record_index"], item["field_id"], item["text"]) for item in cells
+    ] == [
+        (0, "姓名", "王小明"),
+        (0, "部門", "BDBU"),
+        (1, "姓名", "陳小華"),
+        (1, "部門", "GSS"),
+    ]
+    assert validate_docx_package(output)["status"] == "valid"
+
+
+def test_cell_writer_clears_all_old_paragraphs_instead_of_leaking_tail_text():
+    document = Document()
+    document.add_heading("資料表", level=1)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "name"
+    table.cell(0, 1).text = "description"
+    table.cell(1, 0).text = "old name"
+    table.cell(1, 1).text = "OLD_ONE"
+    table.cell(1, 1).add_paragraph("OLD_TWO")
+    stream = BytesIO()
+    document.save(stream)
+    table_id = extract_docx_template_schema(stream.getvalue())["tables"][0]["table_id"]
+
+    output, _audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[TABLE:{table_id}]]\n|name|description|\n|---|---|\n|New|NEW_ONLY|\n[[END_TABLE]]",
+    )
+    result = Document(BytesIO(output))
+
+    assert result.tables[0].cell(1, 1).text.strip() == "NEW_ONLY"
+    assert "OLD_ONE" not in result.tables[0].cell(1, 1).text
+    assert "OLD_TWO" not in result.tables[0].cell(1, 1).text
+
+
+def test_cloned_form_tables_reassign_bookmark_sdt_drawing_and_paragraph_ids():
+    document = Document()
+    document.add_heading("人員", level=1)
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "name"
+    value_paragraph = table.cell(0, 1).paragraphs[0]._p
+    run_sdt = OxmlElement("w:sdt")
+    sdt_properties = OxmlElement("w:sdtPr")
+    sdt_id = OxmlElement("w:id")
+    sdt_id.set(qn("w:val"), "42")
+    sdt_properties.append(sdt_id)
+    data_binding = OxmlElement("w:dataBinding")
+    data_binding.set(qn("w:xpath"), "/root/name")
+    sdt_properties.append(data_binding)
+    sdt_content = OxmlElement("w:sdtContent")
+    sdt_content.append(OxmlElement("w:r"))
+    run_sdt.extend([sdt_properties, sdt_content])
+    value_paragraph.append(run_sdt)
+    label_paragraph = table.cell(0, 0).paragraphs[0]._p
+    label_paragraph.set(qn("w14:paraId"), "A1B2C3D4")
+    bookmark_start = OxmlElement("w:bookmarkStart")
+    bookmark_start.set(qn("w:id"), "5")
+    bookmark_start.set(qn("w:name"), "label_anchor")
+    bookmark_end = OxmlElement("w:bookmarkEnd")
+    bookmark_end.set(qn("w:id"), "5")
+    label_paragraph.insert(0, bookmark_start)
+    label_paragraph.append(bookmark_end)
+    hyperlink = OxmlElement("w:hyperlink")
+    hyperlink.set(qn("w:anchor"), "label_anchor")
+    hyperlink_run = OxmlElement("w:r")
+    hyperlink_text = OxmlElement("w:t")
+    hyperlink_text.text = ""
+    hyperlink_run.append(hyperlink_text)
+    hyperlink.append(hyperlink_run)
+    label_paragraph.append(hyperlink)
+    field_run = OxmlElement("w:r")
+    instruction = OxmlElement("w:instrText")
+    instruction.text = " REF label_anchor "
+    field_run.append(instruction)
+    label_paragraph.append(field_run)
+    drawing = OxmlElement("w:drawing")
+    drawing_property = OxmlElement("wp:docPr")
+    drawing_property.set("id", "7")
+    drawing_property.set("name", "label drawing")
+    drawing.append(drawing_property)
+    label_paragraph.append(drawing)
+    stream = BytesIO()
+    document.save(stream)
+    table_id = extract_docx_template_schema(stream.getvalue())["tables"][0]["table_id"]
+
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[TABLE:{table_id}]]\n|name|\n|---|\n|Alice|\n|Bob|\n[[END_TABLE]]",
+    )
+
+    assert audit["table_mapping"]["inserted_tables"] == 1
+    assert validate_docx_package(output)["status"] == "valid"
+    with ZipFile(BytesIO(output)) as archive:
+        from lxml import etree
+        root = etree.fromstring(archive.read("word/document.xml"))
+    id_groups = [
+        root.xpath("//*[local-name()='sdtPr']/*[local-name()='id']/@w:val", namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}),
+        root.xpath("//*[local-name()='bookmarkStart']/@w:id", namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}),
+        root.xpath("//*[local-name()='docPr']/@id"),
+        root.xpath("//*[local-name()='p']/@w14:paraId", namespaces={"w14": "http://schemas.microsoft.com/office/word/2010/wordml"}),
+    ]
+    for values in id_groups:
+        assert len(values) == len(set(values))
+    assert root.xpath("count(//*[local-name()='dataBinding'])") == 0.0
+    tables = root.xpath("//*[local-name()='body']/*[local-name()='tbl']")
+    assert len(tables) == 2
+    for cloned_table in tables:
+        bookmark_name = cloned_table.xpath(
+            "string(.//*[local-name()='bookmarkStart'][1]/@w:name)",
+            namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"},
+        )
+        assert cloned_table.xpath(
+            "string(.//*[local-name()='hyperlink'][1]/@w:anchor)",
+            namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"},
+        ) == bookmark_name
+        assert bookmark_name in "".join(cloned_table.xpath(".//*[local-name()='instrText']/text()"))
+
+
+def test_cloned_nested_table_caption_skips_existing_clone_id_collision():
+    document = Document()
+    document.add_heading("人員", level=1)
+    outer = document.add_table(rows=1, cols=2)
+    outer.cell(0, 0).text = "name"
+    outer.cell(0, 1).text = ""
+    nested = outer.cell(0, 1).add_table(rows=1, cols=1)
+    nested.cell(0, 0).text = ""
+    nested_caption = OxmlElement("w:tblCaption")
+    nested_caption.set(qn("w:val"), "BDBU_TABLE:nested")
+    nested._tbl.tblPr.append(nested_caption)
+    reserved = document.add_table(rows=1, cols=1)
+    reserved.cell(0, 0).text = "reserved"
+    reserved_caption = OxmlElement("w:tblCaption")
+    reserved_caption.set(qn("w:val"), "BDBU_TABLE:nested__clone_1")
+    reserved._tbl.tblPr.append(reserved_caption)
+    stream = BytesIO()
+    document.save(stream)
+    outer_contract = extract_docx_template_schema(stream.getvalue())["tables"][0]
+
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[TABLE:{outer_contract['table_id']}]]\n"
+        "name | unused\n--- | ---\nAlice | x\nBob | y\n[[END_TABLE]]",
+    )
+    with ZipFile(BytesIO(output)) as archive:
+        from lxml import etree
+        root = etree.fromstring(archive.read("word/document.xml"))
+    captions = root.xpath(
+        "//*[local-name()='tblCaption']/@w:val",
+        namespaces={"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"},
+    )
+
+    assert audit["table_mapping"]["inserted_tables"] == 1
+    assert "BDBU_TABLE:nested__clone_1" in captions
+    assert "BDBU_TABLE:nested__clone_2" in captions
+    assert validate_docx_package(output)["status"] == "valid"
+
+
+def test_docx_package_validator_rejects_missing_relationship_and_duplicate_bookmarks():
+    document = Document()
+    paragraph = document.add_paragraph("body")
+    for name in ("one", "two"):
+        start = OxmlElement("w:bookmarkStart")
+        start.set(qn("w:id"), "12")
+        start.set(qn("w:name"), name)
+        end = OxmlElement("w:bookmarkEnd")
+        end.set(qn("w:id"), "12")
+        paragraph._p.extend([start, end])
+    stream = BytesIO()
+    document.save(stream)
+    with pytest.raises(ValueError, match="bookmark"):
+        validate_docx_package(stream.getvalue())
+
+    clean = Document()
+    clean.add_paragraph("body")
+    clean_stream = BytesIO()
+    clean.save(clean_stream)
+    damaged = BytesIO()
+    with ZipFile(BytesIO(clean_stream.getvalue()), "r") as source, ZipFile(damaged, "w") as target:
+        for item in source.infolist():
+            payload = source.read(item.filename)
+            if item.filename == "word/_rels/document.xml.rels":
+                payload = payload.replace(b'Target="styles.xml"', b'Target="missing-styles.xml"')
+            target.writestr(item, payload)
+    with pytest.raises(ValueError, match="relationship target"):
+        validate_docx_package(damaged.getvalue())
+
+
+def test_table_caption_declares_required_fields_min_rows_and_column_contract():
+    document = Document()
+    document.add_heading("人員", level=1)
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "name"
+    table.cell(0, 1).text = "description"
+    caption = OxmlElement("w:tblCaption")
+    caption.set(
+        qn("w:val"),
+        "BDBU_TABLE:people;required=true;min_rows=2;required_fields=name",
+    )
+    table._tbl.tblPr.append(caption)
+    stream = BytesIO()
+    document.save(stream)
+
+    contract = extract_docx_template_schema(stream.getvalue())["tables"][0]
+
+    assert contract["table_id"] == "people"
+    assert contract["required"] is True
+    assert contract["min_rows"] == 2
+    assert contract["columns"] == 2
+    assert [field["field_id"] for field in contract["fields"] if field["required"]] == ["name"]
+    _output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        "[[TABLE:people]]\n|name|description|\n|---|---|\n|Alice|Owner|\n[[END_TABLE]]",
+    )
+    assert audit["table_mapping"]["min_rows_failures"] == [
+        {"table_id": "people", "required": 2, "actual": 1}
+    ]

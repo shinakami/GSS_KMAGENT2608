@@ -16,6 +16,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Iterable
 
+from .sqlite_utils import sqlite_connection
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -111,10 +113,8 @@ class RunStore:
         self._lock = threading.RLock()
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=15)
-        connection.row_factory = sqlite3.Row
-        return connection
+    def _connect(self):
+        return sqlite_connection(self.path, timeout=15, row_factory=sqlite3.Row)
 
     def _initialize(self) -> None:
         with self._lock, self._connect() as connection:
@@ -246,4 +246,3 @@ class RunStore:
                 "created_at": row["created_at"],
             } for row in events],
         )
-

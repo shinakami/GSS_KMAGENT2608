@@ -1,12 +1,14 @@
-import heapq
-import itertools
+import copy
 import os
+import re
 import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit, urlunsplit
 
 from openai import BadRequestError
 
@@ -16,87 +18,43 @@ from .token_budget import budget_for_model
 
 
 MODEL_PRIORITY_INTERACTIVE = 10
+MODEL_PRIORITY_EMBEDDING_QUERY = 20
 MODEL_PRIORITY_STANDARD = 50
 MODEL_PRIORITY_DOCUMENT = 90
+MODEL_PRIORITY_EMBEDDING_INDEX = 95
 MODEL_PRIORITY_KEEPALIVE = 100
+
+_queue_database_init_lock = threading.Lock()
+_initialized_queue_databases: set[Path] = set()
 
 
 class _ModelServiceQueue:
-    """One active request per endpoint, selected from a cancellable priority queue."""
+    """One globally ordered request queue per endpoint.
+
+    Older versions selected a local winner first and only then entered the
+    cross-process queue.  A low-priority local winner could consequently hide a
+    later interactive request from the global scheduler.  Every contender now
+    enters the durable queue directly, so there is only one ordering decision.
+    """
 
     def __init__(self, service_key: str = "default"):
-        self._condition = threading.Condition()
-        self._waiting: list[tuple[int, int, dict]] = []
-        self._sequence = itertools.count()
-        self._active = False
-        self._cross_process = _CrossProcessModelLease(service_key=service_key)
+        self.service_key = service_key
 
     def acquire(
         self,
         priority: int,
         cancelled: Callable[[], bool] | None,
         queue_update: Callable[[int, float], None] | None,
-    ) -> None:
-        ticket = {"cancelled": False}
-        entry = (int(priority), next(self._sequence), ticket)
-        started = time.monotonic()
-        next_notice = started
-        with self._condition:
-            heapq.heappush(self._waiting, entry)
-            self._condition.notify_all()
+    ) -> "_CrossProcessModelLease":
+        lease = _CrossProcessModelLease(service_key=self.service_key)
+        lease.acquire(
+            priority=priority, cancelled=cancelled, queue_update=queue_update
+        )
+        return lease
 
-        while True:
-            notice = None
-            with self._condition:
-                if cancelled and cancelled():
-                    ticket["cancelled"] = True
-                    self._discard_cancelled()
-                    self._condition.notify_all()
-                    raise InterruptedError("model request cancelled while queued")
-
-                self._discard_cancelled()
-                if not self._active and self._waiting and self._waiting[0] is entry:
-                    heapq.heappop(self._waiting)
-                    self._active = True
-                    break
-
-                now = time.monotonic()
-                if queue_update and now >= next_notice:
-                    ordered = sorted(item for item in self._waiting if not item[2]["cancelled"])
-                    position = next(
-                        (index + 1 for index, item in enumerate(ordered) if item is entry),
-                        len(ordered),
-                    )
-                    notice = (position, now - started)
-                    next_notice = now + 10.0
-                self._condition.wait(timeout=0.1)
-
-            if notice:
-                try:
-                    queue_update(*notice)
-                except Exception:
-                    pass
-        try:
-            self._cross_process.acquire(
-                priority=priority, cancelled=cancelled, queue_update=queue_update
-            )
-        except Exception:
-            with self._condition:
-                self._active = False
-                self._condition.notify_all()
-            raise
-
-    def _discard_cancelled(self) -> None:
-        while self._waiting and self._waiting[0][2]["cancelled"]:
-            heapq.heappop(self._waiting)
-
-    def release(self) -> None:
-        self._cross_process.release()
-        with self._condition:
-            if not self._active:
-                return
-            self._active = False
-            self._condition.notify_all()
+    @staticmethod
+    def release(lease: "_CrossProcessModelLease") -> None:
+        lease.release()
 
 
 class _CrossProcessModelLease:
@@ -109,6 +67,9 @@ class _CrossProcessModelLease:
 
     LEASE_SECONDS = 20.0
     STALE_TICKET_SECONDS = 30.0
+    POLL_SECONDS = 0.25
+    AGING_INTERVAL_SECONDS = 30.0
+    AGING_STEP = 5
 
     def __init__(self, database: Path | None = None, *, service_key: str = "default"):
         configured = os.getenv("BDBU_MODEL_QUEUE_DB", "").strip()
@@ -119,33 +80,84 @@ class _CrossProcessModelLease:
         self.owner = f"{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex}"
         self.service_key = ""
         self.configured_service_key = service_key
-        self._stop = threading.Event()
+        self._stop: threading.Event | None = None
         self._heartbeat: threading.Thread | None = None
+        self._lost = threading.Event()
+        self._lease_deadline = 0.0
+        self.release_error: str | None = None
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.database, timeout=5, isolation_level=None)
+    @contextmanager
+    def _connect(self):
+        connection = sqlite3.connect(self.database, timeout=5, isolation_level=None)
+        try:
+            yield connection
+            if connection.in_transaction:
+                connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def _initialize(self) -> None:
-        with self._connect() as connection:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS model_queue_tickets(
-                    ticket_id TEXT PRIMARY KEY, service_key TEXT NOT NULL,
-                    priority INTEGER NOT NULL, sequence_ns INTEGER NOT NULL,
-                    touched_at REAL NOT NULL
-                )"""
-            )
-            connection.execute(
-                """CREATE INDEX IF NOT EXISTS idx_model_queue_order
-                   ON model_queue_tickets(service_key,priority,sequence_ns)"""
-            )
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS model_service_leases(
-                    service_key TEXT PRIMARY KEY, owner TEXT NOT NULL,
-                    expires_at REAL NOT NULL
-                )"""
-            )
+        resolved = self.database.resolve()
+        with _queue_database_init_lock:
+            if resolved in _initialized_queue_databases and resolved.is_file():
+                try:
+                    with self._connect() as connection:
+                        tables = {
+                            row[0] for row in connection.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            )
+                        }
+                        columns = {
+                            row[1] for row in connection.execute(
+                                "PRAGMA table_info(model_queue_tickets)"
+                            )
+                        }
+                    if {
+                        "model_queue_tickets", "model_service_leases"
+                    }.issubset(tables) and "created_at" in columns:
+                        return
+                except sqlite3.Error:
+                    pass
+                _initialized_queue_databases.discard(resolved)
+            with self._connect() as connection:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS model_queue_tickets(
+                            ticket_id TEXT PRIMARY KEY, service_key TEXT NOT NULL,
+                            priority INTEGER NOT NULL, sequence_ns INTEGER NOT NULL,
+                            touched_at REAL NOT NULL, created_at REAL
+                        )"""
+                    )
+                    columns = {
+                        row[1] for row in connection.execute("PRAGMA table_info(model_queue_tickets)")
+                    }
+                    if "created_at" not in columns:
+                        connection.execute("ALTER TABLE model_queue_tickets ADD COLUMN created_at REAL")
+                    connection.execute(
+                        "UPDATE model_queue_tickets SET created_at=touched_at WHERE created_at IS NULL"
+                    )
+                    connection.execute(
+                        """CREATE INDEX IF NOT EXISTS idx_model_queue_order
+                           ON model_queue_tickets(service_key,priority,sequence_ns)"""
+                    )
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS model_service_leases(
+                            service_key TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                            expires_at REAL NOT NULL
+                        )"""
+                    )
+                    connection.commit()
+                except Exception:
+                    connection.rollback()
+                    raise
+            _initialized_queue_databases.add(resolved)
 
     def acquire(
         self,
@@ -155,14 +167,19 @@ class _CrossProcessModelLease:
         queue_update: Callable[[int, float], None] | None,
     ) -> None:
         self.service_key = self.configured_service_key
+        self._lost.clear()
+        self.release_error = None
         ticket_id = self.owner + "-" + uuid.uuid4().hex
         sequence_ns = time.time_ns()
+        created_at = time.time()
         started = time.monotonic()
         next_notice = started
         with self._connect() as connection:
             connection.execute(
-                "INSERT INTO model_queue_tickets VALUES(?,?,?,?,?)",
-                (ticket_id, self.service_key, int(priority), sequence_ns, time.time()),
+                """INSERT INTO model_queue_tickets
+                   (ticket_id,service_key,priority,sequence_ns,touched_at,created_at)
+                   VALUES(?,?,?,?,?,?)""",
+                (ticket_id, self.service_key, int(priority), sequence_ns, created_at, created_at),
             )
         while True:
             if cancelled and cancelled():
@@ -176,20 +193,42 @@ class _CrossProcessModelLease:
                 with self._connect() as connection:
                     connection.execute("BEGIN IMMEDIATE")
                     connection.execute(
-                        "DELETE FROM model_queue_tickets WHERE touched_at<?",
-                        (now_wall - self.STALE_TICKET_SECONDS,),
+                        """DELETE FROM model_queue_tickets
+                           WHERE touched_at<? AND ticket_id<>?""",
+                        (now_wall - self.STALE_TICKET_SECONDS, ticket_id),
                     )
                     connection.execute(
                         "DELETE FROM model_service_leases WHERE expires_at<?", (now_wall,)
                     )
-                    connection.execute(
+                    updated = connection.execute(
                         "UPDATE model_queue_tickets SET touched_at=? WHERE ticket_id=?",
                         (now_wall, ticket_id),
                     )
+                    if updated.rowcount == 0:
+                        # Another process may have considered this waiter stale
+                        # during a long OS pause.  Recreate the same logical
+                        # ticket instead of waiting forever for a missing row.
+                        connection.execute(
+                            """INSERT INTO model_queue_tickets
+                               (ticket_id,service_key,priority,sequence_ns,touched_at,created_at)
+                               VALUES(?,?,?,?,?,?)""",
+                            (
+                                ticket_id, self.service_key, int(priority),
+                                sequence_ns, now_wall, created_at,
+                            ),
+                        )
                     ordered = connection.execute(
                         """SELECT ticket_id FROM model_queue_tickets
-                           WHERE service_key=? ORDER BY priority,sequence_ns""",
-                        (self.service_key,),
+                           WHERE service_key=?
+                           ORDER BY MAX(0, priority -
+                               CAST((? - created_at) / ? AS INTEGER) * ?),
+                               sequence_ns""",
+                        (
+                            self.service_key,
+                            now_wall,
+                            self.AGING_INTERVAL_SECONDS,
+                            self.AGING_STEP,
+                        ),
                     ).fetchall()
                     position = next(
                         (index + 1 for index, row in enumerate(ordered) if row[0] == ticket_id),
@@ -209,10 +248,21 @@ class _CrossProcessModelLease:
                         )
                         acquired = True
                     connection.commit()
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                message = str(exc).casefold()
+                if "locked" not in message and "busy" not in message:
+                    with self._connect() as cleanup:
+                        cleanup.execute(
+                            "DELETE FROM model_queue_tickets WHERE ticket_id=?", (ticket_id,)
+                        )
+                    raise
             if acquired:
-                self._stop.clear()
+                self._stop = threading.Event()
+                # Publish the local deadline before the heartbeat can run.  A
+                # scheduler hand-off immediately after Thread.start() could
+                # otherwise observe the default 0 deadline and falsely fence
+                # a freshly acquired lease on its first transient DB error.
+                self._lease_deadline = time.monotonic() + self.LEASE_SECONDS
                 self._heartbeat = threading.Thread(
                     target=self._heartbeat_loop,
                     name="bdbu-model-lease-heartbeat",
@@ -227,72 +277,167 @@ class _CrossProcessModelLease:
                 except Exception:
                     pass
                 next_notice = now + 10.0
-            time.sleep(0.1)
+            time.sleep(self.POLL_SECONDS)
 
     def _heartbeat_loop(self) -> None:
-        while not self._stop.wait(self.LEASE_SECONDS / 4):
+        stop = self._stop
+        if stop is None:
+            return
+        while not stop.wait(self.LEASE_SECONDS / 4):
             try:
                 with self._connect() as connection:
-                    connection.execute(
+                    updated = connection.execute(
                         """UPDATE model_service_leases SET expires_at=?
                            WHERE service_key=? AND owner=?""",
                         (time.time() + self.LEASE_SECONDS, self.service_key, self.owner),
                     )
+                    if updated.rowcount != 1:
+                        self._lost.set()
+                        return
+                    self._lease_deadline = time.monotonic() + self.LEASE_SECONDS
             except sqlite3.Error:
+                if time.monotonic() >= self._lease_deadline:
+                    self._lost.set()
+                    return
                 continue
+
+    @property
+    def lost(self) -> bool:
+        return self._lost.is_set()
+
+    def ensure_owned(self) -> None:
+        if self.lost:
+            raise RuntimeError("模型服務租約已遺失，已丟棄這次回應")
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT owner,expires_at FROM model_service_leases WHERE service_key=?",
+                (self.service_key,),
+            ).fetchone()
+        if row is None or row[0] != self.owner or float(row[1]) < time.time():
+            self._lost.set()
+            raise RuntimeError("模型服務租約已遺失，已丟棄這次回應")
 
     def release(self) -> None:
         if not self.service_key:
             return
-        self._stop.set()
+        stop = self._stop
+        if stop is not None:
+            stop.set()
+        heartbeat = self._heartbeat
+        if heartbeat is not None and heartbeat is not threading.current_thread():
+            heartbeat.join(timeout=1.0)
         try:
-            with self._connect() as connection:
-                connection.execute(
-                    "DELETE FROM model_service_leases WHERE service_key=? AND owner=?",
-                    (self.service_key, self.owner),
-                )
+            try:
+                with self._connect() as connection:
+                    connection.execute(
+                        "DELETE FROM model_service_leases WHERE service_key=? AND owner=?",
+                        (self.service_key, self.owner),
+                    )
+            except sqlite3.Error as exc:
+                # Releasing a local scheduling record must not turn a successful
+                # model response into an application failure.
+                self.release_error = str(exc)
         finally:
             self.service_key = ""
+            self._stop = None
+            self._heartbeat = None
 
 
 _service_gates: dict[str, _ModelServiceQueue] = {}
 _service_gates_lock = threading.Lock()
 
 
+def service_key_for_base_url(base_url: object) -> str:
+    """Return the credential-free durable queue identity for one endpoint."""
+    raw = str(base_url or "default").rstrip("/")
+    try:
+        parsed = urlsplit(raw)
+        if parsed.hostname:
+            host = parsed.hostname
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = host + (f":{parsed.port}" if parsed.port is not None else "")
+            # Queue identity needs endpoint location, never URL credentials,
+            # query tokens, or fragments that would then be stored in SQLite.
+            raw = urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    except ValueError:
+        pass
+    return raw.casefold()
+
+
 def _service_key(client) -> str:
-    return str(getattr(client, "base_url", "default")).rstrip("/").casefold()
+    return service_key_for_base_url(getattr(client, "base_url", "default"))
+
+
+def _service_gate_for_key(key: str) -> _ModelServiceQueue:
+    with _service_gates_lock:
+        return _service_gates.setdefault(key, _ModelServiceQueue(key))
 
 
 def _service_gate(client) -> _ModelServiceQueue:
-    key = _service_key(client)
-    with _service_gates_lock:
-        return _service_gates.setdefault(key, _ModelServiceQueue(key))
+    return _service_gate_for_key(_service_key(client))
+
+
+@contextmanager
+def model_service_capacity(
+    base_url: object,
+    *,
+    priority: int,
+    cancelled: Callable[[], bool] | None = None,
+    queue_update: Callable[[int, float], None] | None = None,
+):
+    """Share the durable endpoint capacity with non-chat model workloads.
+
+    Embedding uses this only when its endpoint is the same as the configured
+    chat endpoint.  Callers must acquire this lease before any private/local
+    semaphore so every path has one lock order and cannot form an ABBA cycle.
+    """
+    gate = _service_gate_for_key(service_key_for_base_url(base_url))
+    lease = gate.acquire(priority, cancelled, queue_update)
+    try:
+        yield lease
+    finally:
+        gate.release(lease)
 
 
 class _GatedStream:
     """Hold the model-service slot until the response stream is closed."""
 
-    def __init__(self, stream, gate: _ModelServiceQueue):
+    def __init__(self, stream, gate: _ModelServiceQueue, lease: _CrossProcessModelLease):
         self._stream = stream
         self._iterator = iter(stream)
         self._gate = gate
+        self._lease = lease
         self._released = False
 
     def _release(self) -> None:
         if not self._released:
             self._released = True
-            self._gate.release()
+            self._gate.release(self._lease)
 
     def __iter__(self):
         return self
 
     def __next__(self):
-        try:
-            return next(self._iterator)
-        except StopIteration:
+        if self._lease.lost:
             self._release()
+            raise RuntimeError("模型服務租約已遺失，已停止接收這次串流")
+        try:
+            value = next(self._iterator)
+            if self._lease.lost:
+                self._release()
+                raise RuntimeError("模型服務租約已遺失，已丟棄這次串流")
+            return value
+        except StopIteration:
+            # The heartbeat is asynchronous.  Fence synchronously at EOF so a
+            # row stolen just before the final chunks can never be accepted as
+            # a successfully completed response.
+            try:
+                self._lease.ensure_owned()
+            finally:
+                self._release()
             raise
-        except Exception:
+        except BaseException:
             self._release()
             raise
 
@@ -327,6 +472,11 @@ REASONING_INSTRUCTIONS = {
 }
 
 REASONING_VALUES = {"低": "low", "中": "medium", "高": "high"}
+_reasoning_capabilities: dict[tuple[str, str], bool] = {}
+_reasoning_capabilities_lock = threading.Lock()
+_CONTEXT_CONTRACT_KEYS = (
+    "response_format", "tools", "tool_choice", "functions", "function_call",
+)
 
 
 def behavior_instruction(speed: str, reasoning: str) -> str:
@@ -355,12 +505,97 @@ def _model_unavailable_error(exc: Exception) -> bool:
     )) and "context size" not in message and "tokens" not in message
 
 
+def _reasoning_effort_unsupported(exc: Exception) -> bool:
+    """Accept only an error that explicitly identifies reasoning_effort.
+
+    A generic ``unsupported parameter`` error may refer to response_format,
+    tools, or another contract.  Retrying such a request without reasoning used
+    to duplicate the same failing model call before the real compatibility
+    handler could run.
+    """
+    message = str(exc).casefold()
+    return "reasoning_effort" in message and any(token in message for token in (
+        "unsupported", "not support", "unknown parameter", "unexpected keyword",
+        "unrecognized", "not implemented", "unimplemented", "extra_forbidden",
+        "unexpected reasoning_effort",
+    ))
+
+
 def _wait_retry(delay: float, cancelled: Callable[[], bool] | None) -> None:
     deadline = time.monotonic() + delay
     while time.monotonic() < deadline:
         if cancelled and cancelled():
             raise ChatJobCancelled()
         time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+
+
+def structured_output_unsupported(exc: Exception) -> bool:
+    """Recognize endpoint capability errors for JSON-Schema constrained output.
+
+    LiteLLM-backed local gateways may reject an otherwise valid Draft 2020-12
+    schema as a grammar capability error without mentioning
+    ``response_format`` in the message (for example, ``uniqueItems`` is not
+    implemented).  Only those explicit capability failures may fall back to
+    prompt-constrained JSON; malformed requests must still fail loudly.
+    """
+
+    message = str(exc).casefold()
+    explicit_parameter = any(
+        token in message for token in ("response_format", "json_schema", "json schema")
+    ) and any(token in message for token in (
+        "unsupported", "not support", "unknown parameter", "unexpected keyword",
+        "unrecognized", "not implemented", "unimplemented",
+    ))
+    grammar_capability = (
+        "grammar error" in message
+        and any(token in message for token in (
+            "unimplemented keys", "unsupported keys", "not implemented", "not supported",
+        ))
+    )
+    return bool(explicit_parameter or grammar_capability)
+
+
+def compatible_response_format(response_format: dict, exc: Exception) -> tuple[dict | None, list[str]]:
+    """Remove only gateway-reported unsupported schema keywords.
+
+    The returned schema is a transport grammar, not the acceptance contract;
+    callers must still validate the response against the original full schema.
+    """
+
+    message = str(exc)
+    match = re.search(r"unimplemented keys?\s*:\s*\[([^\]]*)\]", message, re.IGNORECASE)
+    if not match:
+        return None, []
+    unsupported = sorted(set(re.findall(r'["\']([^"\']+)["\']', match.group(1))))
+    if not unsupported:
+        return None, []
+    result = copy.deepcopy(response_format)
+    schema = ((result.get("json_schema") or {}).get("schema"))
+    if not isinstance(schema, dict):
+        return None, []
+    removed: set[str] = set()
+
+    def strip(value, *, property_names: bool = False):
+        if isinstance(value, list):
+            return [strip(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        output = {}
+        for key, item in value.items():
+            if not property_names and key in unsupported:
+                removed.add(key)
+                continue
+            if key in {"properties", "$defs", "definitions", "patternProperties"} and isinstance(item, dict):
+                output[key] = {
+                    child_key: strip(child_value)
+                    for child_key, child_value in item.items()
+                }
+            else:
+                output[key] = strip(item)
+        return output
+
+    result["json_schema"]["schema"] = strip(schema)
+    return (result, sorted(removed)) if removed else (None, [])
 
 
 def create_completion(
@@ -377,31 +612,21 @@ def create_completion(
     requested_model = str(kwargs.pop("model", ""))
     structured_output = bool(kwargs.pop("structured_output", False) or kwargs.get("response_format"))
     requested_output = kwargs.get("max_tokens") or kwargs.get("max_completion_tokens")
-    token_budget = budget_for_model(
-        requested_model,
-        requested_output_tokens=requested_output,
-        structured=structured_output,
-        document=priority >= MODEL_PRIORITY_DOCUMENT,
+    source_messages = kwargs.pop("messages", None) or []
+    context_contract = {
+        key: kwargs[key] for key in _CONTEXT_CONTRACT_KEYS if key in kwargs
+    }
+    contract_tokens = (
+        validate_model_context(context_contract, max_tokens=2_000_000_000)
+        if context_contract else 0
     )
-    prepared_messages, context_audit = fit_model_context(
-        kwargs.get("messages") or [], max_tokens=token_budget.max_input_tokens
-    )
-    kwargs["messages"] = prepared_messages
-    validate_model_context(prepared_messages, max_tokens=token_budget.max_input_tokens)
-    context_audit["budget"] = token_budget.to_dict()
-    if context_update:
-        try:
-            context_update(context_audit)
-        except Exception:
-            pass
     gate = _service_gate(client)
+    endpoint_key = _service_key(client)
     explicit_fallbacks = kwargs.pop("fallback_models", None)
-    configured_fallbacks = [
-        item.strip() for item in os.getenv(
-            "LOCAL_LLM_MODELS", "gemma-4-31b,gemma-4-26b-a4b,gpt-oss-20b"
-        ).split(",") if item.strip()
-    ]
-    fallback_models = explicit_fallbacks if explicit_fallbacks is not None else configured_fallbacks
+    # Model availability configuration is not a routing policy. Every
+    # production caller that permits failover must pass a task-ranked list;
+    # omission is intentionally fail-closed on the requested model.
+    fallback_models = list(explicit_fallbacks or [])
     models = list(dict.fromkeys([requested_model, *(fallback_models or [])]))
     models = [item for item in models if item]
     if not models:
@@ -409,30 +634,81 @@ def create_completion(
     stream_requested = bool(kwargs.get("stream"))
     last_error: Exception | None = None
     for model_index, active_model in enumerate(models):
+        # A routed fallback may have a smaller context window than the requested
+        # model. Re-budget from the immutable source messages for every model;
+        # never reuse a payload fitted only for the primary model.
+        try:
+            token_budget = budget_for_model(
+                active_model,
+                requested_output_tokens=requested_output,
+                structured=structured_output,
+                document=priority >= MODEL_PRIORITY_DOCUMENT,
+            )
+            message_input_budget = token_budget.max_input_tokens - contract_tokens
+            if message_input_budget < 1_024:
+                raise ValueError(
+                    f"模型 {active_model} 的 tools/response schema 預估占用 "
+                    f"{contract_tokens:,} tokens，超過此模型的可用輸入預算"
+                )
+            prepared_messages, context_audit = fit_model_context(
+                source_messages, max_tokens=message_input_budget
+            )
+            total_input_tokens = validate_model_context(
+                {"messages": prepared_messages, **context_contract},
+                max_tokens=token_budget.max_input_tokens,
+            )
+        except ValueError as exc:
+            last_error = exc
+            if model_index + 1 < len(models):
+                continue
+            raise
+        context_audit["budget"] = token_budget.to_dict()
+        context_audit["active_model"] = active_model
+        context_audit["request_contract_estimated_tokens"] = contract_tokens
+        context_audit["message_input_budget"] = message_input_budget
+        context_audit["original_estimated_tokens"] += contract_tokens
+        context_audit["final_estimated_tokens"] = total_input_tokens
+        if context_update:
+            try:
+                context_update(context_audit)
+            except Exception:
+                pass
+        request_kwargs = {**kwargs, "messages": prepared_messages}
+        capability_key = (endpoint_key, active_model)
         for attempt in range(1, 4):
-            gate.acquire(priority, cancelled, queue_update)
+            lease = gate.acquire(priority, cancelled, queue_update)
+            if cancelled and cancelled():
+                gate.release(lease)
+                raise ChatJobCancelled()
             try:
                 try:
-                    result = client.chat.completions.create(
-                        model=active_model,
-                        reasoning_effort=REASONING_VALUES[reasoning],
-                        **kwargs,
-                    )
+                    with _reasoning_capabilities_lock:
+                        reasoning_supported = _reasoning_capabilities.get(capability_key)
+                    if reasoning_supported is False:
+                        result = client.chat.completions.create(model=active_model, **request_kwargs)
+                    else:
+                        result = client.chat.completions.create(
+                            model=active_model,
+                            reasoning_effort=REASONING_VALUES[reasoning],
+                            **request_kwargs,
+                        )
+                        with _reasoning_capabilities_lock:
+                            _reasoning_capabilities[capability_key] = True
                 except (BadRequestError, TypeError) as exc:
-                    message = str(exc).lower()
-                    unsupported = any(
-                        term in message for term in
-                        ("reasoning_effort", "unsupported parameter", "unexpected keyword")
-                    )
-                    if not unsupported:
+                    if not _reasoning_effort_unsupported(exc):
                         raise
-                    result = client.chat.completions.create(model=active_model, **kwargs)
+                    with _reasoning_capabilities_lock:
+                        _reasoning_capabilities[capability_key] = False
+                    result = client.chat.completions.create(model=active_model, **request_kwargs)
                 if stream_requested:
-                    return _GatedStream(result, gate)
-                gate.release()
+                    return _GatedStream(result, gate, lease)
+                if cancelled and cancelled():
+                    raise ChatJobCancelled()
+                lease.ensure_owned()
+                gate.release(lease)
                 return result
             except Exception as exc:
-                gate.release()
+                gate.release(lease)
                 last_error = exc
                 transient = _is_transient_model_error(exc)
                 unavailable = _model_unavailable_error(exc)

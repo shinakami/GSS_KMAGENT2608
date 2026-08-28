@@ -7,9 +7,14 @@ import json
 import sqlite3
 from pathlib import Path
 
-from .document_ir import DocumentIR, parse_document_ir
+from .document_ir import DocumentIR, IR_SCHEMA_VERSION, parse_document_ir, validate_document_ir
+from .sqlite_utils import sqlite_connection
 
-CHECKPOINT_PROTOCOL_VERSION = "document-ir-v2-single-section"
+CHECKPOINT_PROTOCOL_VERSION = "document-json-v3-strict"
+CHECKPOINT_SCHEMA_VERSION = 3
+_ATTEMPT_STATUSES = {
+    "received", "validated", "failed", "needs_repair", "discarded", "orphaned",
+}
 
 
 def _compact_identity(value):
@@ -31,15 +36,22 @@ def document_run_key(
     document_strategy: str = "完整內容優先",
     generation_context=None,
     protocol_version: str = CHECKPOINT_PROTOCOL_VERSION,
+    job_spec=None,
 ) -> str:
+    immutable_spec = job_spec if job_spec is not None else generation_context or {}
     identity = {
+        "job_spec_version": CHECKPOINT_SCHEMA_VERSION,
         "prompt": prompt,
         "model": model,
         "document_strategy": document_strategy,
         "protocol_version": protocol_version,
-        "generation_context": _compact_identity(generation_context or {}),
+        "job_spec": _compact_identity(immutable_spec),
         "templates": [
-            {"sha256": hashlib.sha256(item["data"]).hexdigest()}
+            {
+                "name": str(item.get("name") or ""),
+                "sha256": hashlib.sha256(item["data"]).hexdigest(),
+                "template_id": str(item.get("template_id") or ""),
+            }
             for item in templates
         ],
     }
@@ -65,6 +77,14 @@ class DocumentCheckpointStore:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(document_chapters)")}
             if "ir_json" not in columns:
                 connection.execute("ALTER TABLE document_chapters ADD COLUMN ir_json TEXT NOT NULL DEFAULT ''")
+            if "checkpoint_version" not in columns:
+                connection.execute(
+                    "ALTER TABLE document_chapters ADD COLUMN checkpoint_version INTEGER NOT NULL DEFAULT 1"
+                )
+            if "validation_json" not in columns:
+                connection.execute(
+                    "ALTER TABLE document_chapters ADD COLUMN validation_json TEXT NOT NULL DEFAULT '{}'"
+                )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS document_chapter_attempts(
                     run_key TEXT NOT NULL, template_no INTEGER NOT NULL,
@@ -75,10 +95,70 @@ class DocumentCheckpointStore:
                     PRIMARY KEY(run_key,template_no,chapter_no,attempt_no)
                 )"""
             )
+            attempt_columns = {
+                row[1] for row in connection.execute(
+                    "PRAGMA table_info(document_chapter_attempts)"
+                )
+            }
+            if "actual_model" not in attempt_columns:
+                connection.execute(
+                    "ALTER TABLE document_chapter_attempts "
+                    "ADD COLUMN actual_model TEXT NOT NULL DEFAULT ''"
+                )
+            if "context_audit_json" not in attempt_columns:
+                connection.execute(
+                    "ALTER TABLE document_chapter_attempts "
+                    "ADD COLUMN context_audit_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS document_runs(
+                    run_key TEXT PRIMARY KEY,
+                    protocol_version TEXT NOT NULL,
+                    job_spec_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            # A 'received' row only exists between network receipt and local
+            # validation. Seeing it at store startup means the former process
+            # died before it could reach a terminal parsing status.
+            connection.execute(
+                """UPDATE document_chapter_attempts
+                   SET status='orphaned',
+                       error=CASE WHEN error='' THEN 'process ended before DocumentIR validation' ELSE error END,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE status='received'
+                     AND updated_at < datetime('now','-5 minutes')"""
+            )
         self.cleanup(max_age_days=90, keep_recent_runs=100)
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.database, timeout=20)
+    def _connect(self):
+        return sqlite_connection(self.database, timeout=20)
+
+    def register_run(
+        self,
+        run_key: str,
+        job_spec: dict,
+        *,
+        protocol_version: str = CHECKPOINT_PROTOCOL_VERSION,
+    ) -> None:
+        payload = json.dumps(_compact_identity(job_spec), ensure_ascii=False, sort_keys=True)
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO document_runs(run_key,protocol_version,job_spec_json)
+                   VALUES(?,?,?)""",
+                (run_key, protocol_version, payload),
+            )
+            existing = connection.execute(
+                "SELECT protocol_version,job_spec_json FROM document_runs WHERE run_key=?",
+                (run_key,),
+            ).fetchone()
+            if existing != (protocol_version, payload):
+                raise ValueError("document run key collision with a different immutable JobSpec")
+            connection.execute(
+                "UPDATE document_runs SET updated_at=CURRENT_TIMESTAMP WHERE run_key=?",
+                (run_key,),
+            )
 
     def load(self, run_key: str, template_no: int, chapter_no: int) -> str | None:
         with self._connect() as connection:
@@ -100,11 +180,12 @@ class DocumentCheckpointStore:
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO document_chapters(
-                    run_key,template_no,chapter_no,section_ids_json,content,status
-                ) VALUES(?,?,?,?,?,'complete')
+                    run_key,template_no,chapter_no,section_ids_json,content,status,checkpoint_version
+                ) VALUES(?,?,?,?,?,'complete',1)
                 ON CONFLICT(run_key,template_no,chapter_no) DO UPDATE SET
                     section_ids_json=excluded.section_ids_json,
-                    content=excluded.content,status='complete',updated_at=CURRENT_TIMESTAMP""",
+                    content=excluded.content,status='complete',checkpoint_version=1,
+                    validation_json='{}',ir_json='',updated_at=CURRENT_TIMESTAMP""",
                 (run_key, template_no, chapter_no, json.dumps(section_ids, ensure_ascii=False), content),
             )
 
@@ -117,24 +198,85 @@ class DocumentCheckpointStore:
         expected_sections=(),
         allowed_tables=(),
         template_identity: str = "",
+        allow_legacy_migration: bool = False,
     ) -> DocumentIR | None:
-        """Load typed checkpoints, converting legacy text checkpoints on demand."""
+        """Load only contract-valid checkpoints; isolate legacy rows by default."""
         with self._connect() as connection:
             row = connection.execute(
-                """SELECT content,ir_json FROM document_chapters
-                   WHERE run_key=? AND template_no=? AND chapter_no=? AND status='complete'""",
+                """SELECT content,ir_json,status,checkpoint_version FROM document_chapters
+                   WHERE run_key=? AND template_no=? AND chapter_no=?""",
                 (run_key, template_no, chapter_no),
             ).fetchone()
         if not row:
             return None
-        if row[1]:
-            return DocumentIR.from_json(row[1])
-        return parse_document_ir(
-            row[0],
+        content, ir_json, status, checkpoint_version = row
+        legacy_allowed = allow_legacy_migration and int(checkpoint_version or 1) < CHECKPOINT_SCHEMA_VERSION
+        if status != "complete" and not legacy_allowed:
+            return None
+        if int(checkpoint_version or 1) < CHECKPOINT_SCHEMA_VERSION and not allow_legacy_migration:
+            self._mark_existing_needs_repair(
+                run_key, template_no, chapter_no,
+                {"status": "failed", "reason": "legacy_checkpoint_version", "checkpoint_version": checkpoint_version},
+            )
+            return None
+        try:
+            if ir_json:
+                document = DocumentIR.from_json(ir_json)
+            elif allow_legacy_migration:
+                document = parse_document_ir(
+                    content,
+                    expected_sections=expected_sections,
+                    allowed_tables=allowed_tables,
+                    template_identity=template_identity,
+                )
+                document.metadata["checkpoint_migrated_from"] = "legacy-text-v1"
+            else:
+                self._mark_existing_needs_repair(
+                    run_key, template_no, chapter_no,
+                    {"status": "failed", "reason": "legacy_text_checkpoint"},
+                )
+                return None
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self._mark_existing_needs_repair(
+                run_key, template_no, chapter_no,
+                {"status": "failed", "reason": "checkpoint_parse_failed", "error": str(exc)},
+            )
+            return None
+        audit = validate_document_ir(
+            document,
             expected_sections=expected_sections,
             allowed_tables=allowed_tables,
-            template_identity=template_identity,
         )
+        if document.schema_version != IR_SCHEMA_VERSION or audit["status"] == "failed":
+            self._mark_existing_needs_repair(run_key, template_no, chapter_no, audit)
+            return None
+        if template_identity and document.template_id and document.template_id != template_identity:
+            self._mark_existing_needs_repair(
+                run_key, template_no, chapter_no,
+                {"status": "failed", "reason": "template_identity_mismatch"},
+            )
+            return None
+        if template_identity:
+            document.template_id = template_identity
+        return document
+
+    def _mark_existing_needs_repair(
+        self,
+        run_key: str,
+        template_no: int,
+        chapter_no: int,
+        validation: dict,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """UPDATE document_chapters
+                   SET status='needs_repair',validation_json=?,updated_at=CURRENT_TIMESTAMP
+                   WHERE run_key=? AND template_no=? AND chapter_no=?""",
+                (
+                    json.dumps(validation, ensure_ascii=False, sort_keys=True),
+                    run_key, template_no, chapter_no,
+                ),
+            )
 
     def load_section_from_run(
         self,
@@ -143,16 +285,21 @@ class DocumentCheckpointStore:
         section_id: str,
         *,
         template_identity: str = "",
+        expected_sections=(),
+        allowed_tables=(),
+        allow_legacy_migration: bool = False,
     ) -> DocumentIR | None:
-        """Migrate one section out of an older multi-section checkpoint row."""
+        """Explicitly migrate one section from an old run after contract validation."""
+        if not allow_legacy_migration:
+            return None
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT content,ir_json FROM document_chapters
+                """SELECT content,ir_json,checkpoint_version FROM document_chapters
                    WHERE run_key=? AND template_no=? AND status='complete'
                    ORDER BY chapter_no""",
                 (run_key, template_no),
             ).fetchall()
-        for content, ir_json in rows:
+        for content, ir_json, _checkpoint_version in rows:
             try:
                 document = DocumentIR.from_json(ir_json) if ir_json else parse_document_ir(content)
             except (ValueError, TypeError, json.JSONDecodeError):
@@ -160,10 +307,10 @@ class DocumentCheckpointStore:
             matches = [section for section in document.sections if section.section_id == section_id]
             if not matches:
                 continue
-            return DocumentIR(
+            migrated = DocumentIR(
                 sections=matches,
                 template_id=template_identity or document.template_id,
-                schema_version=document.schema_version,
+                schema_version=IR_SCHEMA_VERSION,
                 warnings=[
                     *document.warnings,
                     {
@@ -174,6 +321,13 @@ class DocumentCheckpointStore:
                 ],
                 metadata={**document.metadata, "migrated_from_run": run_key},
             )
+            audit = validate_document_ir(
+                migrated,
+                expected_sections=expected_sections or [{"section_id": section_id}],
+                allowed_tables=allowed_tables,
+            )
+            if audit["status"] != "failed":
+                return migrated
         return None
 
     def save_ir(
@@ -185,18 +339,58 @@ class DocumentCheckpointStore:
         document: DocumentIR,
         *,
         legacy_content: str = "",
+        expected_sections=(),
+        allowed_tables=(),
+    ) -> dict:
+        audit = validate_document_ir(
+            document,
+            expected_sections=expected_sections,
+            allowed_tables=allowed_tables,
+        )
+        status = "complete" if audit["status"] != "failed" else "needs_repair"
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO document_chapters(
+                    run_key,template_no,chapter_no,section_ids_json,content,status,ir_json,
+                    checkpoint_version,validation_json
+                ) VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(run_key,template_no,chapter_no) DO UPDATE SET
+                    section_ids_json=excluded.section_ids_json,content=excluded.content,
+                    status=excluded.status,ir_json=excluded.ir_json,
+                    checkpoint_version=excluded.checkpoint_version,
+                    validation_json=excluded.validation_json,updated_at=CURRENT_TIMESTAMP""",
+                (
+                    run_key, template_no, chapter_no,
+                    json.dumps(section_ids, ensure_ascii=False), legacy_content, status,
+                    document.to_json(), CHECKPOINT_SCHEMA_VERSION,
+                    json.dumps(audit, ensure_ascii=False, sort_keys=True),
+                ),
+            )
+        return audit
+
+    def mark_needs_repair(
+        self,
+        run_key: str,
+        template_no: int,
+        chapter_no: int,
+        section_ids: list[str],
+        validation: dict,
     ) -> None:
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO document_chapters(
-                    run_key,template_no,chapter_no,section_ids_json,content,status,ir_json
-                ) VALUES(?,?,?,?,?,'complete',?)
+                    run_key,template_no,chapter_no,section_ids_json,content,status,ir_json,
+                    checkpoint_version,validation_json
+                ) VALUES(?,?,?,?,?,'needs_repair','',?,?)
                 ON CONFLICT(run_key,template_no,chapter_no) DO UPDATE SET
-                    section_ids_json=excluded.section_ids_json,content=excluded.content,
-                    status='complete',ir_json=excluded.ir_json,updated_at=CURRENT_TIMESTAMP""",
+                    section_ids_json=excluded.section_ids_json,content='',status='needs_repair',
+                    ir_json='',checkpoint_version=excluded.checkpoint_version,
+                    validation_json=excluded.validation_json,updated_at=CURRENT_TIMESTAMP""",
                 (
                     run_key, template_no, chapter_no,
-                    json.dumps(section_ids, ensure_ascii=False), legacy_content, document.to_json(),
+                    json.dumps(section_ids, ensure_ascii=False), "",
+                    CHECKPOINT_SCHEMA_VERSION,
+                    json.dumps(validation, ensure_ascii=False, sort_keys=True),
                 ),
             )
 
@@ -211,22 +405,29 @@ class DocumentCheckpointStore:
         raw_output: str = "",
         status: str,
         error: str = "",
+        actual_model: str = "",
+        context_audit: dict | None = None,
     ) -> None:
         """Persist raw model evidence even when a section cannot be parsed."""
+        if status not in _ATTEMPT_STATUSES:
+            raise ValueError(f"unsupported document attempt status: {status}")
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO document_chapter_attempts(
                     run_key,template_no,chapter_no,attempt_no,section_ids_json,
-                    raw_output,status,error
-                ) VALUES(?,?,?,?,?,?,?,?)
+                    raw_output,status,error,actual_model,context_audit_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(run_key,template_no,chapter_no,attempt_no) DO UPDATE SET
                     section_ids_json=excluded.section_ids_json,
                     raw_output=excluded.raw_output,status=excluded.status,
-                    error=excluded.error,updated_at=CURRENT_TIMESTAMP""",
+                    error=excluded.error,actual_model=excluded.actual_model,
+                    context_audit_json=excluded.context_audit_json,
+                    updated_at=CURRENT_TIMESTAMP""",
                 (
                     run_key, template_no, chapter_no, attempt_no,
                     json.dumps(section_ids, ensure_ascii=False), raw_output[-200000:],
-                    status, error[:2000],
+                    status, error[:2000], str(actual_model or ""),
+                    json.dumps(context_audit or {}, ensure_ascii=False, sort_keys=True),
                 ),
             )
 
@@ -238,7 +439,8 @@ class DocumentCheckpointStore:
                 (run_key,),
             ).fetchall()
         return {
-            "completed": len(rows),
+            "completed": sum(1 for row in rows if row[2] == "complete"),
+            "needs_repair": sum(1 for row in rows if row[2] == "needs_repair"),
             "chapters": [
                 {"template_no": row[0], "chapter_no": row[1], "status": row[2], "updated_at": row[3]}
                 for row in rows
@@ -259,5 +461,25 @@ class DocumentCheckpointStore:
                          GROUP BY run_key ORDER BY MAX(updated_at) DESC LIMIT ?
                      )""",
                 (f"-{max_age_days} days", keep_recent_runs),
+            )
+            connection.execute(
+                """DELETE FROM document_chapter_attempts
+                   WHERE updated_at < datetime('now', ?)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM document_chapters chapter
+                         WHERE chapter.run_key=document_chapter_attempts.run_key
+                           AND chapter.template_no=document_chapter_attempts.template_no
+                           AND chapter.chapter_no=document_chapter_attempts.chapter_no
+                     )""",
+                (f"-{max_age_days} days",),
+            )
+            connection.execute(
+                """DELETE FROM document_runs
+                   WHERE updated_at < datetime('now', ?)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM document_chapters chapter
+                         WHERE chapter.run_key=document_runs.run_key
+                     )""",
+                (f"-{max_age_days} days",),
             )
             return connection.total_changes - before

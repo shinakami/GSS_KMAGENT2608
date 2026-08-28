@@ -65,11 +65,13 @@ def create_native_agent_turn(
     reasoning_level: str,
     *,
     model: str,
+    fallback_models: list[str] | None = None,
     messages: list[dict],
     tools: list[dict],
     temperature: float,
     cancelled=None,
     register_cancel_handler=None,
+    context_update=None,
 ) -> AgentTurn:
     """Make one schema-constrained native tool turn using Chat Completions."""
     if register_cancel_handler is not None:
@@ -78,6 +80,8 @@ def create_native_agent_turn(
             reasoning_level,
             cancelled=cancelled,
             model=model,
+            fallback_models=fallback_models or [],
+            context_update=context_update,
             messages=messages,
             tools=tools,
             tool_choice="auto",
@@ -133,6 +137,8 @@ def create_native_agent_turn(
         reasoning_level,
         cancelled=cancelled,
         model=model,
+        fallback_models=fallback_models or [],
+        context_update=context_update,
         messages=messages,
         tools=tools,
         tool_choice="auto",

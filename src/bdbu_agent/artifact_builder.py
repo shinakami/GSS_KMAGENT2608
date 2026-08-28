@@ -7,13 +7,17 @@ from io import BytesIO, StringIO
 from pathlib import Path
 
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from openpyxl import Workbook
 from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 from pptx.util import Inches, Pt
 from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
+from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 
@@ -138,13 +142,96 @@ def _font_path() -> str | None:
         Path("C:/Windows/Fonts/msjh.ttc"),
         Path("C:/Windows/Fonts/msjh.ttf"),
         Path("C:/Windows/Fonts/mingliu.ttc"),
+        Path("/System/Library/Fonts/PingFang.ttc"),
+        Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+        Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
     ]
     return str(next((p for p in candidates if p.exists()), "")) or None
 
 
+def _register_pdf_cjk_font() -> str:
+    """Return a PDF font proven capable of encoding representative CJK text.
+
+    Helvetica cannot encode Chinese.  Silently falling back to it produced a
+    syntactically valid PDF whose visible content was boxes or missing glyphs.
+    Prefer an embedded local font and use ReportLab's Traditional-Chinese CID
+    font only as a validated fallback; if neither is available, fail closed so
+    ArtifactService can preserve a labelled text candidate.
+    """
+    failures: list[str] = []
+    path = _font_path()
+    if path:
+        try:
+            font_name = "BDBU-CJK"
+            pdfmetrics.registerFont(TTFont(font_name, path))
+            font = pdfmetrics.getFont(font_name)
+            char_map = getattr(getattr(font, "face", None), "charToGlyph", {})
+            missing = [char for char in "藥品智慧監測中文" if ord(char) not in char_map]
+            if not missing:
+                return font_name
+            failures.append(f"{Path(path).name} 缺少字形：{''.join(missing)}")
+        except Exception as exc:
+            failures.append(f"{Path(path).name}: {exc}")
+    try:
+        # MSung-Light is ReportLab's Unicode Traditional-Chinese Type-0 font
+        # and round-trips correctly through pypdf's ToUnicode extraction.
+        pdfmetrics.registerFont(UnicodeCIDFont("MSung-Light"))
+        pdfmetrics.stringWidth("藥品智慧監測中文", "MSung-Light", 10)
+        return "MSung-Light"
+    except Exception as exc:
+        failures.append(f"MSung-Light: {exc}")
+    raise RuntimeError("找不到可安全產生中文 PDF 的 CJK 字型：" + "；".join(failures))
+
+
+def _markdown_table_at(lines: list[str], index: int) -> tuple[list[list[str]], int] | None:
+    if index + 1 >= len(lines) or "|" not in lines[index]:
+        return None
+    headers = [cell.strip() for cell in lines[index].strip().strip("|").split("|")]
+    separators = [cell.strip() for cell in lines[index + 1].strip().strip("|").split("|")]
+    if (
+        not headers
+        or len(headers) != len(separators)
+        or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in separators)
+    ):
+        return None
+    rows = [headers]
+    cursor = index + 2
+    while cursor < len(lines) and "|" in lines[cursor] and lines[cursor].strip():
+        values = [cell.strip() for cell in lines[cursor].strip().strip("|").split("|")]
+        if len(values) != len(headers):
+            break
+        rows.append(values)
+        cursor += 1
+    return rows, cursor
+
+
 def _docx(text: str) -> bytes:
     doc = Document()
-    for line in text.splitlines():
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        parsed_table = _markdown_table_at(lines, index)
+        if parsed_table is not None:
+            rows, index = parsed_table
+            table = doc.add_table(rows=len(rows), cols=len(rows[0]))
+            table.style = "Table Grid"
+            table.autofit = True
+            for row_index, values in enumerate(rows):
+                for column, value in enumerate(values):
+                    cell = table.cell(row_index, column)
+                    cell.text = ""
+                    _add_inline_runs(cell.paragraphs[0], value)
+                    if row_index == 0:
+                        for run in cell.paragraphs[0].runs:
+                            run.bold = True
+            header_properties = table.rows[0]._tr.get_or_add_trPr()
+            repeat = OxmlElement("w:tblHeader")
+            repeat.set(qn("w:val"), "true")
+            header_properties.append(repeat)
+            continue
         if line.startswith("### "):
             paragraph = doc.add_heading(level=3)
             _add_inline_runs(paragraph, line[4:])
@@ -163,6 +250,7 @@ def _docx(text: str) -> bytes:
         else:
             paragraph = doc.add_paragraph()
             _add_inline_runs(paragraph, line)
+        index += 1
     output = BytesIO()
     doc.save(output)
     return output.getvalue()
@@ -170,26 +258,52 @@ def _docx(text: str) -> bytes:
 
 def _pdf(text: str) -> bytes:
     output = BytesIO()
-    font_name = "Helvetica"
-    path = _font_path()
-    if path:
-        font_name = "CJK"
-        try:
-            pdfmetrics.registerFont(TTFont(font_name, path))
-        except Exception:
-            font_name = "Helvetica"
+    font_name = _register_pdf_cjk_font()
     styles = getSampleStyleSheet()
     body = ParagraphStyle("CJKBody", parent=styles["BodyText"], fontName=font_name, fontSize=10.5, leading=16)
     title = ParagraphStyle("CJKTitle", parent=styles["Heading1"], fontName=font_name, fontSize=18, leading=24)
     story = []
-    for line in _plain(text).splitlines():
+    lines = _normalize_office_text(text).splitlines()
+    index = 0
+    first_text = True
+
+    def escaped(value: str) -> str:
         # Some Windows CJK TTC fonts display these mathematical glyphs but map
         # them to NUL during PDF extraction. ASCII preserves both rendering and
         # machine-verifiable content.
-        line = line.replace("≥", ">=").replace("≤", "<=").replace("≠", "!=")
-        escaped = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        story.append(Paragraph(escaped or "&nbsp;", title if len(story) == 0 else body))
+        value = value.replace("≥", ">=").replace("≤", "<=").replace("≠", "!=")
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    while index < len(lines):
+        parsed_table = _markdown_table_at(lines, index)
+        if parsed_table is not None:
+            rows, index = parsed_table
+            column_width = (A4[0] - 90) / max(1, len(rows[0]))
+            table = Table(
+                [[Paragraph(escaped(_plain(cell)) or "&nbsp;", body) for cell in row] for row in rows],
+                repeatRows=1,
+                colWidths=[column_width] * len(rows[0]),
+                splitByRow=1,
+            )
+            table.setStyle(TableStyle([
+                ("FONTNAME", (0, 0), (-1, -1), font_name),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E8EEF6")),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#7A8794")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ]))
+            story.extend([table, Spacer(1, 7)])
+            first_text = False
+            continue
+        raw = lines[index]
+        line = _plain(raw)
+        is_heading = bool(re.match(r"^#{1,3}\s+", raw))
+        story.append(Paragraph(escaped(line) or "&nbsp;", title if first_text or is_heading else body))
         story.append(Spacer(1, 5))
+        if line.strip():
+            first_text = False
+        index += 1
     SimpleDocTemplate(output, pagesize=A4, rightMargin=45, leftMargin=45, topMargin=45, bottomMargin=45).build(story)
     return output.getvalue()
 

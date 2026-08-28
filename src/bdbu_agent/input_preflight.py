@@ -79,22 +79,103 @@ def validate_model_context(messages, max_tokens: int = MAX_CONTEXT_TOKENS) -> in
     return estimated
 
 
-def _trim_tagged_payload(text: str, tag: str, max_chars: int) -> tuple[str, int]:
+def _payload_units(body: str) -> list[str]:
+    """Split evidence at semantic boundaries, never through a table row or K node."""
+    marker = re.compile(
+        r"(?=^###\s+(?:\[K[0-9A-F]{12}\]|(?:本機|任務)附件：|\[S\d+\]))",
+        re.MULTILINE | re.IGNORECASE,
+    )
+    units = [item.strip() for item in marker.split(body) if item.strip()]
+    if len(units) <= 1:
+        units = [item.strip() for item in re.split(r"\n{2,}", body) if item.strip()]
+    if len(units) <= 1 and len(body) > 8_000 and "\t" not in body:
+        # Plain prose without structural markers may still be enormous. Split
+        # at sentence boundaries, falling back to bounded prose windows. This
+        # path is never used for system/schema messages.
+        sentences = [item for item in re.split(r"(?<=[。！？!?])", body) if item]
+        if len(sentences) > 1:
+            units, current = [], ""
+            for sentence in sentences:
+                if current and len(current) + len(sentence) > 4_000:
+                    units.append(current.strip())
+                    current = ""
+                current += sentence
+            if current.strip():
+                units.append(current.strip())
+        else:
+            units = [body[start:start + 4_000] for start in range(0, len(body), 4_000)]
+    return units
+
+
+def _trim_tagged_payload(text: str, tag: str, max_chars: int) -> tuple[str, dict]:
     pattern = re.compile(rf"(<{tag}>\s*)(.*?)(\s*</{tag}>)", re.DOTALL | re.IGNORECASE)
-    removed = 0
+    stats = {"removed_characters": 0, "omitted_units": 0, "kept_knowledge_ids": []}
 
     def replace(match: re.Match) -> str:
-        nonlocal removed
         body = match.group(2)
         if len(body) <= max_chars:
+            stats["kept_knowledge_ids"].extend(
+                "K" + item.upper() for item in re.findall(r"\[K([0-9A-F]{12})\]", body, re.IGNORECASE)
+            )
             return match.group(0)
-        head = max_chars * 2 // 3
-        tail = max_chars - head
-        removed += len(body) - max_chars
-        compacted = body[:head] + "\n…（中間內容已由 Context Budgeter 壓縮）…\n" + body[-tail:]
+        kept: list[str] = []
+        used = 0
+        units = _payload_units(body)
+        for unit in units:
+            projected = used + (2 if kept else 0) + len(unit)
+            if projected > max_chars:
+                continue
+            kept.append(unit)
+            used = projected
+        if not kept:
+            # A single indivisible unit cannot be cut safely. Leave it intact;
+            # the caller will fail with an actionable budget error rather than
+            # silently corrupting a table, citation or JSON contract.
+            return match.group(0)
+        omitted = max(0, len(units) - len(kept))
+        marker_text = f"\n\n…（Context Budgeter 省略 {omitted} 個完整資料單位）…" if omitted else ""
+        compacted = "\n\n".join(kept) + marker_text
+        stats["removed_characters"] += max(0, len(body) - len(compacted))
+        stats["omitted_units"] += omitted
+        stats["kept_knowledge_ids"].extend(
+            "K" + item.upper() for item in re.findall(r"\[K([0-9A-F]{12})\]", compacted, re.IGNORECASE)
+        )
         return match.group(1) + compacted + match.group(3)
 
-    return pattern.sub(replace, text), removed
+    return pattern.sub(replace, text), stats
+
+
+def _conversation_bundles(messages: list[dict]) -> list[list[int]]:
+    """Group a user turn with every assistant/tool message that belongs to it.
+
+    OpenAI-compatible APIs reject orphaned tool results and assistant tool
+    calls.  Context eviction therefore operates on complete conversational
+    bundles instead of individual messages.
+    """
+    bundles: list[list[int]] = []
+    current: list[int] = []
+    for index, item in enumerate(messages):
+        role = str(item.get("role") or "")
+        if role == "system":
+            continue
+        if role == "user":
+            if current:
+                bundles.append(current)
+            current = [index]
+        else:
+            current.append(index)
+    if current:
+        bundles.append(current)
+    return bundles
+
+
+def _drop_oldest_bundle(messages: list[dict]) -> int:
+    bundles = _conversation_bundles(messages)
+    if len(bundles) <= 1:
+        return 0
+    removed = set(bundles[0])
+    messages[:] = [item for index, item in enumerate(messages) if index not in removed]
+    return len(removed)
 
 
 def fit_model_context(messages, max_tokens: int = SAFE_INPUT_TOKENS) -> tuple[list, dict]:
@@ -111,31 +192,32 @@ def fit_model_context(messages, max_tokens: int = SAFE_INPUT_TOKENS) -> tuple[li
         "original_estimated_tokens": original_tokens,
         "final_estimated_tokens": original_tokens,
         "dropped_history_messages": 0,
+        "dropped_history_bundles": 0,
         "trimmed_characters": 0,
+        "omitted_evidence_units": 0,
+        "kept_evidence_ids": [],
         "max_input_tokens": max_tokens,
     }
     if original_tokens <= max_tokens:
         return prepared, audit
 
-    # Preserve every system contract plus the two most recent non-system turns.
-    non_system = [index for index, item in enumerate(prepared) if item.get("role") != "system"]
-    protected = set(non_system[-2:])
-    index = 0
-    while _estimate_value_tokens(prepared) > max_tokens and index < len(prepared):
-        item = prepared[index]
-        if item.get("role") != "system" and index not in protected:
-            prepared.pop(index)
-            protected = {value - 1 if value > index else value for value in protected}
-            audit["dropped_history_messages"] += 1
-            continue
-        index += 1
+    # Preserve every system contract and the complete bundle containing the
+    # latest user task. Drop older turns atomically so tool_call/tool pairs can
+    # never become syntactically invalid.
+    while _estimate_value_tokens(prepared) > max_tokens:
+        removed = _drop_oldest_bundle(prepared)
+        if not removed:
+            break
+        audit["dropped_history_messages"] += removed
+        audit["dropped_history_bundles"] += 1
 
+    safe_character_budget = max(8_000, int(max_tokens * 1.8))
     tag_limits = {
-        "knowledge_base": 24_000,
-        "chapter_knowledge": 18_000,
-        "task_attachments": 18_000,
-        "web_sources": 18_000,
-        "powershell_result": 8_000,
+        "knowledge_base": min(80_000, int(safe_character_budget * 0.48)),
+        "chapter_knowledge": min(70_000, int(safe_character_budget * 0.48)),
+        "task_attachments": min(50_000, int(safe_character_budget * 0.34)),
+        "web_sources": min(40_000, int(safe_character_budget * 0.28)),
+        "powershell_result": min(16_000, int(safe_character_budget * 0.10)),
     }
     for item in prepared:
         content = item.get("content")
@@ -146,56 +228,24 @@ def fit_model_context(messages, max_tokens: int = SAFE_INPUT_TOKENS) -> tuple[li
         for container in containers:
             text = container if isinstance(container, str) else str(container.get("text", ""))
             for tag, limit in tag_limits.items():
-                text, removed = _trim_tagged_payload(text, tag, limit)
-                audit["trimmed_characters"] += removed
+                text, stats = _trim_tagged_payload(text, tag, limit)
+                audit["trimmed_characters"] += int(stats["removed_characters"])
+                audit["omitted_evidence_units"] += int(stats["omitted_units"])
+                audit["kept_evidence_ids"].extend(stats["kept_knowledge_ids"])
             if isinstance(container, dict):
                 container["text"] = text
             else:
                 item["content"] = text
 
-    # Last resort for unusually large untagged prose. Keep both the instruction
-    # prefix and recent suffix instead of sending a multi-million-token request.
-    for item in prepared:
-        if _estimate_value_tokens(prepared) <= max_tokens:
-            break
-        content = item.get("content")
-        if not isinstance(content, str) or content.startswith("data:") or len(content) <= 20_000:
-            continue
-        keep = 20_000
-        compacted = content[: keep * 2 // 3] + "\n…（內容已壓縮）…\n" + content[-keep // 3 :]
-        audit["trimmed_characters"] += len(content) - len(compacted)
-        item["content"] = compacted
-
-    while _estimate_value_tokens(prepared) > max_tokens:
-        candidates = [
-            item for item in prepared
-            if isinstance(item.get("content"), str)
-            and not item["content"].startswith("data:")
-            and len(item["content"]) > 4_000
-        ]
-        if not candidates:
-            break
-        item = max(candidates, key=lambda value: len(value["content"]))
-        content = item["content"]
-        current_tokens = _estimate_value_tokens(prepared)
-        target_length = max(4_000, int(len(content) * max_tokens / max(1, current_tokens) * 0.85))
-        if target_length >= len(content):
-            target_length = max(4_000, len(content) // 2)
-        compacted = (
-            content[: target_length * 2 // 3]
-            + "\n…（內容已依模型 Context 預算壓縮）…\n"
-            + content[-target_length // 3 :]
-        )
-        audit["trimmed_characters"] += len(content) - len(compacted)
-        item["content"] = compacted
-
     final_tokens = _estimate_value_tokens(prepared)
     audit["final_estimated_tokens"] = final_tokens
+    audit["kept_evidence_ids"] = list(dict.fromkeys(audit["kept_evidence_ids"]))
     audit["status"] = "compacted"
     if final_tokens > max_tokens:
         raise ValueError(
             f"輸入內容壓縮後仍預估 {final_tokens:,} tokens，超過安全上限 {max_tokens:,}；"
-            "請減少同時上傳的圖片或將大型附件改加入知識庫。"
+            "目前批次的必要系統契約、章節結構或附件仍過大；請縮小章節批次、"
+            "把參考文件加入知識庫，或分開產製多份輸出範本。"
         )
     return prepared, audit
 

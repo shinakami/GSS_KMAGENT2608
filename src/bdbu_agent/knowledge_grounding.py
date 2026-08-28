@@ -7,9 +7,21 @@ from collections import Counter
 from typing import Iterable
 
 
-KNOWLEDGE_CITATION_RE = re.compile(r"\[K([0-9A-F]{12})\]", re.IGNORECASE)
+KNOWLEDGE_CITATION_RE = re.compile(r"\bK([0-9A-F]{12})\b", re.IGNORECASE)
+KNOWLEDGE_CITATION_GROUP_RE = re.compile(
+    r"\[(?=[^\]]*\bK[0-9A-F]{12}\b)[^\]]+\]", re.IGNORECASE
+)
 WEB_CITATION_RE = re.compile(r"\[S(\d+)\]", re.IGNORECASE)
 SECTION_RE = re.compile(r"\[\[SECTION:([^\]]+)\]\]", re.IGNORECASE)
+FACT_RE = re.compile(
+    r"(?<![0-9A-Za-z])(?:"
+    r"\d{4}(?:[/-]\d{1,2}[/-]\d{1,2}|年\d{1,2}月\d{1,2}日)|"
+    r"[vV]\d+(?:\.\d+)+|"
+    r"[A-Z]{2,}[A-Z0-9_-]*\d[A-Z0-9_-]*|"
+    r"\d+(?:\.\d+)?(?:%|％|毫秒|秒|分鐘|小時|天|筆|個|次|年|月|日)?"
+    r")(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
 
 
 def _terms(text: str) -> set[str]:
@@ -28,21 +40,58 @@ def knowledge_context(chunks: list[dict]) -> str:
     )
 
 
+def _knowledge_ids(text: str) -> set[str]:
+    return {"K" + value.upper() for value in KNOWLEDGE_CITATION_RE.findall(str(text))}
+
+
+def _without_knowledge_citations(text: str) -> str:
+    return KNOWLEDGE_CITATION_GROUP_RE.sub("", str(text))
+
+
+def extract_facts(text: str) -> set[str]:
+    normalized = re.sub(
+        r"(?<=\d)\s+(?=(?:%|％|毫秒|秒|分鐘|小時|天|筆|個|次|年|月|日))",
+        "",
+        str(text),
+    )
+    return {item.casefold() for item in FACT_RE.findall(normalized)}
+
+
 def _claim_units(content: str) -> list[dict]:
     section_id = "document"
     units: list[dict] = []
+    in_table = False
+    table_header_seen = False
     for raw_line in str(content).replace("\r\n", "\n").split("\n"):
         line = raw_line.strip()
         marker = SECTION_RE.fullmatch(line)
         if marker:
             section_id = marker.group(1)
             continue
-        if not line or line.startswith(("#", "<<<", "[[TABLE:", "[[IMAGE:")):
+        if re.fullmatch(r"\[\[TABLE:[^\]]+\]\]", line, re.IGNORECASE):
+            in_table = True
+            table_header_seen = False
             continue
+        if re.fullmatch(r"\[\[END_TABLE\]\]", line, re.IGNORECASE):
+            in_table = False
+            table_header_seen = False
+            continue
+        if not line or line.startswith(("#", "<<<", "[[")):
+            continue
+        if "|" in line:
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if cells and all(re.fullmatch(r":?-{3,}:?", cell.replace(" ", "")) for cell in cells):
+                continue
+            if in_table and not table_header_seen:
+                table_header_seen = True
+                continue
+            line = "；".join(cell for cell in cells if cell)
+            if not line:
+                continue
         sentences: list[str] = []
         for fragment in re.split(r"(?<=[。！？!?])(?=\S)", line):
             fragment = fragment.strip()
-            if sentences and re.fullmatch(r"(?:\[K[0-9A-F]{12}\])+", fragment, re.IGNORECASE):
+            if sentences and KNOWLEDGE_CITATION_GROUP_RE.fullmatch(fragment):
                 sentences[-1] += fragment
             elif fragment:
                 sentences.append(fragment)
@@ -72,15 +121,21 @@ def audit_knowledge_grounding(
     section_stats: Counter[str] = Counter()
     supported = inferred = uncited = invalid = weak = 0
     for unit in units:
-        ids = {"K" + value.upper() for value in KNOWLEDGE_CITATION_RE.findall(unit["text"])}
+        ids = _knowledge_ids(unit["text"])
         missing = sorted(ids - set(chunk_map))
-        claim_terms = _terms(KNOWLEDGE_CITATION_RE.sub("", unit["text"]))
+        claim_terms = _terms(_without_knowledge_citations(unit["text"]))
+        claim_facts = extract_facts(unit["text"])
         overlaps = []
+        supported_facts: set[str] = set()
         for knowledge_id in sorted(ids & set(chunk_map)):
-            source_terms = _terms(chunk_map[knowledge_id].get("text", ""))
+            source_text = str(chunk_map[knowledge_id].get("text", ""))
+            source_terms = _terms(source_text)
             overlap = len(claim_terms & source_terms) / max(1, min(len(claim_terms), 12))
             overlaps.append(round(overlap, 3))
+            supported_facts.update(extract_facts(source_text))
+        fact_mismatches = sorted(claim_facts - supported_facts) if ids else []
         citation_mode = "explicit" if ids else "none"
+        best_id = ""
         if missing:
             status = "invalid_citation"
             invalid += 1
@@ -92,17 +147,15 @@ def audit_knowledge_grounding(
                 inferred_candidates.append((overlap, knowledge_id))
             best_overlap, best_id = max(inferred_candidates, default=(0.0, ""))
             if best_id and best_overlap >= 0.35:
-                ids = {best_id}
                 overlaps = [round(best_overlap, 3)]
-                status = "supported_inferred"
+                status = "uncited_possible_match"
                 citation_mode = "inferred"
                 inferred += 1
-                supported += 1
-                section_stats[unit["section_id"]] += 1
+                uncited += 1
             else:
                 status = "uncited"
                 uncited += 1
-        elif max(overlaps or [0.0]) < 0.12:
+        elif max(overlaps or [0.0]) < 0.12 or fact_mismatches:
             status = "weak_support"
             weak += 1
         else:
@@ -117,6 +170,8 @@ def audit_knowledge_grounding(
             "missing_ids": missing,
             "term_overlap": max(overlaps or [0.0]),
             "citation_mode": citation_mode,
+            "suggested_knowledge_id": best_id if citation_mode == "inferred" else "",
+            "fact_mismatches": fact_mismatches,
         })
 
     expected = list(dict.fromkeys(expected_sections or []))
@@ -124,7 +179,7 @@ def audit_knowledge_grounding(
     missing_sections = [section for section in expected if section_stats[section] == 0]
     used_sources = sorted({chunk_map[item]["source"] for item in cited_ids if item in chunk_map})
     return {
-        "status": "pass" if not (uncited or invalid or missing_sections) else "needs_review",
+        "status": "pass" if not (uncited or invalid or weak or missing_sections) else "needs_review",
         "available_chunks": len(chunks),
         "available_sources": len({item.get('source') for item in chunks}),
         "claim_units": len(units),
@@ -175,7 +230,7 @@ def merge_knowledge_audits(audits: Iterable[dict], chunks: list[dict]) -> dict:
     invalid = total("invalid_citations")
     weak = total("weak_support_claims")
     return {
-        "status": "pass" if not (uncited or invalid or missing_sections) else "needs_review",
+        "status": "pass" if not (uncited or invalid or weak or missing_sections) else "needs_review",
         "available_chunks": len(available_ids),
         "available_sources": len({chunk.get("source") for chunk in chunks if chunk.get("source")}),
         "claim_units": total("claim_units"),

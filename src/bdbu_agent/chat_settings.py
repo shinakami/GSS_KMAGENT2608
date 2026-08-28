@@ -15,6 +15,7 @@ MODE_DEFAULTS = {
         "computer_use_requested": False,
         "computer_use_max_steps": 8,
         "top_k": 12,
+        "knowledge_retrieval_mode": "off",
         "knowledge_rerank_enabled": False,
         "document_strategy": "完整內容優先",
         "local_paths": "",
@@ -30,6 +31,7 @@ MODE_DEFAULTS = {
         "computer_use_requested": False,
         "computer_use_max_steps": 8,
         "top_k": 12,
+        "knowledge_retrieval_mode": "off",
         "knowledge_rerank_enabled": False,
         "document_strategy": "完整內容優先",
         "local_paths": "",
@@ -54,12 +56,15 @@ def normalize_mode_settings(scope: str, value: object, available_models: list[st
         settings["agent_tools_enabled"] = False
         settings["computer_use_requested"] = False
         settings["local_paths"] = ""
+        settings["knowledge_retrieval_mode"] = "off"
     if not isinstance(settings.get("system_prompt"), str) or not settings["system_prompt"].strip():
         settings["system_prompt"] = MODE_DEFAULTS[scope]["system_prompt"]
     settings["temperature"] = max(0.0, min(2.0, float(settings["temperature"])))
     settings["agent_max_rounds"] = max(1, min(12, int(settings["agent_max_rounds"])))
     settings["computer_use_max_steps"] = max(1, min(30, int(settings["computer_use_max_steps"])))
     settings["top_k"] = max(3, min(30, int(settings["top_k"])))
+    if settings.get("knowledge_retrieval_mode") not in {"off", "shadow", "hybrid"}:
+        settings["knowledge_retrieval_mode"] = "off"
     settings["knowledge_rerank_enabled"] = bool(settings.get("knowledge_rerank_enabled", False))
     if settings["document_strategy"] not in {"完整內容優先", "版面優先", "摘要優先", "嚴格版面"}:
         settings["document_strategy"] = "完整內容優先"

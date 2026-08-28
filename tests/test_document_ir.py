@@ -1,4 +1,7 @@
 from src.bdbu_agent.document_ir import (
+    DocumentBlock,
+    DocumentIR,
+    DocumentSection,
     canonical_document_text,
     document_ir_to_writer_text,
     document_ir_units,
@@ -6,6 +9,7 @@ from src.bdbu_agent.document_ir import (
     parse_document_ir,
     validate_document_ir,
 )
+import pytest
 
 
 def test_document_ir_preserves_inline_tables_and_uses_one_latex_normalizer():
@@ -87,3 +91,102 @@ def test_document_ir_treats_all_blank_rows_as_empty_table():
 
     assert audit["status"] == "failed"
     assert audit["empty_tables"] == [{"section_id": "req", "table_id": "req_table"}]
+
+
+def test_document_ir_contract_rejects_wrong_table_location_width_and_required_field():
+    sections = [
+        {"section_id": "requirements"},
+        {"section_id": "security"},
+    ]
+    tables = [{
+        "table_id": "req_table",
+        "section_id": "requirements",
+        "required": True,
+        "fields": [{"field_id": "id"}, {"field_id": "description"}],
+    }]
+    ir = DocumentIR(sections=[
+        DocumentSection(
+            "requirements",
+            blocks=[DocumentBlock("paragraph", text="需求說明")],
+        ),
+        DocumentSection(
+            "security",
+            blocks=[DocumentBlock(
+                "table",
+                table_id="req_table",
+                headers=["id", "description"],
+                rows=[["REQ-1"]],
+            )],
+        ),
+    ])
+
+    audit = validate_document_ir(
+        ir,
+        expected_sections=sections,
+        allowed_tables=tables,
+    )
+
+    assert audit["status"] == "failed"
+    assert audit["misplaced_tables"][0]["actual_section_id"] == "security"
+    assert audit["row_width_errors"][0]["actual"] == 1
+    assert audit["blank_required_fields"][0]["field_id"] == "description"
+
+
+def test_document_ir_contract_rejects_duplicate_ids_and_malformed_k_ids():
+    ir = DocumentIR(sections=[
+        DocumentSection("same", blocks=[DocumentBlock(
+            "paragraph", block_id="BLKDUPLICATE", text="內容 [K123XYZ]", source_ids=["K123XYZ"]
+        )]),
+        DocumentSection("same", blocks=[DocumentBlock(
+            "paragraph", block_id="BLKDUPLICATE", text="其他內容"
+        )]),
+    ])
+
+    audit = validate_document_ir(ir, expected_sections=[{"section_id": "same"}])
+
+    assert audit["status"] == "failed"
+    assert audit["duplicate_section_ids"]
+    assert audit["duplicate_block_ids"] == ["BLKDUPLICATE"]
+    assert {item["source_id"] for item in audit["invalid_source_ids"]} == {"K123XYZ"}
+
+
+def test_permanent_ids_use_exact_match_when_normalized_aliases_collide():
+    sections = [
+        {"section_id": "risk-section"},
+        {"section_id": "risksection"},
+    ]
+    tables = [
+        {"table_id": "risk-table", "section_id": "risk-section", "required": True},
+        {"table_id": "risktable", "section_id": "risksection", "required": True},
+    ]
+    ir = parse_document_ir(
+        "[[SECTION:risk-section]]\n"
+        "[[TABLE:risk-table]]\nvalue | note\n--- | ---\nA | first\n[[END_TABLE]]\n"
+        "[[SECTION:risksection]]\n"
+        "[[TABLE:risktable]]\nvalue | note\n--- | ---\nB | second\n[[END_TABLE]]",
+        expected_sections=sections,
+        allowed_tables=tables,
+    )
+
+    audit = validate_document_ir(ir, expected_sections=sections, allowed_tables=tables)
+    writer = document_ir_to_writer_text(ir, ["risk-table", "risktable"])
+
+    assert audit["status"] == "pass"
+    assert audit["duplicate_section_ids"] == []
+    assert audit["duplicate_table_ids"] == []
+    assert [section.section_id for section in ir.sections] == ["risk-section", "risksection"]
+    assert "[[TABLE:risk-table]]" in writer
+    assert "[[TABLE:risktable]]" in writer
+
+
+def test_ambiguous_normalized_alias_is_rejected_instead_of_guessing_contract():
+    with pytest.raises(ValueError, match="table ID alias is ambiguous"):
+        parse_document_ir(
+            "[[SECTION:document]]\n"
+            "[[TABLE:risk_table]]\nvalue | note\n--- | ---\nA | B\n[[END_TABLE]]",
+            expected_sections=[{"section_id": "document"}],
+            allowed_tables=[
+                {"table_id": "risk-table", "section_id": "document"},
+                {"table_id": "risktable", "section_id": "document"},
+            ],
+        )

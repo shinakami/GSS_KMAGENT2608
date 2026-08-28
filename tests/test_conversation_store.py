@@ -1,11 +1,17 @@
 import json
+import threading
+import pytest
 
 from src.bdbu_agent.conversation_store import (
     as_model_messages,
     append_job_result,
+    append_conversation_message,
+    conversation_has_job_result,
+    conversation_references_job,
     load_artifact_bytes,
     load_conversation,
     load_state,
+    mutate_state,
     normalize_general_chat_index,
     save_conversation,
     save_state,
@@ -49,6 +55,16 @@ def test_conversation_recovers_from_last_valid_backup(tmp_path):
     assert load_conversation(tmp_path, "chat")[0]["content"] == "first"
 
 
+def test_retention_reference_check_fails_closed_on_corrupt_primary(tmp_path):
+    messages = [{"role": "user", "content": "question", "job_id": "keep-job"}]
+    save_conversation(tmp_path, "chat", messages)
+    save_conversation(tmp_path, "chat", messages)
+    (tmp_path / "chat.json").write_text("broken", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="could not be verified"):
+        conversation_references_job(tmp_path, "chat", "keep-job")
+
+
 def test_non_binary_data_field_is_not_removed(tmp_path):
     messages = [{"role": "assistant", "content": "ok", "metadata": {"data": "keep-me"}}]
     save_conversation(tmp_path, "chat", messages)
@@ -75,6 +91,28 @@ def test_workbench_state_round_trip_preserves_outputs(tmp_path):
     assert load_state(tmp_path, "agent_plan") == state
 
 
+def test_concurrent_state_mutations_merge_latest_index(tmp_path):
+    save_state(tmp_path, "chat_index", [])
+    barrier = threading.Barrier(2)
+
+    def add(entry):
+        barrier.wait(timeout=2)
+        mutate_state(
+            tmp_path,
+            "chat_index",
+            lambda current: [*current, entry],
+            default=[],
+        )
+
+    first = threading.Thread(target=add, args=({"id": "a"},))
+    second = threading.Thread(target=add, args=({"id": "b"},))
+    first.start()
+    second.start()
+    first.join(timeout=3)
+    second.join(timeout=3)
+    assert {item["id"] for item in load_state(tmp_path, "chat_index")} == {"a", "b"}
+
+
 def test_background_result_is_not_appended_after_user_message_was_removed(tmp_path):
     save_conversation(tmp_path, "chat", [])
 
@@ -86,12 +124,64 @@ def test_background_result_is_not_appended_after_user_message_was_removed(tmp_pa
     assert load_conversation(tmp_path, "chat") == []
 
 
+def test_background_result_writes_recoverable_idempotent_receipt(tmp_path):
+    save_conversation(tmp_path, "chat", [{"role": "user", "content": "question", "job_id": "job-1"}])
+    result = {"role": "assistant", "content": "answer"}
+
+    assert append_job_result(tmp_path, "chat", "job-1", result) is True
+    assert conversation_has_job_result(tmp_path, "chat", "job-1") is True
+    assert append_job_result(tmp_path, "chat", "job-1", result) is False
+    assert result == {"role": "assistant", "content": "answer"}
+    assert len(load_conversation(tmp_path, "chat")) == 2
+
+
+def test_background_results_remain_paired_when_jobs_finish_out_of_order(tmp_path):
+    save_conversation(tmp_path, "chat", [
+        {"role": "user", "content": "A", "job_id": "job-a"},
+        {"role": "user", "content": "B", "job_id": "job-b"},
+    ])
+    append_job_result(tmp_path, "chat", "job-b", {"role": "assistant", "content": "B answer"})
+    append_job_result(tmp_path, "chat", "job-a", {"role": "assistant", "content": "A answer"})
+
+    assert [(item["role"], item["job_id"]) for item in load_conversation(tmp_path, "chat")] == [
+        ("user", "job-a"),
+        ("assistant", "job-a"),
+        ("user", "job-b"),
+        ("assistant", "job-b"),
+    ]
+
+
+def test_concurrent_session_appends_do_not_lose_messages(tmp_path):
+    save_conversation(tmp_path, "chat", [])
+    barrier = threading.Barrier(2)
+
+    def append(job_id):
+        barrier.wait(timeout=2)
+        append_conversation_message(
+            tmp_path,
+            "chat",
+            {"role": "user", "content": job_id, "job_id": job_id},
+        )
+
+    first = threading.Thread(target=append, args=("job-a",))
+    second = threading.Thread(target=append, args=("job-b",))
+    first.start()
+    second.start()
+    first.join(timeout=3)
+    second.join(timeout=3)
+    assert {item["job_id"] for item in load_conversation(tmp_path, "chat")} == {
+        "job-a", "job-b"
+    }
+
+
 def test_delete_conversation_removes_only_selected_chat(tmp_path):
-    save_conversation(tmp_path, "chat_a", [{"role": "user", "content": "A"}])
+    save_conversation(tmp_path, "chat_a", [{"role": "user", "content": "A", "job_id": "a-job"}])
     save_conversation(tmp_path, "chat_b", [{"role": "user", "content": "B"}])
+    append_job_result(tmp_path, "chat_a", "a-job", {"role": "assistant", "content": "done"})
 
     assert delete_conversation(tmp_path, "chat_a") is True
     assert load_conversation(tmp_path, "chat_a") == []
+    assert conversation_has_job_result(tmp_path, "chat_a", "a-job") is False
     assert load_conversation(tmp_path, "chat_b")[0]["content"] == "B"
 
 
@@ -106,3 +196,26 @@ def test_general_chat_index_ignores_invalid_and_duplicate_entries():
     ])
 
     assert result == [{"id": chat_id, "title": "新對話"}]
+
+
+def test_failed_metadata_commit_does_not_delete_previous_artifact(tmp_path, monkeypatch):
+    from src.bdbu_agent import conversation_store
+
+    original = [{
+        "role": "assistant",
+        "content": "done",
+        "artifact": {"name": "report.docx", "data": b"original"},
+    }]
+    save_conversation(tmp_path, "chat", original)
+    artifact = load_conversation(tmp_path, "chat")[0]["artifact"]
+    artifact_path = tmp_path.parent / artifact["artifact_path"]
+    assert artifact_path.is_file()
+
+    monkeypatch.setattr(
+        conversation_store,
+        "_write_json_atomic_unlocked",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("replace failed")),
+    )
+    with pytest.raises(OSError, match="replace failed"):
+        save_conversation(tmp_path, "chat", [{"role": "assistant", "content": "new"}])
+    assert artifact_path.is_file()

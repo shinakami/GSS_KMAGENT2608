@@ -28,11 +28,13 @@ def _stream_text(
     *,
     client: OpenAI,
     model: str,
+    fallback_models: list[str] | None,
     reasoning_level: str,
     messages: list[dict],
     temperature: float,
     cancelled: Callable[[], bool],
     register_cancel_handler: Callable[[Callable[[], None]], None],
+    context_update: Callable[[dict], None] | None = None,
 ) -> str:
     if cancelled():
         raise ChatJobCancelled()
@@ -41,6 +43,8 @@ def _stream_text(
         reasoning_level,
         cancelled=cancelled,
         model=model,
+        fallback_models=fallback_models or [],
+        context_update=context_update,
         messages=messages,
         temperature=temperature,
         stream=True,
@@ -68,6 +72,7 @@ def run_agent_loop(
     *,
     client: OpenAI,
     model: str,
+    fallback_models: list[str] | None = None,
     reasoning_level: str,
     messages: list[dict],
     temperature: float,
@@ -76,6 +81,7 @@ def run_agent_loop(
     report: Callable[[str], None],
     cancelled: Callable[[], bool],
     register_cancel_handler: Callable[[Callable[[], None]], None],
+    context_update: Callable[[dict], None] | None = None,
 ) -> dict:
     """Let the model select and use tools until it returns a final answer."""
     tool_specs = available_tools(context)
@@ -121,11 +127,13 @@ def run_agent_loop(
                     client,
                     reasoning_level,
                     model=model,
+                    fallback_models=fallback_models or [],
                     messages=working_messages,
                     tools=native_definitions,
                     temperature=temperature,
                     cancelled=cancelled,
                     register_cancel_handler=register_cancel_handler,
+                    context_update=context_update,
                 )
                 response_text = native_turn.content
                 calls = native_turn.tool_calls
@@ -147,11 +155,13 @@ def run_agent_loop(
             response_text = _stream_text(
                 client=client,
                 model=model,
+                fallback_models=fallback_models,
                 reasoning_level=reasoning_level,
                 messages=working_messages,
                 temperature=temperature,
                 cancelled=cancelled,
                 register_cancel_handler=register_cancel_handler,
+                context_update=context_update,
             )
             try:
                 calls = parse_tool_calls(response_text)
@@ -213,11 +223,13 @@ def run_agent_loop(
         final_text = _stream_text(
             client=client,
             model=model,
+            fallback_models=fallback_models,
             reasoning_level=reasoning_level,
             messages=working_messages,
             temperature=temperature,
             cancelled=cancelled,
             register_cancel_handler=register_cancel_handler,
+            context_update=context_update,
         )
 
     citation_audit = None
@@ -241,6 +253,7 @@ def run_agent_loop(
             final_text = _stream_text(
                 client=client,
                 model=model,
+                fallback_models=fallback_models,
                 reasoning_level=reasoning_level,
                 messages=[
                     {"role": "system", "content": "你是嚴格的事實查核與引用編輯器。只能根據提供來源修正引用。"},
@@ -249,6 +262,7 @@ def run_agent_loop(
                 temperature=0.0,
                 cancelled=cancelled,
                 register_cancel_handler=register_cancel_handler,
+                context_update=context_update,
             )
             citation_audit = validate_citations(final_text, context.sources)
 

@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .sqlite_utils import sqlite_connection
+
 
 DEFAULT_AGENT_TOOLS = [
     "knowledge_search",
@@ -58,11 +60,13 @@ class AgentTaskStore:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database, timeout=20)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        return connection
+    def _connect(self):
+        return sqlite_connection(
+            self.database,
+            timeout=20,
+            row_factory=sqlite3.Row,
+            pragmas=("PRAGMA foreign_keys=ON",),
+        )
 
     @staticmethod
     def _profile(row: sqlite3.Row | None) -> dict[str, Any] | None:

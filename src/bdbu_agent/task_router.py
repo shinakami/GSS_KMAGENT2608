@@ -9,10 +9,13 @@ DOCUMENT_WORDS = {
     "word", "docx", "excel", "xlsx", "powerpoint", "ppt", "pptx", "pdf",
     "文件", "檔案", "簡報", "試算表", "報告",
 }
-DOCUMENT_ACTION_WORDS = {"輸出", "產出", "生成", "製作", "建立", "匯出", "做成", "整理成", "撰寫一份"}
+DOCUMENT_ACTION_WORDS = {
+    "輸出", "產出", "產製", "生成", "製作", "建立", "匯出", "做成", "做一份",
+    "整理成", "撰寫一份",
+}
 TEMPLATE_WORDS = {
     "範本", "模板", "套版", "格式相同", "排版相同", "維持格式", "保留格式", "原格式",
-    "字體", "字形", "字型", "字體大小", "版面", "樣式相同", "與附件相同", "名稱相同",
+    "字體", "字形", "字型", "字體大小", "排版", "格式", "版面", "樣式相同", "與附件相同", "名稱相同",
 }
 WEB_WORDS = {
     "搜尋網路", "網路搜尋", "上網", "網路資料", "公開資料", "最新", "目前", "今日", "即時",
@@ -42,10 +45,16 @@ def route_task(
     attachment_names = attachment_names or []
     suffixes = {Path(name).suffix.lower() for name in attachment_names}
     has_office_template = bool(suffixes & {".docx", ".pptx", ".xlsx", ".pdf"})
-    is_document = has_office_template or (
-        _contains_any(prompt, DOCUMENT_WORDS) and _contains_any(prompt, DOCUMENT_ACTION_WORDS)
+    output_requested = _contains_any(prompt, DOCUMENT_ACTION_WORDS)
+    is_template_task = (
+        has_office_template and output_requested and _contains_any(prompt, TEMPLATE_WORDS)
     )
-    is_template_task = is_document and has_office_template and _contains_any(prompt, TEMPLATE_WORDS)
+    # An Office/PDF attachment is input evidence by default.  Treating its mere
+    # presence as an output request made ordinary requests such as "summarize
+    # this PDF" enter the expensive document pipeline and create unwanted files.
+    is_document = is_template_task or (
+        output_requested and _contains_any(prompt, DOCUMENT_WORDS)
+    )
     explicitly_needs_web = _contains_any(prompt, WEB_WORDS)
     deep_research = _contains_any(prompt, DEEP_RESEARCH_WORDS)
     is_code = _contains_any(prompt, CODE_WORDS)

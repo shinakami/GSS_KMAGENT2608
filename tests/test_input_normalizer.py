@@ -31,3 +31,13 @@ def test_strong_write_into_uploaded_spec_intent_is_a_template_even_if_router_is_
         task_type="knowledge_document",
         prompt="請幫我根據知識庫的內容寫入我上船的規格書輸出兩份PDF",
     ) == "template"
+
+
+def test_pdf_template_is_explicitly_marked_content_rebuild_only():
+    items = normalize_input_items(
+        "轉成 Word 並保持相同排版",
+        [{"name": "source.pdf", "role": "template", "path": "safe/source.pdf"}],
+    )
+
+    assert items[1].metadata["attachment_role"] == "template"
+    assert items[1].metadata["template_capability"] == "content_rebuild_only"

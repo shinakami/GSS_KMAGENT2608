@@ -13,6 +13,7 @@ from typing import Callable, Iterable
 
 
 SearchMany = Callable[..., list[dict]]
+SearchManyBatch = Callable[..., list[list[dict]]]
 Reranker = Callable[[str, list[dict], int], list[dict]]
 
 
@@ -178,13 +179,19 @@ def retrieve_chapter_knowledge(
 ) -> dict:
     """Retrieve, broaden if needed, optionally rerank, and return an auditable pack."""
     limit = chapter_top_k(base_top_k, section)
+    tables = section.get("tables", []) or []
+    field_count = sum(len(table.get("fields", []) or []) for table in tables)
+    # A table-heavy chapter may legitimately draw most evidence from one
+    # authoritative specification. Do not discard later rows merely to force
+    # artificial source diversity.
+    source_limit = max(4, min(limit, 8 + field_count // 2))
     queries = build_chapter_queries(prompt, section)
     chunks = search_many(
         queries,
         top_k=limit,
         max_chars=max(18_000, min(70_000, limit * 2600)),
         min_score=0.035,
-        per_source_limit=max(3, min(8, limit // 2)),
+        per_source_limit=source_limit,
     )
     first_audit = retrieval_audit(section, queries, chunks, fallback_used=False)
     fallback_used = first_audit["low_confidence"]
@@ -195,7 +202,7 @@ def retrieve_chapter_knowledge(
             top_k=limit,
             max_chars=max(18_000, min(70_000, limit * 2600)),
             min_score=0.012,
-            per_source_limit=max(3, min(8, limit // 2)),
+            per_source_limit=source_limit,
         )
         chunks = _deduplicate([*chunks, *broadened])[:limit]
         queries = list(dict.fromkeys([*queries, *fallback_queries]))
@@ -208,6 +215,108 @@ def retrieve_chapter_knowledge(
         "chunks": chunks,
         "audit": retrieval_audit(section, queries, chunks, fallback_used=fallback_used),
     }
+
+
+def retrieve_chapters_knowledge_batch(
+    search_many_batch: SearchManyBatch,
+    prompt: str,
+    sections: list[dict],
+    *,
+    base_top_k: int = 12,
+    reranker: Reranker | None = None,
+) -> list[dict]:
+    """Retrieve all chapter packs with at most two batched embedding phases.
+
+    Initial canonical queries for every chapter are embedded together. Only
+    chapters whose first-pass evidence is low-confidence enter one additional
+    batched fallback phase. Per-chapter limits, deduplication, reranking and
+    audit semantics remain identical to ``retrieve_chapter_knowledge``.
+    """
+    section_list = [dict(section) for section in sections]
+    if not section_list:
+        return []
+    plans: list[dict] = []
+    initial_requests: list[dict] = []
+    for section in section_list:
+        limit = chapter_top_k(base_top_k, section)
+        tables = section.get("tables", []) or []
+        field_count = sum(len(table.get("fields", []) or []) for table in tables)
+        source_limit = max(4, min(limit, 8 + field_count // 2))
+        queries = build_chapter_queries(prompt, section)
+        max_chars = max(18_000, min(70_000, limit * 2600))
+        plans.append({
+            "section": section,
+            "limit": limit,
+            "source_limit": source_limit,
+            "max_chars": max_chars,
+            "queries": queries,
+        })
+        initial_requests.append({
+            "queries": queries,
+            "top_k": limit,
+            "max_chars": max_chars,
+            "min_score": 0.035,
+            "per_source_limit": source_limit,
+        })
+    initial_results = search_many_batch(initial_requests)
+    if len(initial_results) != len(plans):
+        raise ValueError("批次逐章檢索結果數量與章節規劃不一致")
+
+    low_confidence_indexes: list[int] = []
+    for index, (plan, chunks) in enumerate(zip(plans, initial_results)):
+        plan["chunks"] = list(chunks)
+        audit = retrieval_audit(
+            plan["section"], plan["queries"], plan["chunks"], fallback_used=False
+        )
+        if audit["low_confidence"]:
+            plan["fallback_queries"] = fallback_chapter_queries(prompt, plan["section"])
+            low_confidence_indexes.append(index)
+
+    if low_confidence_indexes:
+        fallback_requests = [
+            {
+                "queries": plans[index]["fallback_queries"],
+                "top_k": plans[index]["limit"],
+                "max_chars": plans[index]["max_chars"],
+                "min_score": 0.012,
+                "per_source_limit": plans[index]["source_limit"],
+            }
+            for index in low_confidence_indexes
+        ]
+        fallback_results = search_many_batch(fallback_requests)
+        if len(fallback_results) != len(low_confidence_indexes):
+            raise ValueError("批次低信心補查結果數量與章節規劃不一致")
+        for index, broadened in zip(low_confidence_indexes, fallback_results):
+            plan = plans[index]
+            plan["chunks"] = _deduplicate([
+                *plan["chunks"], *list(broadened),
+            ])[:plan["limit"]]
+            plan["queries"] = list(dict.fromkeys([
+                *plan["queries"], *plan["fallback_queries"],
+            ]))
+
+    packs: list[dict] = []
+    low_confidence_set = set(low_confidence_indexes)
+    for index, plan in enumerate(plans):
+        section = plan["section"]
+        chunks = list(plan["chunks"])
+        if reranker and len(chunks) > 4:
+            chunks = reranker(
+                str(section.get("title") or section.get("section_id") or prompt),
+                chunks,
+                plan["limit"],
+            )
+        fallback_used = index in low_confidence_set
+        packs.append({
+            "section_id": str(section.get("section_id", "")),
+            "title": str(section.get("title", "")),
+            "queries": list(plan["queries"]),
+            "chunks": chunks,
+            "audit": retrieval_audit(
+                section, plan["queries"], chunks, fallback_used=fallback_used
+            ),
+        })
+    return packs
 
 
 def public_knowledge_map(packs: Iterable[dict]) -> list[dict]:

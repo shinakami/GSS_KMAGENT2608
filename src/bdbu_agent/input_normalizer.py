@@ -12,6 +12,7 @@ from .response_protocol import ItemType, ResponseItem
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff"}
 TEMPLATE_EXTENSIONS = {".docx", ".pptx", ".xlsx", ".pdf"}
+WORD_TEMPLATE_EXTENSIONS = {".docx"}
 ATTACHMENT_ROLE_LABELS = {
     "輸出範本": "template",
     "參考資料": "reference",
@@ -20,6 +21,20 @@ ATTACHMENT_ROLE_LABELS = {
     "reference": "reference",
     "source": "source",
 }
+
+
+def has_template_filename_hint(name: str) -> bool:
+    """Return whether the file itself identifies a Word layout template.
+
+    Prompt wording applies to the whole upload set, so it cannot safely decide
+    which of several DOCX files is the template.  Filename evidence is used by
+    the collective resolver in request preparation to avoid turning every
+    reference document into an output template.
+    """
+    lowered = Path(name).stem.casefold()
+    return any(token in lowered for token in (
+        "範本", "模板", "template", "原始範本", "原始模板", "layout-template",
+    ))
 
 
 def resolve_attachment_role(
@@ -53,7 +68,7 @@ def resolve_attachment_role(
         )
     )
     if Path(name).suffix.lower() == ".docx" and (
-        any(word in lowered_name for word in ("範本", "模板", "template"))
+        has_template_filename_hint(name)
         or strong_template_intent
         or (
             task_type == "template_document"
@@ -98,6 +113,11 @@ def normalize_input_items(
             "mime": attachment.get("mime") or mimetypes.guess_type(name)[0] or "application/octet-stream",
             "suffix": suffix,
             "attachment_role": role,
+            "template_capability": (
+                "word_layout_template"
+                if suffix in WORD_TEMPLATE_EXTENSIONS
+                else ("content_rebuild_only" if suffix == ".pdf" else "native_format_reference")
+            ),
         }
         for key in ("path", "size", "sha256", "source", "structure_id"):
             if attachment.get(key) is not None:

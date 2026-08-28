@@ -31,6 +31,42 @@ def normalize_id(value: str) -> str:
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(value).casefold())
 
 
+def _build_locator_indexes(
+    items: Iterable[Any],
+    identifier,
+) -> tuple[dict[str, list[Any]], dict[str, list[Any]]]:
+    """Index permanent IDs without allowing normalized-key overwrite.
+
+    Normalization is retained only as a backward-compatible alias.  A fallback
+    alias is usable when it identifies exactly one contract; collisions such as
+    ``risk-table``/``risktable`` must never be guessed.
+    """
+    exact: dict[str, list[Any]] = {}
+    aliases: dict[str, list[Any]] = {}
+    for item in items:
+        value = str(identifier(item) or "").strip()
+        if not value:
+            continue
+        exact.setdefault(value, []).append(item)
+        aliases.setdefault(normalize_id(value), []).append(item)
+    return exact, aliases
+
+
+def _resolve_locator(
+    requested: str,
+    exact: dict[str, list[Any]],
+    aliases: dict[str, list[Any]],
+) -> tuple[Any | None, str]:
+    value = str(requested or "").strip()
+    candidates = exact.get(value, [])
+    if candidates:
+        return (candidates[0], "exact") if len(candidates) == 1 else (None, "ambiguous")
+    candidates = aliases.get(normalize_id(value), [])
+    if len(candidates) == 1:
+        return candidates[0], "alias"
+    return (None, "ambiguous") if candidates else (None, "missing")
+
+
 def template_id(data: bytes) -> str:
     return "TPL" + hashlib.sha256(data).hexdigest()[:16].upper()
 
@@ -188,14 +224,18 @@ def parse_document_ir(
     """Parse model text once into a lossless, validated document contract."""
     expected_list = list(expected_sections)
     section_titles: dict[str, str] = {}
-    section_ids: dict[str, str] = {}
+    section_contracts: list[tuple[str, str]] = []
     for item in expected_list:
         section_id = str(item.get("section_id", "")) if isinstance(item, dict) else str(item)
         title = str(item.get("title", section_id)) if isinstance(item, dict) else section_id
         if section_id:
-            section_ids[normalize_id(section_id)] = section_id
+            section_contracts.append((section_id, title))
             section_titles[section_id] = title
-    tables = {normalize_id(item.get("table_id", "")): item for item in allowed_tables if item.get("table_id")}
+    section_exact, section_aliases = _build_locator_indexes(section_contracts, lambda item: item[0])
+    table_contracts = [dict(item) for item in allowed_tables if item.get("table_id")]
+    table_exact, table_aliases = _build_locator_indexes(
+        table_contracts, lambda item: item.get("table_id", "")
+    )
 
     ir = DocumentIR(template_id=template_identity)
     by_id: dict[str, DocumentSection] = {}
@@ -204,8 +244,10 @@ def parse_document_ir(
 
     def get_section(requested: str, title: str = "") -> DocumentSection:
         nonlocal current
-        normalized = normalize_id(requested)
-        resolved = section_ids.get(normalized, requested or "document")
+        match, match_status = _resolve_locator(requested, section_exact, section_aliases)
+        if match_status == "ambiguous":
+            raise ValueError(f"DocumentIR section ID alias is ambiguous: {requested}")
+        resolved = match[0] if match is not None else (requested or "document")
         if resolved not in by_id:
             by_id[resolved] = DocumentSection(resolved, title or section_titles.get(resolved, resolved))
             ir.sections.append(by_id[resolved])
@@ -226,7 +268,13 @@ def parse_document_ir(
             continue
         table_match = _TABLE_RE.fullmatch(line)
         if table_match:
-            target = tables.get(normalize_id(table_match.group(1)))
+            target, target_status = _resolve_locator(
+                table_match.group(1), table_exact, table_aliases
+            )
+            if target_status == "ambiguous":
+                raise ValueError(
+                    f"DocumentIR table ID alias is ambiguous: {table_match.group(1)}"
+                )
             body: list[str] = []
             index += 1
             while index < len(lines) and not re.fullmatch(r"\[\[END_TABLE\]\]", lines[index].strip(), re.IGNORECASE):
@@ -284,8 +332,12 @@ def parse_document_ir(
             (current or get_section("document")).blocks.append(DocumentBlock(block_type, text=text))
         index += 1
 
-    if section_ids:
-        unknown = [section.section_id for section in ir.sections if normalize_id(section.section_id) not in section_ids]
+    if section_contracts:
+        unknown = [
+            section.section_id
+            for section in ir.sections
+            if _resolve_locator(section.section_id, section_exact, section_aliases)[0] is None
+        ]
         if unknown:
             raise ValueError("DocumentIR contains unknown template sections: " + ", ".join(unknown))
     if not any(section.blocks for section in ir.sections):
@@ -328,13 +380,13 @@ def ensure_document_ir_ids(ir: DocumentIR) -> DocumentIR:
                     f"{section.section_id}\0{index}\0{block.type}\0{block.table_id}".encode("utf-8")
                 ).hexdigest()[:12].upper()
                 block.block_id = "BLK" + digest
-            if not block.source_ids:
-                values = [block.text, *block.headers, *(cell for row in block.rows for cell in row)]
-                block.source_ids = list(dict.fromkeys(
-                    match.upper()
-                    for value in values
-                    for match in re.findall(r"K[0-9A-F]{12}", str(value), re.IGNORECASE)
-                ))
+            values = [block.text, *block.headers, *(cell for row in block.rows for cell in row)]
+            inferred = [
+                match.upper()
+                for value in values
+                for match in re.findall(r"K[0-9A-F]{12}", str(value), re.IGNORECASE)
+            ]
+            block.source_ids = list(dict.fromkeys([*block.source_ids, *inferred]))
     return ir
 
 
@@ -367,7 +419,8 @@ def document_ir_manifest(ir: DocumentIR) -> dict[str, Any]:
 
 def document_ir_to_writer_text(ir: DocumentIR, allowed_table_ids: Iterable[str] = ()) -> str:
     """Serialize IR for the legacy OOXML engine without exposing model text."""
-    allowed = {normalize_id(item): item for item in allowed_table_ids}
+    allowed = [str(item).strip() for item in allowed_table_ids if str(item).strip()]
+    allowed_exact, allowed_aliases = _build_locator_indexes(allowed, lambda item: item)
     output: list[str] = []
     for section in ir.sections:
         output.append(f"[[SECTION:{section.section_id}]]")
@@ -379,7 +432,10 @@ def document_ir_to_writer_text(ir: DocumentIR, allowed_table_ids: Iterable[str] 
             elif block.type == "image":
                 output.append(f"[[IMAGE:{section.section_id}|{block.asset_name}|{block.caption}]]")
             elif block.type == "table":
-                table_target = allowed.get(normalize_id(block.table_id)) if block.table_id else None
+                table_target, _match_status = (
+                    _resolve_locator(block.table_id, allowed_exact, allowed_aliases)
+                    if block.table_id else (None, "missing")
+                )
                 if table_target:
                     output.append(f"[[TABLE:{table_target}]]")
                     output.append(" | ".join(block.headers))
@@ -437,6 +493,8 @@ def validate_document_ir(
     *,
     expected_section_ids: Iterable[str] = (),
     required_table_ids: Iterable[str] = (),
+    expected_sections: Iterable[dict[str, Any] | str] = (),
+    allowed_tables: Iterable[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Validate the generation contract before any binary document is delivered.
 
@@ -444,23 +502,64 @@ def validate_document_ir(
     the checkpoint placeholder used after a failed section call is not authored
     content and must never make an expected section look complete.
     """
-    expected = {normalize_id(item): item for item in expected_section_ids}
-    required_tables = {normalize_id(item): item for item in required_table_ids if normalize_id(item)}
+    expected_contracts = list(expected_sections)
+    expected_ids = [str(item).strip() for item in expected_section_ids if str(item).strip()]
+    for item in expected_contracts:
+        section_id = str(item.get("section_id", "")) if isinstance(item, dict) else str(item)
+        if section_id.strip():
+            expected_ids.append(section_id.strip())
+    expected_ids = list(dict.fromkeys(expected_ids))
+    expected_exact, expected_aliases = _build_locator_indexes(expected_ids, lambda item: item)
+    table_contracts = [dict(item) for item in allowed_tables if str(item.get("table_id") or "").strip()]
+    table_exact, table_aliases = _build_locator_indexes(
+        table_contracts, lambda item: item.get("table_id", "")
+    )
+    placement_ids = [
+        *expected_ids,
+        *(
+            str(item.get("section_id") or "").strip()
+            for item in table_contracts
+            if str(item.get("section_id") or "").strip()
+        ),
+    ]
+    placement_ids = list(dict.fromkeys(placement_ids))
+    placement_exact, placement_aliases = _build_locator_indexes(placement_ids, lambda item: item)
+    required_tables = [str(item).strip() for item in required_table_ids if str(item).strip()]
+    for table in table_contracts:
+        if table.get("required"):
+            required_tables.append(str(table.get("table_id") or "").strip())
+    required_tables = list(dict.fromkeys(item for item in required_tables if item))
+    required_exact, required_aliases = _build_locator_indexes(required_tables, lambda item: item)
+
+    def required_fields(table: dict[str, Any]) -> list[str]:
+        fields = [item for item in table.get("fields", []) if item.get("field_id")]
+        explicit = [str(item["field_id"]) for item in fields if item.get("required") is True]
+        if explicit:
+            return explicit
+        if table.get("required"):
+            return [str(item["field_id"]) for item in fields if item.get("required") is not False]
+        return []
 
     def block_has_content(block: DocumentBlock) -> bool:
         if block.type == "table":
             return any(any(normalize_document_text(cell) for cell in row) for row in block.rows)
         if block.type == "image":
             return bool(block.asset_name.strip())
+        if block.type == "heading":
+            return False
         text = normalize_document_text(block.text)
         return bool(text) and not _INCOMPLETE_CONTENT_RE.search(text)
 
-    present = {
-        normalize_id(section.section_id)
-        for section in ir.sections
-        if any(block_has_content(block) for block in section.blocks)
-    }
-    missing = [value for key, value in expected.items() if key not in present]
+    present: set[str] = set()
+    for section in ir.sections:
+        if not any(block_has_content(block) for block in section.blocks):
+            continue
+        matched, _match_status = _resolve_locator(
+            section.section_id, expected_exact, expected_aliases
+        )
+        if matched is not None:
+            present.add(str(matched))
+    missing = [value for value in expected_ids if value not in present]
     empty_tables = [
         {"section_id": section.section_id, "table_id": block.table_id}
         for section in ir.sections for block in section.blocks
@@ -481,23 +580,168 @@ def validate_document_ir(
             for block in section.blocks
         )
     ]
-    present_nonempty_tables = {
-        normalize_id(block.table_id)
-        for section in ir.sections for block in section.blocks
-        if block.type == "table"
-        and any(any(normalize_document_text(cell) for cell in row) for row in block.rows)
-    }
+    present_nonempty_tables: set[str] = set()
+    for section in ir.sections:
+        for block in section.blocks:
+            if block.type != "table" or not any(
+                any(normalize_document_text(cell) for cell in row) for row in block.rows
+            ):
+                continue
+            matched, _match_status = _resolve_locator(
+                block.table_id, required_exact, required_aliases
+            )
+            if matched is not None:
+                present_nonempty_tables.add(str(matched))
     missing_required_tables = [
-        value for key, value in required_tables.items() if key not in present_nonempty_tables
+        value for value in required_tables if value not in present_nonempty_tables
     ]
-    failed = bool(missing or incomplete_sections or missing_required_tables)
+    section_counts: dict[str, int] = {}
+    table_counts: dict[str, int] = {}
+    block_counts: dict[str, int] = {}
+    unknown_sections: list[str] = []
+    unknown_tables: list[dict[str, str]] = []
+    misplaced_tables: list[dict[str, str]] = []
+    row_width_errors: list[dict[str, Any]] = []
+    missing_required_fields: list[dict[str, Any]] = []
+    blank_required_fields: list[dict[str, Any]] = []
+    invalid_source_ids: list[dict[str, str]] = []
+
+    for section in ir.sections:
+        section_key = str(section.section_id).strip()
+        section_counts[section_key] = section_counts.get(section_key, 0) + 1
+        expected_section, _section_match_status = _resolve_locator(
+            section.section_id, expected_exact, expected_aliases
+        )
+        if expected_ids and expected_section is None:
+            unknown_sections.append(section.section_id)
+        for block in section.blocks:
+            if block.block_id:
+                block_counts[block.block_id] = block_counts.get(block.block_id, 0) + 1
+            for source_id in block.source_ids:
+                if not re.fullmatch(r"K[0-9A-F]{12}", source_id):
+                    invalid_source_ids.append({"block_id": block.block_id, "source_id": source_id})
+            values = [block.text, *block.headers, *(cell for row in block.rows for cell in row)]
+            for value in values:
+                for bracket in re.findall(r"\[([^\]]*K[^\]]*)\]", str(value)):
+                    for candidate in re.findall(r"\bK(?=[0-9A-Za-z]*\d)[0-9A-Za-z]+\b", bracket):
+                        if not re.fullmatch(r"K[0-9A-F]{12}", candidate):
+                            invalid_source_ids.append({"block_id": block.block_id, "source_id": candidate})
+            if block.type != "table":
+                continue
+            table_key = str(block.table_id).strip()
+            table_counts[table_key] = table_counts.get(table_key, 0) + 1
+            contract, _table_match_status = _resolve_locator(
+                block.table_id, table_exact, table_aliases
+            )
+            if table_contracts and contract is None:
+                unknown_tables.append({"section_id": section.section_id, "table_id": block.table_id})
+                continue
+            if contract is None:
+                expected_width = len(block.headers)
+                for row_index, row in enumerate(block.rows):
+                    if len(row) != expected_width:
+                        row_width_errors.append({
+                            "section_id": section.section_id,
+                            "table_id": block.table_id,
+                            "row": row_index,
+                            "expected": expected_width,
+                            "actual": len(row),
+                        })
+                continue
+            contract_section = str(contract.get("section_id", "")).strip()
+            actual_placement, _actual_status = _resolve_locator(
+                section.section_id, placement_exact, placement_aliases
+            )
+            expected_placement, _expected_status = _resolve_locator(
+                contract_section, placement_exact, placement_aliases
+            )
+            if (
+                contract_section
+                and (
+                    actual_placement is None
+                    or expected_placement is None
+                    or str(actual_placement) != str(expected_placement)
+                )
+            ):
+                misplaced_tables.append({
+                    "table_id": block.table_id,
+                    "expected_section_id": str(contract.get("section_id") or ""),
+                    "actual_section_id": section.section_id,
+                })
+            contract_fields = [
+                str(item.get("field_id"))
+                for item in contract.get("fields", [])
+                if item.get("field_id")
+            ]
+            if contract_fields and block.headers != contract_fields:
+                missing_required_fields.append({
+                    "section_id": section.section_id,
+                    "table_id": block.table_id,
+                    "expected_headers": contract_fields,
+                    "actual_headers": list(block.headers),
+                })
+            expected_width = len(contract_fields) if contract_fields else len(block.headers)
+            required_indexes = {
+                field_id: contract_fields.index(field_id)
+                for field_id in required_fields(contract)
+                if field_id in contract_fields
+            }
+            for row_index, row in enumerate(block.rows):
+                if len(row) != expected_width:
+                    row_width_errors.append({
+                        "section_id": section.section_id,
+                        "table_id": block.table_id,
+                        "row": row_index,
+                        "expected": expected_width,
+                        "actual": len(row),
+                    })
+                for field_id, column in required_indexes.items():
+                    if column >= len(row) or not normalize_document_text(row[column]):
+                        blank_required_fields.append({
+                            "section_id": section.section_id,
+                            "table_id": block.table_id,
+                            "row": row_index,
+                            "field_id": field_id,
+                        })
+
+    duplicate_sections = [key for key, count in section_counts.items() if key and count > 1]
+    duplicate_tables = [key for key, count in table_counts.items() if key and count > 1]
+    duplicate_blocks = [key for key, count in block_counts.items() if key and count > 1]
+    invalid_schema_version = ir.schema_version != IR_SCHEMA_VERSION
+    failed = bool(
+        missing
+        or incomplete_sections
+        or missing_required_tables
+        or unknown_sections
+        or unknown_tables
+        or misplaced_tables
+        or row_width_errors
+        or missing_required_fields
+        or blank_required_fields
+        or invalid_source_ids
+        or duplicate_sections
+        or duplicate_tables
+        or duplicate_blocks
+        or invalid_schema_version
+    )
     return {
         "status": "failed" if failed else ("warning" if empty_tables or ir.warnings else "pass"),
         "severity": "blocking" if failed else ("warning" if empty_tables or ir.warnings else "none"),
+        "invalid_schema_version": invalid_schema_version,
         "missing_sections": missing,
         "empty_tables": empty_tables,
         "incomplete_sections": incomplete_sections,
         "missing_required_tables": missing_required_tables,
+        "missing_required_fields": missing_required_fields,
+        "blank_required_fields": blank_required_fields,
+        "row_width_errors": row_width_errors,
+        "unknown_sections": unknown_sections,
+        "unknown_tables": unknown_tables,
+        "misplaced_tables": misplaced_tables,
+        "duplicate_section_ids": duplicate_sections,
+        "duplicate_table_ids": duplicate_tables,
+        "duplicate_block_ids": duplicate_blocks,
+        "invalid_source_ids": invalid_source_ids,
         "warnings": list(ir.warnings),
         "sections": len(ir.sections),
         "blocks": sum(len(section.blocks) for section in ir.sections),

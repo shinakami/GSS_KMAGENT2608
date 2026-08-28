@@ -1,0 +1,7 @@
+[
+  {"query": "身分驗證與角色權限", "source": "security.txt", "keywords": ["身分驗證", "角色權限"]},
+  {"query": "藥品庫存預警", "source": "inventory.txt", "keywords": ["庫存預警", "藥品"]},
+  {"query": "資料庫備份復原", "source": "database.txt", "keywords": ["備份", "復原"]},
+  {"query": "API 授權介接", "source": "api.txt", "keywords": ["API", "授權"]},
+  {"query": "缺藥供應風險", "source": "inventory.txt", "keywords": ["缺藥", "風險"]}
+]

@@ -3,7 +3,10 @@ from io import BytesIO
 from docx import Document
 from openpyxl import load_workbook
 from pptx import Presentation
+from pypdf import PdfReader
+import pytest
 
+from src.bdbu_agent import artifact_builder
 from src.bdbu_agent.artifact_builder import build_artifact, infer_format, infer_formats
 from src.bdbu_agent.office_toolchain import _render_text_diagnostics, render_preview
 
@@ -72,3 +75,52 @@ def test_pptx_and_xlsx_do_not_silently_drop_long_or_narrative_content():
     workbook = load_workbook(BytesIO(xlsx_data), data_only=False)
     assert "說明" in workbook.sheetnames
     assert workbook["說明"]["A1"].value == "報告前言不得遺失"
+
+
+def test_generic_docx_materializes_markdown_table_as_word_table():
+    data, _name, _mime = build_artifact(
+        "# 清單\n|欄位|說明|\n|---|---|\n|A|完整內容|",
+        "Word 文件 (.docx)",
+        "table-report",
+    )
+    document = Document(BytesIO(data))
+
+    assert len(document.tables) == 1
+    assert [cell.text for cell in document.tables[0].rows[0].cells] == ["欄位", "說明"]
+    assert [cell.text for cell in document.tables[0].rows[1].cells] == ["A", "完整內容"]
+    assert all(run.bold for cell in document.tables[0].rows[0].cells for run in cell.paragraphs[0].runs)
+
+
+def test_pdf_ttf_failure_uses_validated_cjk_font_not_helvetica(monkeypatch):
+    monkeypatch.setattr(artifact_builder, "_font_path", lambda: "broken-cjk.ttf")
+    monkeypatch.setattr(
+        artifact_builder,
+        "TTFont",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("broken TTC")),
+    )
+
+    data, name, mime = build_artifact(
+        "藥品供應智慧監測 BDBU", "PDF 文件 (.pdf)", "cjk-report"
+    )
+    extracted = PdfReader(BytesIO(data)).pages[0].extract_text() or ""
+
+    assert name == "cjk-report.pdf"
+    assert mime == "application/pdf"
+    assert "藥品供應智慧監測" in extracted
+
+
+def test_pdf_fails_closed_when_no_cjk_font_can_be_registered(monkeypatch):
+    monkeypatch.setattr(artifact_builder, "_font_path", lambda: "broken-cjk.ttf")
+    monkeypatch.setattr(
+        artifact_builder,
+        "TTFont",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("broken TTC")),
+    )
+    monkeypatch.setattr(
+        artifact_builder,
+        "UnicodeCIDFont",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("CID unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="找不到可安全產生中文 PDF 的 CJK 字型"):
+        build_artifact("中文內容", "PDF 文件 (.pdf)", "must-fail")

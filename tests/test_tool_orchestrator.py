@@ -1,8 +1,12 @@
 from pathlib import Path
 
 import pytest
+from src.bdbu_agent import tool_orchestrator
 
-from src.bdbu_agent.tool_orchestrator import ToolContext, available_tools, execute_tool, parse_tool_call, parse_tool_calls, tool_schemas
+from src.bdbu_agent.tool_orchestrator import (
+    ToolContext, available_tools, execute_tool, parse_tool_call, parse_tool_calls,
+    redact_tool_arguments, tool_schemas,
+)
 
 
 def make_context(tmp_path: Path, *, full_access: bool = False, computer: bool = False) -> ToolContext:
@@ -77,6 +81,30 @@ def test_restricted_context_cannot_escape_workspace(tmp_path):
         execute_tool(context, "write_text_file", {"path": "../outside.txt", "content": "blocked"})
 
 
+def test_agent_knowledge_search_uses_job_snapshot_retrieval_mode(tmp_path, monkeypatch):
+    context = make_context(tmp_path)
+    context.knowledge_retrieval_mode = "shadow"
+    captured = {}
+
+    class FakeIndex:
+        def refresh(self, *_args, **_kwargs):
+            return {"status": "ready"}
+
+        def search_many(self, _queries, **kwargs):
+            captured.update(kwargs)
+            return [{"source": "kb.txt", "text": "content"}]
+
+    monkeypatch.setattr(tool_orchestrator, "shared_knowledge_index", lambda _path: FakeIndex())
+
+    result = execute_tool(
+        context, "knowledge_search", {"query": "query", "top_k": 4}
+    )
+
+    assert "content" in result
+    assert captured["retrieval_mode"] == "shadow"
+    assert captured["cancelled"] is context.cancelled
+
+
 def test_create_file_saves_and_returns_download_artifact(tmp_path):
     context = make_context(tmp_path)
     result = execute_tool(
@@ -99,3 +127,56 @@ def test_python_trace_does_not_persist_generated_source(tmp_path):
     traced = context.trace[0]["arguments"]["code"]
     assert traced["redacted"] is True
     assert "secret_code = 1" not in str(context.trace)
+
+
+def test_python_approval_shows_exact_code_but_durable_trace_stays_redacted(tmp_path):
+    context = make_context(tmp_path, full_access=True)
+    requests = []
+    context.request_approval = lambda request: requests.append(request) or True
+    code = "message = 'review me'\nprint(message)"
+    execute_tool(context, "run_python", {"code": code, "cwd": ".", "timeout": 10})
+
+    assert requests[0]["preview"]["content"] == code
+    assert requests[0]["preview"]["language"] == "python"
+    assert requests[0]["arguments"]["code"]["redacted"] is True
+    assert code not in str(context.trace)
+
+
+def test_command_stdout_secret_is_not_retained_in_durable_trace(tmp_path):
+    context = make_context(tmp_path, full_access=True)
+    context.request_approval = lambda _request: True
+    secret = "OUTPUT_SECRET_9281"
+    execute_tool(
+        context,
+        "run_python",
+        {"code": f"print('{secret}')", "cwd": ".", "timeout": 10},
+    )
+    assert secret not in str(context.trace)
+    assert "stdout_sha256" in context.trace[0]["result"]
+
+
+def test_computer_use_task_is_redacted_for_durable_audit():
+    task = "open confidential customer 4815162342"
+    redacted = redact_tool_arguments("computer_use", {"task": task, "max_steps": 8})
+    assert task not in str(redacted)
+    assert redacted["task"]["redacted"] is True
+
+
+def test_path_change_after_approval_is_rejected(tmp_path, monkeypatch):
+    context = make_context(tmp_path, full_access=True)
+    approved = tmp_path / "approved.txt"
+    changed = tmp_path / "changed.txt"
+    approved.write_text("approved", encoding="utf-8")
+    changed.write_text("changed", encoding="utf-8")
+    requests = []
+    context.request_approval = lambda request: requests.append(request) or True
+    resolutions = iter([approved.resolve(), changed.resolve()])
+    monkeypatch.setattr(
+        tool_orchestrator,
+        "_resolve",
+        lambda *_args, **_kwargs: next(resolutions),
+    )
+
+    with pytest.raises(PermissionError, match="目標路徑已改變"):
+        execute_tool(context, "read_file", {"path": str(approved)})
+    assert requests[0]["canonical_target"] == str(approved.resolve())

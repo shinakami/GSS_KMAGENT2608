@@ -53,16 +53,39 @@ def budget_for_model(
         2_000_000,
     )
     default_output = 16_384 if document else 8_192
+    protocol_reserve = min(2_048 if structured else 1_024, max(512, context_window // 8))
+    safety_reserve = min(max(2_048, int(context_window * 0.08)), max(1_024, context_window // 4))
+    # Keep a real input allowance even for explicitly configured small-context
+    # models.  The previous independent 4K floor could make the four budget
+    # components add up to more than the context window (12,288 for an 8K
+    # structured-document model).
+    minimum_input = max(1_024, min(4_096, context_window // 4))
+    maximum_output_reserve = max(
+        1_024,
+        context_window - protocol_reserve - safety_reserve - minimum_input,
+    )
+    if requested_output_tokens is not None:
+        try:
+            explicit_output = int(requested_output_tokens)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("輸出 token 上限必須是整數") from exc
+        if explicit_output > maximum_output_reserve:
+            raise ValueError(
+                f"模型 {model or '(unknown)'} 的 context window {context_window:,} 無法保留 "
+                f"{explicit_output:,} 個輸出 tokens 並同時容納必要輸入"
+            )
     output_reserve = _bounded_int(
         requested_output_tokens if requested_output_tokens is not None else default_output,
         default_output,
         1_024,
-        max(1_024, context_window // 2),
+        maximum_output_reserve,
     )
-    protocol_reserve = 2_048 if structured else 1_024
-    safety_reserve = max(2_048, int(context_window * 0.08))
     max_input = context_window - output_reserve - protocol_reserve - safety_reserve
-    max_input = max(4_096, min(max_input, context_window - 2_048))
+    if max_input < minimum_input:
+        raise ValueError(
+            f"模型 {model or '(unknown)'} 的 context window {context_window:,} 無法同時保留"
+            "輸入、輸出與協定安全空間"
+        )
     return TokenBudget(
         model=str(model),
         context_window=context_window,
@@ -71,4 +94,3 @@ def budget_for_model(
         safety_reserve_tokens=safety_reserve,
         max_input_tokens=max_input,
     )
-

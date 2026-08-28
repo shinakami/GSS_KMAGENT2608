@@ -1,8 +1,13 @@
 from io import BytesIO
 import zipfile
 
+import pytest
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Inches
 
+from src.bdbu_agent import document_loader
 from src.bdbu_agent.document_loader import extract_text_from_bytes, make_chunks
 
 
@@ -54,3 +59,142 @@ def test_docx_extraction_includes_supplementary_word_stories():
 
     assert "本文" in extracted
     assert "[註解] 審查者補充內容" in extracted
+
+
+def _block_sdt(text: str, tag: str):
+    sdt = OxmlElement("w:sdt")
+    properties = OxmlElement("w:sdtPr")
+    marker = OxmlElement("w:tag")
+    marker.set(qn("w:val"), tag)
+    properties.append(marker)
+    content = OxmlElement("w:sdtContent")
+    paragraph = OxmlElement("w:p")
+    run = OxmlElement("w:r")
+    node = OxmlElement("w:t")
+    node.text = text
+    run.append(node)
+    paragraph.append(run)
+    content.append(paragraph)
+    sdt.extend([properties, content])
+    return sdt, content
+
+
+def test_docx_ooxml_fallback_reads_block_sdt_and_deduplicates_occurrences():
+    document = Document()
+    document.add_paragraph("一般本文")
+    sdt, content = _block_sdt("內容控制項專屬文字", "BDBU_SECTION:controlled")
+    controlled_table = document.add_table(rows=2, cols=2)
+    controlled_table.cell(0, 0).text = "受控欄位"
+    controlled_table.cell(0, 1).text = "受控說明"
+    controlled_table.cell(1, 0).text = "受控值"
+    controlled_table.cell(1, 1).text = "完整保留"
+    content.append(controlled_table._tbl)
+    body = document._element.body
+    body.insert(len(body) - 1, sdt)
+    stream = BytesIO()
+    document.save(stream)
+
+    extracted = extract_text_from_bytes("controlled.docx", stream.getvalue())
+
+    assert "[內容控制項：BDBU_SECTION:controlled]" in extracted
+    assert extracted.count("內容控制項專屬文字") == 1
+    assert extracted.count("受控欄位\t受控說明") == 1
+    assert extracted.count("受控值\t完整保留") == 1
+
+
+def test_docx_ooxml_fallback_reads_non_sdt_wrapped_body_paragraphs_once():
+    document = Document()
+    document.add_paragraph("合法重複文字")
+    wrapper = OxmlElement("w:customXml")
+    for text in ("被包裝的主文段落", "合法重複文字"):
+        paragraph = OxmlElement("w:p")
+        run = OxmlElement("w:r")
+        node = OxmlElement("w:t")
+        node.text = text
+        run.append(node)
+        paragraph.append(run)
+        wrapper.append(paragraph)
+    document._element.body.insert(len(document._element.body) - 1, wrapper)
+    stream = BytesIO()
+    document.save(stream)
+
+    extracted = extract_text_from_bytes("wrapped-body.docx", stream.getvalue())
+
+    assert extracted.count("被包裝的主文段落") == 1
+    # One direct paragraph and one independently visible wrapped occurrence.
+    assert extracted.count("合法重複文字") == 2
+    assert "[OOXML 主文段落" in extracted
+
+
+def test_docx_ooxml_fallback_reads_header_footer_tables_and_block_sdts():
+    document = Document()
+    document.add_paragraph("本文")
+    header = document.sections[0].header
+    header_table = header.add_table(rows=2, cols=2, width=Inches(6))
+    header_table.cell(0, 0).text = "文件編號"
+    header_table.cell(0, 1).text = "版本"
+    header_table.cell(1, 0).text = "CP4111F03"
+    header_table.cell(1, 1).text = "5.1"
+    header_sdt, _content = _block_sdt("頁首受控文字", "header-control")
+    header._element.append(header_sdt)
+    footer = document.sections[0].footer
+    footer_table = footer.add_table(rows=1, cols=2, width=Inches(6))
+    footer_table.cell(0, 0).text = "BDBU"
+    footer_table.cell(0, 1).text = "機密"
+    stream = BytesIO()
+    document.save(stream)
+
+    extracted = extract_text_from_bytes("header-tables.docx", stream.getvalue())
+
+    assert "[頁首內容控制項" in extracted
+    assert extracted.count("頁首受控文字") == 1
+    assert "[頁首表格" in extracted
+    assert "文件編號\t版本" in extracted
+    assert "CP4111F03\t5.1" in extracted
+    assert "[頁尾表格" in extracted
+    assert "BDBU\t機密" in extracted
+
+
+def test_chunking_preserves_tab_delimited_cell_boundaries():
+    chunks = make_chunks("[表格 1]\n欄位 A\t欄位 B\n值 A\t值 B", "table.docx")
+    joined = "\n".join(item["text"] for item in chunks)
+    assert "欄位 A\t欄位 B" in joined
+    assert "值 A\t值 B" in joined
+
+
+def test_office_zip_preflight_rejects_missing_main_part():
+    invalid = BytesIO()
+    with zipfile.ZipFile(invalid, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+    with pytest.raises(ValueError, match="word/document.xml"):
+        extract_text_from_bytes("broken.docx", invalid.getvalue())
+
+
+def test_mixed_pdf_ocr_runs_only_for_pages_with_insufficient_text(monkeypatch):
+    class FakePage:
+        def __init__(self, text):
+            self.text = text
+
+        def extract_text(self, **_kwargs):
+            return self.text
+
+    class FakeReader:
+        is_encrypted = False
+
+        def __init__(self, _stream):
+            self.pages = [FakePage("Page one has a usable text layer."), FakePage("")]
+
+    calls = []
+    monkeypatch.setattr(document_loader, "PdfReader", FakeReader)
+    monkeypatch.setattr(document_loader, "pdf_ocr_available", lambda: True)
+    monkeypatch.setattr(
+        document_loader,
+        "_ocr_pdf",
+        lambda _data, page_count, page_numbers=None: calls.append((page_count, page_numbers)) or ["OCR page two"],
+    )
+
+    extracted = extract_text_from_bytes("mixed.pdf", b"%PDF-1.7\nmock")
+
+    assert calls == [(2, [2])]
+    assert "Page one has a usable text layer." in extracted
+    assert "OCR page two" in extracted

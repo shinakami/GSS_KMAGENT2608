@@ -7,10 +7,10 @@
 - BDBU Agent 工作台：建立 2～8 步任務計畫，逐步執行並保存狀態與成果
 - Agent 工作區：上傳、瀏覽、編輯與下載檔案，所有操作限制在 `agent_workspace`
 - Python 執行區：以 `agent_workspace` 為工作目錄，由使用者檢查並手動執行，提供 60 秒逾時保護（非作業系統沙箱）
-- 可選擇「工作區限制」或「完整存取」；完整存取需再次確認，對話中的外部讀寫、Python、PowerShell 與 Computer Use 還會逐次要求允許
+- 可選擇「工作區限制」或「完整存取」；完整存取需再次確認，對話中的外部讀寫、Python、PowerShell 與 Computer Use 還會逐次顯示實際命令／程式碼並要求允許；子程序只取得允許清單環境變數，不會繼承模型 API 金鑰
 - 一般聊天不啟用 Agent 工具調度或 Computer Use；完整存取與程式執行集中於自訂 Agent 任務
 - 高保真文件工具鏈：DOCX／PPTX／XLSX 使用 OOXML 原位替換，PDF 支援表單欄位填寫，並在工具可用時渲染逐頁 QA 預覽
-- 一般聊天與知識庫產製在附件包含 DOCX 範本且要求 Word 時，會自動改用範本原位套版，不再從空白文件重建
+- 一般聊天與知識庫產製只會將使用者明確指定的 DOCX 當作輸出範本；其他 DOCX 只是參考資料，不會被誤套版
 - 可在「一般聊天」與「知識庫內容產製」兩種模式間切換，兩者分別保存對話紀錄
 - 兩種模式皆可自動收集搜尋引擎可取得的公開網路來源；來源目錄不設人工總筆數上限，每輪只把最相關全文送入模型
 - 一般聊天可直接附加文字、圖片及文件；使用者若要求檔案，系統會依敘述自動判斷格式並提供下載
@@ -19,16 +19,20 @@
 - 上傳並永久保存在本機的知識庫檔案
 - 每次任務可另外上傳附件並描述輸出格式、語氣與限制
 - 知識庫使用 SQLite FTS5＋向量混合索引，只重新解析新增或已變更文件；沒有 Embedding 時仍會對每一章執行多查詢、精確詞加權、來源去重、低信心補查及動態片段額度
-- 每個片段都有內部永久 `K` 引用編號；編號供逐段知識稽核使用，寫入 Word／PDF 前會移除，產製畫面另提供章節—來源對照表
+- LlamaIndex 導入於檢索層：以繁體中文雙字詞節點建立 BM25，再與現有 FTS5＋向量結果做 RRF fusion；SQLite、Embedding 快取與永久 `K` ID 仍是唯一事實來源
+- 預設 `off` 只執行原生 FTS5＋向量檢索，避免每次查詢雙跑；需比對基準時才選 `shadow`，確認品質後可改為 `hybrid`
+- 知識庫側邊欄可直接切換原生／比較觀察／LlamaIndex 混合模式，並顯示原生與 BM25 耗時、前 K 重疊率、結果變更率、來源覆蓋及索引快取狀態
+- 每個片段都有內部永久 `K` 引用編號；編號以來源 UUID、內容版本與結構位置產生，檔案改名不會變號，內容改版會建立新號。編號僅供稽核，寫入 Word／PDF 前會移除
+- 每個聊天的網頁來源都有永久 `S` 編號與不可變的內容版本；畫面會顯示 `vN`、全文快照是否完整，並可根據當時快照追溯引用
 - Word 範本會建立永久章節、表格與欄位 ID，並區分一般資料表與鍵值表單，正文不會再誤寫入表格儲存格
 - 使用者送出後會先建立可取消的背景任務；附件解析、OCR、知識索引、Embedding、範本編譯與渲染 QA 都不再阻塞 Streamlit 介面
 - Word 範本在背景呼叫模型前執行相容性預檢並顯示永久章節定位預覽；長文件會依章節複雜度自適應合併批次，表格密集章節維持單獨生成
-- 文件模型輸出採 JSON Schema `DocumentIR`；模型只負責內容，程式負責永久 section／table／block ID，Word 寫入不再重新解析模型的 SECTION 標記
-- 每章各自保存 checkpoint；批次中只有缺漏章節會被局部重試，其他成功章節不會重做
+- 文件模型輸出必須通過 Draft 2020-12 JSON Schema `DocumentIR`；模型只負責內容，程式負責永久 section／table／block ID、必填欄位與列寬。不再把 Markdown 或有缺漏的舊協定猜成正式文件
+- 每章各自保存 checkpoint；checkpoint 與不可變 JobSpec 的模型、範本、知識版本及協定綁定，舊版或驗證失敗的結果只能修復、不會當成成功章節複用
 - 進度顯示實際完成章節數、模型批次數、必要修復次數及以近期中位數估算的剩餘時間
 - 文件 QA 同時分為知識檢索、內容生成、文件寫入及渲染排版四階段，以及「阻斷／可修復／警告」三級；未完成章節、必填空表、錯章、缺漏、永久定位失效及新增跑版一律阻斷正式 DOCX／PDF 下載，任務檢查點仍會保留供局部續跑
 - Word 完整性採 `DocumentIR → OOXML → section/block manifest` round-trip QA，不再只用模型文字與整份文件做模糊字串比對
-- 知識 QA 先以本機詞彙重疊建立內部推定支持；未引用或弱支持預設只警告，只有無效引用或核心內容完全無依據才呼叫模型修復，且每份文件最多修復 2～8 章
+- 知識 QA 以每章 evidence pack 進行對齊；沒有真實 `K` 引用時不會再自動補成「已引用」，數字、日期與系統代碼也必須出現在該引用證據中；弱支持只進入待審或局部修復
 - 範本套版、二進位產物或渲染工具發生可恢復錯誤時會保留完整 UTF-8 文字候選；若原要求必須沿用範本，系統不會把版面不同的標準 Word／PDF 偽裝成正式成果
 - Word 表格會驗證必填列、非空白儲存格及寫入前後差異；新增／變更表格超出版心時會依頁面可用寬度縮放，既有範本差異只在產製後惡化時才列為阻斷
 - 新增正文只繼承安全的本地正文樣式，不複製大型置中標題、分頁控制或展示用粗體；Word 原生渲染 QA 另檢查異常字級、長文置中、頁數暴增與內部 `K` 引用碼
@@ -39,13 +43,16 @@
 - Context Budgeter 會依各模型的 context window、文件輸出預留、結構協定與安全餘量動態計算輸入預算；只壓縮輸入，不設定使用者輸出的 `max_tokens`
 - 可分別調整回覆速度（快速／平衡／完整）與推理程度（低／中／高）；不支援原生推理參數的模型會自動相容降級
 - 全程只使用一條背景保活執行緒，每 10 分鐘只暖機目前選用的模型
-- 同一模型服務端點使用 SQLite 跨程序優先佇列；應用重啟後會自動重提任務並從最後的文件檢查點續跑
+- 同一模型服務端點使用 SQLite 跨程序優先佇列，支援互動優先、等待 aging、遺失 ticket 重建與排隊取消；背景任務採固定 worker／有界佇列，應用重啟只回收租約過期的工作，不會中斷其他仍存活的程序
+- 所有 SQLite 短連線都在交易後明確關閉，避免 Windows 檔案 handle 殘留造成索引、暫存檔或檢查點無法替換
 - 暫時性連線與伺服器錯誤會自動重試；模型不可用時可依 `LOCAL_LLM_MODELS` 切換備援模型
 - 未設定 `LOCAL_EMBEDDING_MODEL` 時使用 FTS5＋offline-hash；設定後使用共用 EmbeddingService、SQLite 永久快取、批次查詢向量化與增量索引，並顯示向量覆蓋率及錯誤備援
 - 目前資料量低於 `LOCAL_VECTOR_ANN_THRESHOLD` 時使用精確 cosine；達門檻後介面會提示升級 sqlite-vec／FAISS 等 ANN 後端，避免小型知識庫過早增加部署複雜度
 - 模型選單提供「自動（任務路由）」；完成三模型基準後，會依延遲、JSON 遵循率與品質為聊天或文件任務選擇模型，手動指定模型時絕不覆寫
 - 「模型重新排序知識候選」預設關閉；需要時可用現有聊天模型重排 FTS5 候選，不必等待 Embedding Model，但會增加模型呼叫時間
 - 下載產物獨立儲存於 `.bdbu_data/artifacts`，聊天 JSON 只保留檔案路徑、大小與 SHA-256
+- 產物只在點擊「準備下載」後才讀入，瀏覽器同時最多暫存一份並會自動過期；附件亦有整批大小與擷取文字預算，超限時會在生成前明確停止而不會靜默遺漏。限制可由 `.env.example` 中的 `BDBU_ARTIFACT_DOWNLOAD_CACHE_SECONDS`、`BDBU_MAX_TOTAL_ATTACHMENT_BYTES` 與 `BDBU_MAX_EXTRACTED_TEXT_CHARS` 調整
+- Python／PowerShell 子程序只繼承允許的系統環境變數；API Key、Token、Password 與 Secret 不會傳入 Agent 程式執行環境。完整存取中的寫檔、程式、PowerShell 與 Computer Use 都會顯示實際操作內容並逐次核准
 - 可依任務自動交付 DOCX、PDF、XLSX、PPTX、HTML、Markdown、TXT、CSV、JSON、PNG 或 ZIP
 
 > Gemma 為文字模型，PNG 功能會把產出排版為文字圖卡；照片與插畫生成需另接影像模型。
@@ -78,6 +85,18 @@ LOCAL_LLM_API_KEY=請填入自己的金鑰
 
 `LOCAL_EMBEDDING_MODEL`、`LOCAL_EMBEDDING_BASE_URL` 與 `LOCAL_EMBEDDING_API_KEY` 為選填。未設定時，一般聊天不受影響，知識庫仍可使用 FTS5 與離線向量搜尋；設定後可使用真正的語意 Embedding 檢索。請勿把 `.env` 或 API Key 傳給他人或提交到版本控制。
 
+LlamaIndex 檢索設定：
+
+```dotenv
+# off=只用現有檢索；shadow=雙跑但不改答案；hybrid=正式使用 fusion
+LOCAL_LLAMA_INDEX_MODE=off
+LOCAL_LLAMA_INDEX_NATIVE_WEIGHT=0.50
+LOCAL_LLAMA_INDEX_BM25_WEIGHT=0.50
+LOCAL_LLAMA_INDEX_RRF_K=60
+```
+
+BM25 索引會在知識庫背景前處理時預熱，僅在來源檔案的 SHA-256 改變後重建。`shadow` 紀錄寫入 `.bdbu_data/retrieval_shadow.jsonl`，不保存查詢文字、文件名或片段內容。
+
 ### 3. 啟動 Windows 版本
 
 直接雙擊 `啟動聊天介面.bat`。第一次啟動會自動建立 `.venv` 並安裝套件，因此會比後續啟動久。瀏覽器未自動開啟時，請前往：
@@ -98,7 +117,7 @@ http://localhost:8501
 - **知識庫內容產製**：先上傳知識庫文件並完成索引，再描述要產生的內容、格式與範本；此區可使用 Embedding Model。
 - **自訂 Agent**：建立可保存的多步驟任務，依授權範圍使用工作區檔案、程式執行、網路與 Computer Use。
 
-第一次做知識庫產製時，建議依序：上傳知識文件、等待索引完成、確認向量狀態、上傳輸出範本、送出產製要求，最後查看 QA 結果再下載文件。新增或變更知識文件後，需重新整理／重建索引，新的內容才會進入檢索範圍。
+第一次做知識庫產製時，建議依序：上傳知識文件、上傳並明確指定輸出範本、送出產製要求、等待背景索引與產製完成，最後查看向量狀態與 QA 結果再下載文件。新增或變更知識文件後，下一個任務會自動做增量整理；「重建語意向量索引」只用於補建或維護，不是每次新增檔案都必須按。
 
 ### 5. 停止與再次啟動
 
@@ -150,4 +169,12 @@ python -m venv .venv
 .\.venv\Scripts\python.exe tests\benchmark_models.py
 ```
 
-基準會測量三個模型的中位延遲、繁體中文指令遵循、JSON Schema 輸出成功率與基本品質；不會把 API Key 寫入結果。
+### 知識檢索基準測試
+
+下列測試使用獨立的繁體中文合成資料，不會讀取部門知識庫：
+
+```powershell
+.\.venv\Scripts\python.exe tests\benchmark_retrieval.py
+```
+
+模型基準預設對每個案例重複 3 次，分別建立聊天與文件工作負載 profile，測量中位與 P95 延遲、繁體中文指令遵循、JSON Schema 輸出成功率與品質；不會把 API Key 寫入結果。可以 `BDBU_MODEL_BENCHMARK_REPETITIONS`、`BDBU_MODEL_BENCHMARK_TIMEOUT` 與 `BDBU_MODEL_BENCHMARK_MAX_OUTPUT_TOKENS` 調整合成基準；這些上限不會套用到使用者回答。

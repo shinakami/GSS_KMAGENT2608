@@ -2,16 +2,43 @@ from src.bdbu_agent.artifact_service import (
     ArtifactRequest,
     ArtifactService,
     audit_delivery_completeness,
+    audit_document_ir_round_trip,
     audit_document_ir_completeness,
+    audit_document_ir_cell_round_trip,
+    audit_full_page_render_parity,
+    audit_pdf_conversion_lineage,
+    audit_pdf_delivery_completeness,
     audit_visual_fidelity,
     classify_qa_findings,
     delivery_content,
 )
-from src.bdbu_agent.document_ir import parse_document_ir, template_id
+from src.bdbu_agent.document_ir import (
+    DocumentBlock,
+    DocumentIR,
+    DocumentSection,
+    parse_document_ir,
+    template_id,
+    validate_document_ir,
+)
+from src.bdbu_agent.document_loader import extract_text_from_bytes
+from src.bdbu_agent.office_toolchain import (
+    convert_docx_to_pdf,
+    extract_docx_position_map,
+    extract_docx_template_schema,
+    render_preview,
+    validate_docx_package,
+)
 from docx import Document
 from io import BytesIO
+from pathlib import Path
 import pytest
 from PIL import Image
+
+
+def _solid_png(color: str, size: tuple[int, int] = (100, 140)) -> bytes:
+    stream = BytesIO()
+    Image.new("RGB", size, color).save(stream, format="PNG")
+    return stream.getvalue()
 
 
 def test_delivery_content_removes_internal_knowledge_ids_only():
@@ -41,6 +68,57 @@ def test_qa_findings_are_separated_into_blocking_recoverable_and_warning_levels(
     assert levels["status"] == "repairable"
     assert levels["counts"] == {"blocking": 0, "recoverable": 1, "warnings": 2}
     assert levels["candidate_downloadable"] is True
+
+
+def test_pdf_to_word_same_layout_constraint_blocks_formal_claim_but_preserves_valid_candidate(monkeypatch):
+    service = ArtifactService()
+    monkeypatch.setattr(
+        service,
+        "_qa",
+        lambda *_args, **_kwargs: {
+            "status": "rendered", "message": "all pages rendered", "warnings": [], "images": [],
+        },
+    )
+
+    artifact = service.create(ArtifactRequest(
+        name="converted.docx",
+        format_label="Word 文件 (.docx)",
+        content="重建後的內容",
+        capability_constraints=[{
+            "source_name": "source.pdf",
+            "source_format": "pdf",
+            "target_format": "docx",
+            "capability": "content_rebuild_only",
+            "preserve_layout_requested": True,
+        }],
+    ))
+
+    assert artifact["candidate_only"] is True
+    assert artifact["name"] == "converted_候選.docx"
+    assert artifact["mime"].endswith("wordprocessingml.document")
+    assert artifact["data"].startswith(b"PK")
+    assert artifact["qa_levels"]["status"] == "blocked"
+    assert any(item["code"] == "pdf_content_rebuild_only" for item in artifact["warnings"])
+
+
+def test_requested_filename_suffix_is_corrected_to_actual_artifact_format(monkeypatch):
+    service = ArtifactService()
+    monkeypatch.setattr(
+        service,
+        "_qa",
+        lambda *_args, **_kwargs: {
+            "status": "rendered", "message": "all pages rendered", "warnings": [], "images": [],
+        },
+    )
+
+    artifact = service.create(ArtifactRequest(
+        name="not-a-pdf.pdf",
+        format_label="Word 文件 (.docx)",
+        content="這是 Word 內容",
+    ))
+
+    assert artifact["name"].endswith(".docx")
+    assert artifact["data"].startswith(b"PK")
 
 
 def test_unresolved_render_markers_block_formal_document_delivery():
@@ -95,6 +173,27 @@ def test_document_ir_completeness_detects_content_written_to_wrong_section():
     assert audit["status"] == "needs_repair"
 
 
+def test_document_ir_completeness_accepts_verified_position_when_generic_loader_omits_unit():
+    document = parse_document_ir(
+        "[[SECTION:verified]]\n僅能由 OOXML 定位讀回的完整內容",
+        expected_sections=["verified"],
+    )
+
+    audit = audit_document_ir_completeness(
+        document,
+        "",
+        position_map={
+            "sections": {"verified": "僅能由 OOXML 定位讀回的完整內容"},
+            "tables": {},
+        },
+    )
+
+    assert audit["status"] == "pass"
+    assert audit["missing_units"] == 0
+    assert audit["generic_extraction_missing_units"] == 1
+    assert audit["position_matched_units"] == 1
+
+
 def test_visual_fidelity_detects_page_chrome_changes():
     reference = Image.new("RGB", (200, 300), "white")
     output = Image.new("RGB", (200, 300), "white")
@@ -113,6 +212,119 @@ def test_visual_fidelity_detects_page_chrome_changes():
     assert audit["status"] == "warning"
     assert audit["page_count_match"] is True
     assert audit["max_chrome_change_ratio"] > 0.03
+
+
+def test_pdf_conversion_lineage_requires_full_page_pixel_parity():
+    document = parse_document_ir(
+        "[[SECTION:verified]]\n窄欄內必須完整保留的 BDBU11-01-01",
+        expected_sections=["verified"],
+    )
+    source_audit = {
+        "package_validation": {"status": "valid"},
+        "document_ir_validation": {"status": "pass"},
+        "delivery_completeness": {"status": "pass"},
+        "round_trip": {"status": "pass"},
+        "cell_round_trip": {"status": "not_applicable"},
+    }
+    source_preview = {"status": "rendered", "images": [_solid_png("white")]}
+    matching_preview = {"status": "rendered", "images": [_solid_png("white")]}
+    changed_preview = {"status": "rendered", "images": [_solid_png("black")]}
+    conversion = {
+        "engine": "microsoft_word",
+        "attempts": [{"engine": "microsoft_word", "returncode": 0}],
+    }
+
+    passed = audit_pdf_conversion_lineage(
+        source_docx=b"verified-docx",
+        pdf_data=b"%PDF-1.7\nverified",
+        source_audit=source_audit,
+        docx_preview=source_preview,
+        pdf_preview=matching_preview,
+        conversion=conversion,
+    )
+    failed = audit_pdf_conversion_lineage(
+        source_docx=b"verified-docx",
+        pdf_data=b"%PDF-1.7\nchanged",
+        source_audit=source_audit,
+        docx_preview=source_preview,
+        pdf_preview=changed_preview,
+        conversion=conversion,
+    )
+
+    resolved = audit_pdf_delivery_completeness(document, "", passed)
+    rejected = audit_pdf_delivery_completeness(document, "", failed)
+    assert passed["status"] == "pass"
+    assert passed["full_page_parity"]["status"] == "pass"
+    assert resolved["status"] == "pass_by_rendered_lineage"
+    assert resolved["missing_units"] == 0
+    assert resolved["extractor_diagnostic"]["missing_units"] == 1
+    assert failed["status"] == "failed"
+    assert failed["failed_checks"] == ["full_page_pixel_parity"]
+    assert rejected["status"] == "needs_repair"
+
+
+@pytest.mark.parametrize(
+    ("pdf_matches", "expected_suffix", "expected_status"),
+    [(True, ".pdf", "pass_by_rendered_lineage"), (False, "_候選.docx", "needs_repair")],
+)
+def test_template_pdf_lineage_downgrades_only_verified_extractor_gaps(
+    monkeypatch, pdf_matches, expected_suffix, expected_status,
+):
+    template = Document()
+    template.add_heading("驗證章節", level=1)
+    template.add_paragraph("原始內容")
+    stream = BytesIO()
+    template.save(stream)
+    data = stream.getvalue()
+    identity = template_id(data)
+    document = parse_document_ir(
+        "[[SECTION:驗證章節]]\n窄欄換行後仍存在的 BDBU11-01-01",
+        expected_sections=[{"section_id": "驗證章節", "title": "驗證章節"}],
+        template_identity=identity,
+    )
+    white = _solid_png("white")
+    black = _solid_png("black")
+
+    def fake_preview(_data, name):
+        image = (white if pdf_matches else black) if str(name).endswith(".pdf") else white
+        return {
+            "status": "rendered", "message": "rendered", "images": [image],
+            "warnings": [], "engine": "microsoft_word",
+        }
+
+    monkeypatch.setattr("src.bdbu_agent.artifact_service.render_preview", fake_preview)
+    monkeypatch.setattr("src.bdbu_agent.artifact_service.extract_text_from_bytes", lambda *_args: "")
+    service = ArtifactService(
+        docx_templates=[{"name": "verified.docx", "data": data, "template_id": identity}],
+        pdf_converter=lambda *_args: (
+            b"%PDF-1.7\nverified",
+            {
+                "engine": "microsoft_word",
+                "attempts": [{"engine": "microsoft_word", "returncode": 0}],
+            },
+        ),
+    )
+
+    artifact = service.create(ArtifactRequest(
+        name="verified.pdf",
+        format_label="PDF 文件 (.pdf)",
+        content="",
+        template_id=identity,
+        document_ir=document,
+    ))
+    audit = artifact["template_audit"]
+
+    assert artifact["name"].endswith(expected_suffix)
+    assert audit["pdf_delivery_completeness"]["status"] == expected_status
+    if pdf_matches:
+        assert artifact["mime"] == "application/pdf"
+        assert audit["qa_levels"]["status"] in {"warning", "repairable"}
+        assert not audit["qa_levels"]["blocking"]
+        assert any(item["code"] == "pdf_text_extraction_order_diagnostic" for item in audit["warnings"])
+    else:
+        assert artifact["mime"].endswith("wordprocessingml.document")
+        assert audit["qa_levels"]["status"] == "blocked"
+        assert any(item["code"] == "pdf_content_needs_repair" for item in audit["warnings"])
 
 
 def test_delivery_completeness_reports_missing_model_content():
@@ -227,6 +439,158 @@ def test_template_pipeline_blocks_docx_when_required_table_is_missing(monkeypatc
     assert audit["qa_levels"]["candidate_downloadable"] is False
 
 
+def test_real_cp4111f03_full_contract_round_trip_when_fixture_is_available():
+    path = Path.home() / "Downloads" / "CP4111F03-系統需求分析規格書v5.1.docx"
+    if not path.is_file():
+        pytest.skip("real CP4111F03 template fixture is not available")
+    data = path.read_bytes()
+    schema = extract_docx_template_schema(data)
+    identity = template_id(data)
+    tables_by_section: dict[str, list[dict]] = {}
+    for contract in schema["tables"]:
+        if contract.get("required"):
+            tables_by_section.setdefault(contract["section_id"], []).append(contract)
+
+    sections: list[DocumentSection] = []
+    for section_index, contract in enumerate(schema["sections"], 1):
+        section_id = contract["section_id"]
+        blocks = [DocumentBlock(
+            type="paragraph",
+            text=f"完整契約章節 {section_index}：{contract['title']} 的唯一驗證內容。",
+        )]
+        for table_index, table in enumerate(tables_by_section.get(section_id, []), 1):
+            headers = [field["field_id"] for field in table["fields"]]
+            blocks.append(DocumentBlock(
+                type="table",
+                table_id=table["table_id"],
+                headers=headers,
+                metadata={"contracted": True},
+                rows=[[
+                    f"S{section_index}-T{table_index}-F{field_index}-{header}"
+                    for field_index, header in enumerate(headers, 1)
+                ]],
+            ))
+        sections.append(DocumentSection(
+            section_id=section_id,
+            title=contract["title"],
+            blocks=blocks,
+        ))
+    document = DocumentIR(sections=sections, template_id=identity)
+    service = ArtifactService(docx_templates=[{
+        "name": path.name, "data": data, "template_id": identity,
+    }])
+
+    artifact = service.create(ArtifactRequest(
+        name="CP4111F03_full_contract.docx",
+        format_label="Word 文件 (.docx)",
+        content="",
+        template_id=identity,
+        document_ir=document,
+    ))
+    audit = artifact["template_audit"]
+
+    assert len(schema["sections"]) == 18
+    assert sum(bool(item.get("required")) for item in schema["tables"]) == 7
+    assert audit["document_ir_validation"]["status"] == "pass"
+    assert audit["package_validation"]["status"] == "valid"
+    assert audit["qa"]["status"] == "rendered"
+    assert audit["qa"]["pages"] == 16
+    assert audit["delivery_completeness"]["status"] == "pass"
+    assert audit["delivery_completeness"]["missing_units"] == 0
+    assert audit["round_trip"]["status"] == "pass"
+    assert audit["cell_round_trip"]["status"] == "pass"
+    assert audit["cell_round_trip"]["missing_cells"] == 0
+
+
+def test_verified_cp4111f03_pdf_uses_rendered_lineage_when_text_order_is_non_contiguous():
+    template_path = Path.home() / "Downloads" / "CP4111F03-系統需求分析規格書v5.1.docx"
+    verified_path = Path(".bdbu_data/audit/CP4111F03_BDBU_roundtrip_verified.docx")
+    if not template_path.is_file() or not verified_path.is_file():
+        pytest.skip("verified CP4111F03 DOCX lineage fixtures are not available")
+    template_data = template_path.read_bytes()
+    verified_data = verified_path.read_bytes()
+    schema = extract_docx_template_schema(template_data)
+    identity = template_id(template_data)
+    required_by_section: dict[str, list[dict]] = {}
+    for contract in schema["tables"]:
+        if contract.get("required"):
+            required_by_section.setdefault(contract["section_id"], []).append(contract)
+
+    sections: list[DocumentSection] = []
+    for section_index, contract in enumerate(schema["sections"], 1):
+        blocks = [DocumentBlock(
+            type="paragraph",
+            text=f"BDBU完整寫入驗證內容{section_index:02d}",
+        )]
+        for table in required_by_section.get(contract["section_id"], []):
+            headers = [field["field_id"] for field in table["fields"]]
+            blocks.append(DocumentBlock(
+                type="table",
+                table_id=table["table_id"],
+                headers=headers,
+                metadata={"contracted": True},
+                rows=[[
+                    f"BDBU{section_index:02d}-01-{field_index:02d}"
+                    for field_index in range(1, len(headers) + 1)
+                ]],
+            ))
+        sections.append(DocumentSection(
+            section_id=contract["section_id"], title=contract["title"], blocks=blocks,
+        ))
+    document = DocumentIR(sections=sections, template_id=identity)
+    positions = extract_docx_position_map(verified_data, template_schema=schema)
+    source_audit = {
+        "package_validation": validate_docx_package(verified_data),
+        "document_ir_validation": validate_document_ir(
+            document,
+            expected_section_ids=[item["section_id"] for item in schema["sections"]],
+            required_table_ids=[item["table_id"] for item in schema["tables"] if item.get("required")],
+            expected_sections=schema["sections"],
+            allowed_tables=schema["tables"],
+        ),
+        "delivery_completeness": audit_document_ir_completeness(
+            document,
+            extract_text_from_bytes(verified_path.name, verified_data),
+            position_map=positions,
+        ),
+        "round_trip": audit_document_ir_round_trip(document, positions),
+        "cell_round_trip": audit_document_ir_cell_round_trip(document, positions),
+    }
+    docx_preview = render_preview(verified_data, verified_path.name)
+    pdf_data, conversion = convert_docx_to_pdf(verified_data, verified_path.name)
+    pdf_preview = render_preview(pdf_data, "CP4111F03_BDBU_roundtrip_verified.pdf")
+    lineage = audit_pdf_conversion_lineage(
+        source_docx=verified_data,
+        pdf_data=pdf_data,
+        source_audit=source_audit,
+        docx_preview=docx_preview,
+        pdf_preview=pdf_preview,
+        conversion=conversion,
+    )
+    extracted = extract_text_from_bytes("CP4111F03_BDBU_roundtrip_verified.pdf", pdf_data)
+    raw_pdf_audit = audit_document_ir_completeness(document, extracted)
+    resolved = audit_pdf_delivery_completeness(document, extracted, lineage)
+
+    assert source_audit["delivery_completeness"]["required_units"] == 50
+    assert source_audit["delivery_completeness"]["status"] == "pass"
+    assert source_audit["round_trip"]["status"] == "pass"
+    assert source_audit["cell_round_trip"]["status"] == "pass"
+    assert source_audit["cell_round_trip"]["expected_cells"] == 32
+    assert docx_preview["status"] == "rendered"
+    assert pdf_preview["status"] == "rendered"
+    assert len(docx_preview["images"]) == len(pdf_preview["images"]) == 16
+    assert raw_pdf_audit["required_units"] == 50
+    assert raw_pdf_audit["matched_units"] < 50
+    assert lineage["status"] == "pass"
+    assert lineage["conversion_engine"] in {"microsoft_word", "libreoffice"}
+    assert lineage["full_page_parity"]["status"] == "pass"
+    assert lineage["full_page_parity"]["max_page_change_ratio"] <= 0.002
+    assert resolved["status"] == "pass_by_rendered_lineage"
+    assert resolved["matched_units"] == 50
+    assert resolved["missing_units"] == 0
+    assert resolved["extractor_diagnostic"]["missing_units"] > 0
+
+
 def test_multiple_templates_without_permanent_id_fall_back_to_standard_document(monkeypatch):
     templates = []
     for name in ("a.docx", "b.docx"):
@@ -247,8 +611,9 @@ def test_multiple_templates_without_permanent_id_fall_back_to_standard_document(
     ))
 
     assert artifact["data"]
-    assert artifact["name"].endswith(".docx")
-    assert artifact["warnings"][0]["code"] == "template_pipeline_degraded"
+    assert artifact["name"].endswith("_候選內容.txt")
+    assert artifact["quality_gate"]["status"] == "failed"
+    assert artifact["warnings"][0]["code"] == "template_pipeline_failed_closed"
 
 
 def test_strict_layout_never_silently_falls_back_to_generic_docx():
@@ -329,5 +694,54 @@ def test_generic_structured_output_preserves_candidate_on_recoverable_content_mi
 
     assert artifact["data"]
     assert artifact["delivery_completeness"]["status"] == "needs_repair"
-    assert artifact["quality_gate"]["status"] == "warning"
+    assert artifact["quality_gate"]["status"] == "failed"
     assert artifact["quality_gate"]["candidate_preserved"] is True
+    assert artifact["candidate_only"] is True
+    assert artifact["name"].endswith("_候選內容.txt")
+
+
+def test_cell_round_trip_rejects_values_written_into_the_wrong_columns():
+    document = parse_document_ir(
+        "[[SECTION:data]]\n[[TABLE:people]]\n"
+        "|name|description|\n|---|---|\n|Alice|Owner|\n[[END_TABLE]]",
+        expected_sections=[{"section_id": "data", "title": "Data"}],
+        allowed_tables=[{
+            "table_id": "people", "section_id": "data", "layout": "records",
+            "fields": [
+                {"field_id": "name", "title": "name", "column": 0},
+                {"field_id": "description", "title": "description", "column": 1},
+            ],
+        }],
+    )
+    audit = audit_document_ir_cell_round_trip(document, {
+        "table_cells": {
+            "people": [
+                {"record_index": 0, "column": 0, "field_id": "name", "text": "Owner"},
+                {"record_index": 0, "column": 1, "field_id": "description", "text": "Alice"},
+            ]
+        }
+    })
+
+    assert audit["status"] == "needs_repair"
+    assert audit["missing_cells"] == 2
+
+
+def test_generic_formal_docx_with_placeholder_is_only_a_blocked_candidate(monkeypatch):
+    service = ArtifactService()
+    monkeypatch.setattr(service, "_qa", lambda _data, _name: {
+        "status": "rendered", "message": "test", "pages": 1, "warnings": [],
+    })
+
+    artifact = service.create(ArtifactRequest(
+        name="formal.docx",
+        format_label="Word 文件 (.docx)",
+        content="# 規格\n【待補：必要內容】",
+    ))
+
+    assert any(
+        item["code"] == "unresolved_document_placeholders"
+        for item in artifact["warnings"]
+    )
+    assert artifact["quality_gate"]["status"] == "failed"
+    assert artifact["candidate_only"] is True
+    assert artifact["name"] == "formal_候選.docx"

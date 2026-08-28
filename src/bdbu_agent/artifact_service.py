@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Callable
+import hashlib
 import re
 
 from openpyxl import load_workbook
 from PIL import Image, ImageChops
 from pptx import Presentation
 
-from .artifact_builder import build_artifact
+from .artifact_builder import FORMAT_INFO, build_artifact
 from .chat_jobs import ChatJobCancelled, emit_progress
 from .document_loader import extract_text_from_bytes
 from .document_ir import (
@@ -37,6 +38,7 @@ from .office_toolchain import (
     extract_docx_template_schema,
     insert_document_assets,
     render_preview,
+    semantic_field_id,
     preflight_docx_template,
     validate_docx_package,
 )
@@ -47,6 +49,17 @@ _KNOWLEDGE_CITATION_RE = re.compile(
     r"\s*\[K[0-9A-F]{12}(?:\s*[,，;；]\s*K[0-9A-F]{12})*\]",
     re.IGNORECASE,
 )
+_UNRESOLVED_PLACEHOLDER_RE = re.compile(
+    r"(?:【\s*(?:待補|待填|請填寫)[^】]*】|"
+    r"\{\{[^{}]{1,120}\}\}|"
+    r"\[\[(?:PLACEHOLDER|TODO|TBD)(?::[^\]]*)?\]\]|"
+    r"\b(?:TODO|TBD)\b)",
+    re.IGNORECASE,
+)
+
+
+def unresolved_document_placeholders(content: str) -> list[str]:
+    return list(dict.fromkeys(match.group(0)[:160] for match in _UNRESOLVED_PLACEHOLDER_RE.finditer(str(content))))
 
 
 def _image_difference_ratio(left: Image.Image, right: Image.Image) -> float:
@@ -56,6 +69,32 @@ def _image_difference_ratio(left: Image.Image, right: Image.Image) -> float:
     histogram = difference.histogram()
     changed = sum(histogram[12:])
     return changed / max(1, left.width * left.height)
+
+
+def _page_ink_metrics(image: Image.Image) -> dict:
+    """Measure rendered body/edge ink without comparing authored body text."""
+    gray = image.convert("L")
+    width, height = gray.size
+
+    def ink_ratio(box: tuple[int, int, int, int]) -> float:
+        region = gray.crop(box)
+        histogram = region.histogram()
+        return sum(histogram[:235]) / max(1, region.width * region.height)
+
+    body = (
+        max(0, int(width * 0.04)), max(0, int(height * 0.10)),
+        max(1, int(width * 0.96)), max(1, int(height * 0.90)),
+    )
+    edge_regions = (
+        (0, 0, width, max(1, int(height * 0.02))),
+        (0, max(0, int(height * 0.98)), width, height),
+        (0, 0, max(1, int(width * 0.02)), height),
+        (max(0, int(width * 0.98)), 0, width, height),
+    )
+    return {
+        "body_ink_ratio": round(ink_ratio(body), 5),
+        "edge_ink_ratio": round(sum(ink_ratio(box) for box in edge_regions) / len(edge_regions), 5),
+    }
 
 
 def audit_visual_fidelity(reference_preview: dict, output_preview: dict) -> dict:
@@ -74,11 +113,16 @@ def audit_visual_fidelity(reference_preview: dict, output_preview: dict) -> dict
         for index, (reference_bytes, output_bytes) in enumerate(zip(reference_images, output_images), 1):
             reference = Image.open(BytesIO(reference_bytes)).convert("RGB")
             output = Image.open(BytesIO(output_bytes)).convert("RGB")
+            reference_metrics = _page_ink_metrics(reference)
+            output_metrics = _page_ink_metrics(output)
             if reference.size != output.size:
                 page_results.append({
                     "page": index,
                     "same_geometry": False,
                     "chrome_change_ratio": 1.0,
+                    "reference_metrics": reference_metrics,
+                    "output_metrics": output_metrics,
+                    "body_anomalies": ["page_geometry_changed"],
                 })
                 continue
             width, height = reference.size
@@ -91,15 +135,35 @@ def audit_visual_fidelity(reference_preview: dict, output_preview: dict) -> dict
             ratios = [
                 _image_difference_ratio(reference.crop(box), output.crop(box)) for box in regions
             ]
+            body_anomalies = []
+            if output_metrics["body_ink_ratio"] > 0.48:
+                body_anomalies.append("body_ink_density_extreme")
+            if output_metrics["edge_ink_ratio"] > max(
+                0.12, reference_metrics["edge_ink_ratio"] + 0.08
+            ):
+                body_anomalies.append("content_touches_page_edge")
+            if (
+                output_metrics["body_ink_ratio"] < 0.0005
+                and reference_metrics["body_ink_ratio"] >= 0.01
+            ):
+                body_anomalies.append("rendered_body_unexpectedly_blank")
             page_results.append({
                 "page": index,
                 "same_geometry": True,
                 "chrome_change_ratio": round(sum(ratios) / len(ratios), 5),
+                "reference_metrics": reference_metrics,
+                "output_metrics": output_metrics,
+                "body_anomalies": body_anomalies,
             })
         page_count_match = len(reference_images) == len(output_images)
         geometry_match = all(item["same_geometry"] for item in page_results)
         max_chrome_change = max((item["chrome_change_ratio"] for item in page_results), default=0.0)
-        status = "pass" if page_count_match and geometry_match and max_chrome_change <= 0.03 else "warning"
+        anomaly_pages = [item["page"] for item in page_results if item.get("body_anomalies")]
+        status = (
+            "pass"
+            if page_count_match and geometry_match and max_chrome_change <= 0.03 and not anomaly_pages
+            else "warning"
+        )
         return {
             "status": status,
             "reference_pages": len(reference_images),
@@ -107,6 +171,7 @@ def audit_visual_fidelity(reference_preview: dict, output_preview: dict) -> dict
             "page_count_match": page_count_match,
             "geometry_match": geometry_match,
             "max_chrome_change_ratio": round(max_chrome_change, 5),
+            "body_anomaly_pages": anomaly_pages,
             "pages": page_results,
             "message": (
                 "頁面幾何與固定頁面區域維持穩定"
@@ -121,6 +186,165 @@ def audit_visual_fidelity(reference_preview: dict, output_preview: dict) -> dict
             "output_pages": len(output_images),
             "message": f"視覺差異分析未完成：{exc}",
         }
+
+
+def audit_full_page_render_parity(
+    docx_preview: dict,
+    pdf_preview: dict,
+    *,
+    max_page_change_ratio: float = 0.002,
+    max_mean_change_ratio: float = 0.0005,
+) -> dict:
+    """Compare every rendered pixel of the populated DOCX and converted PDF."""
+    docx_images = list(docx_preview.get("images") or [])
+    pdf_images = list(pdf_preview.get("images") or [])
+    page_count_match = bool(docx_images) and len(docx_images) == len(pdf_images)
+    page_results: list[dict] = []
+    try:
+        for index in range(max(len(docx_images), len(pdf_images))):
+            if index >= len(docx_images) or index >= len(pdf_images):
+                page_results.append({
+                    "page": index + 1, "same_geometry": False,
+                    "change_ratio": 1.0, "reason": "page_missing_from_one_side",
+                })
+                continue
+            source = Image.open(BytesIO(docx_images[index])).convert("RGB")
+            converted = Image.open(BytesIO(pdf_images[index])).convert("RGB")
+            same_geometry = source.size == converted.size
+            page_results.append({
+                "page": index + 1,
+                "same_geometry": same_geometry,
+                "docx_size": list(source.size),
+                "pdf_size": list(converted.size),
+                "change_ratio": round(
+                    _image_difference_ratio(source, converted) if same_geometry else 1.0,
+                    7,
+                ),
+            })
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "page_count_match": page_count_match,
+            "docx_pages": len(docx_images),
+            "pdf_pages": len(pdf_images),
+            "message": f"全頁像素比對失敗：{exc}",
+            "pages": page_results,
+        }
+    ratios = [float(item["change_ratio"]) for item in page_results]
+    geometry_match = bool(page_results) and all(item["same_geometry"] for item in page_results)
+    maximum = max(ratios, default=1.0)
+    mean = sum(ratios) / max(1, len(ratios))
+    passed = (
+        docx_preview.get("status") == "rendered"
+        and pdf_preview.get("status") == "rendered"
+        and page_count_match
+        and geometry_match
+        and maximum <= max_page_change_ratio
+        and mean <= max_mean_change_ratio
+    )
+    return {
+        "status": "pass" if passed else "failed",
+        "docx_render_status": docx_preview.get("status"),
+        "pdf_render_status": pdf_preview.get("status"),
+        "docx_pages": len(docx_images),
+        "pdf_pages": len(pdf_images),
+        "page_count_match": page_count_match,
+        "geometry_match": geometry_match,
+        "max_page_change_ratio": round(maximum, 7),
+        "mean_page_change_ratio": round(mean, 7),
+        "max_page_change_tolerance": max_page_change_ratio,
+        "mean_page_change_tolerance": max_mean_change_ratio,
+        "pages": page_results,
+        "message": (
+            "DOCX 與 PDF 的全部頁面像素在嚴格容差內一致"
+            if passed else "DOCX 與 PDF 的頁數、尺寸或全頁像素差異超出嚴格容差"
+        ),
+    }
+
+
+def audit_pdf_conversion_lineage(
+    *,
+    source_docx: bytes,
+    pdf_data: bytes,
+    source_audit: dict,
+    docx_preview: dict,
+    pdf_preview: dict,
+    conversion: dict,
+) -> dict:
+    """Build an auditable, fail-closed DOCX-to-PDF verification chain."""
+    engine = str(conversion.get("engine") or "")
+    accepted_engine = engine in {"microsoft_word", "libreoffice"}
+    successful_attempt = any(
+        str(item.get("engine") or "") == engine and item.get("returncode") == 0
+        for item in conversion.get("attempts", []) if isinstance(item, dict)
+    )
+    parity = audit_full_page_render_parity(docx_preview, pdf_preview)
+    checks = {
+        "source_docx_package": str(
+            (source_audit.get("package_validation") or {}).get("status") or ""
+        ) in {"valid", "validated", "pass"},
+        "source_document_ir": (source_audit.get("document_ir_validation") or {}).get("status") == "pass",
+        "source_content": (source_audit.get("delivery_completeness") or {}).get("status") == "pass",
+        "source_round_trip": (source_audit.get("round_trip") or {}).get("status") == "pass",
+        "source_cell_round_trip": (source_audit.get("cell_round_trip") or {}).get("status")
+        in {"pass", "not_applicable"},
+        "source_docx_render": docx_preview.get("status") == "rendered",
+        "office_converter": accepted_engine and successful_attempt,
+        "pdf_signature": bytes(pdf_data).startswith(b"%PDF-"),
+        "pdf_render": pdf_preview.get("status") == "rendered",
+        "full_page_pixel_parity": parity.get("status") == "pass",
+    }
+    passed = all(checks.values())
+    return {
+        "status": "pass" if passed else "failed",
+        "verification_basis": "verified_docx_to_rendered_pdf",
+        "source_docx_sha256": hashlib.sha256(source_docx).hexdigest(),
+        "pdf_sha256": hashlib.sha256(pdf_data).hexdigest(),
+        "conversion_engine": engine,
+        "conversion_attempts": list(conversion.get("attempts") or []),
+        "checks": checks,
+        "failed_checks": [name for name, value in checks.items() if not value],
+        "candidate_docx_preview": {
+            "status": docx_preview.get("status"),
+            "pages": len(docx_preview.get("images") or []),
+            "engine": docx_preview.get("engine"),
+        },
+        "pdf_preview": {
+            "status": pdf_preview.get("status"),
+            "pages": len(pdf_preview.get("images") or []),
+        },
+        "full_page_parity": parity,
+    }
+
+
+def audit_pdf_delivery_completeness(
+    document: DocumentIR,
+    extracted_output: str,
+    conversion_lineage: dict,
+) -> dict:
+    """Resolve PDF completeness without guessing from rearranged text runs."""
+    extracted = audit_document_ir_completeness(document, extracted_output)
+    if extracted["status"] == "pass":
+        return {**extracted, "verification_basis": "pdf_text_extraction"}
+    if conversion_lineage.get("status") != "pass":
+        return {
+            **extracted,
+            "verification_basis": "pdf_text_extraction",
+            "conversion_lineage_status": conversion_lineage.get("status", "failed"),
+        }
+    diagnostic = dict(extracted)
+    return {
+        **extracted,
+        "status": "pass_by_rendered_lineage",
+        "severity": "diagnostic",
+        "verification_basis": "verified_docx_to_rendered_pdf",
+        "matched_units": extracted["required_units"],
+        "missing_units": 0,
+        "coverage_ratio": 1.0,
+        "missing_preview": [],
+        "extractor_diagnostic": diagnostic,
+        "conversion_lineage_status": "pass",
+    }
 
 
 def delivery_content(content: str) -> str:
@@ -193,7 +417,7 @@ def audit_document_ir_completeness(
 ) -> dict:
     required = document_ir_units(document)
     output = canonical_document_text(extracted_output)
-    missing = [unit for unit in required if unit["canonical"] not in output]
+    extraction_missing = [unit for unit in required if unit["canonical"] not in output]
     section_outputs = {
         str(key): canonical_document_text(value)
         for key, value in ((position_map or {}).get("sections") or {}).items()
@@ -204,6 +428,7 @@ def audit_document_ir_completeness(
     }
     misplaced = []
     position_checked = []
+    position_matched_keys: set[tuple[str, str, str]] = set()
     if position_map:
         for unit in required:
             target = (
@@ -212,8 +437,22 @@ def audit_document_ir_completeness(
                 else section_outputs.get(unit.get("section_id", ""), "")
             )
             position_checked.append(unit)
-            if unit["canonical"] not in target:
+            if unit["canonical"] in target:
+                position_matched_keys.add((
+                    unit["canonical"], unit.get("section_id", ""), unit.get("table_id", "")
+                ))
+            else:
                 misplaced.append(unit)
+    # Locator-based OOXML round-trip is authoritative for units that were read
+    # back from their exact section/table. Generic extraction remains a useful
+    # independent diagnostic, but a loader omission must not reject a document
+    # whose immutable positions have already been verified.
+    missing = [
+        unit for unit in extraction_missing
+        if (
+            unit["canonical"], unit.get("section_id", ""), unit.get("table_id", "")
+        ) not in position_matched_keys
+    ]
     failed = bool(missing or misplaced)
     return {
         "status": "pass" if not failed else "needs_repair",
@@ -223,6 +462,8 @@ def audit_document_ir_completeness(
         "missing_units": len(missing),
         "coverage_ratio": round((len(required) - len(missing)) / max(1, len(required)), 4),
         "missing_preview": [item["text"] for item in missing[:12]],
+        "generic_extraction_missing_units": len(extraction_missing),
+        "generic_extraction_missing_preview": [item["text"] for item in extraction_missing[:12]],
         "position_checked_units": len(position_checked),
         "position_matched_units": len(position_checked) - len(misplaced),
         "misplaced_units": len(misplaced),
@@ -289,6 +530,52 @@ def audit_document_ir_round_trip(document: DocumentIR, position_map: dict | None
     }
 
 
+def audit_document_ir_cell_round_trip(document: DocumentIR, position_map: dict | None) -> dict:
+    """Verify every generated table value at its contracted row and field."""
+    available = (position_map or {}).get("table_cells") or {}
+    expected: list[dict] = []
+    missing: list[dict] = []
+    for section in document.sections:
+        for block in section.blocks:
+            if block.type != "table" or not block.table_id:
+                continue
+            cells = list(available.get(block.table_id, []))
+            for row_index, row in enumerate(block.rows):
+                for column, value in enumerate(row):
+                    canonical = canonical_document_text(value)
+                    if not canonical:
+                        continue
+                    header = block.headers[column] if column < len(block.headers) else f"column_{column + 1}"
+                    field_id = semantic_field_id(header, column)
+                    unit = {
+                        "table_id": block.table_id,
+                        "row": row_index,
+                        "column": column,
+                        "field_id": field_id,
+                        "text": str(value)[:160],
+                    }
+                    expected.append(unit)
+                    candidates = [
+                        item for item in cells
+                        if int(item.get("record_index", -1)) == row_index
+                        and semantic_field_id(str(item.get("field_id") or ""), column) == field_id
+                    ]
+                    if not any(canonical_document_text(item.get("text", "")) == canonical for item in candidates):
+                        missing.append(unit)
+    if not expected:
+        status = "not_applicable"
+    else:
+        status = "pass" if not missing else "needs_repair"
+    return {
+        "status": status,
+        "severity": "none" if not missing else "recoverable",
+        "expected_cells": len(expected),
+        "matched_cells": len(expected) - len(missing),
+        "missing_cells": len(missing),
+        "missing_preview": missing[:24],
+    }
+
+
 def classify_qa_findings(audit: dict) -> dict:
     """Separate fatal corruption from repairable defects and review warnings."""
     blocking: list[dict] = []
@@ -352,6 +639,7 @@ class ArtifactRequest:
     template_index: int = 0
     template_id: str = ""
     document_ir: DocumentIR | None = None
+    capability_constraints: list[dict] = field(default_factory=list)
 
 
 class ArtifactService:
@@ -382,6 +670,27 @@ class ArtifactService:
     def _check_cancelled(self) -> None:
         if self.cancelled():
             raise ChatJobCancelled()
+
+    @staticmethod
+    def _capability_warnings(request: ArtifactRequest) -> list[dict]:
+        findings: list[dict] = []
+        target = FORMAT_INFO.get(request.format_label, (Path(request.name).suffix.lstrip("."), ""))[0]
+        for constraint in request.capability_constraints:
+            if constraint.get("capability") != "content_rebuild_only":
+                continue
+            source = str(constraint.get("source_name") or "PDF 來源")
+            preserve_layout = bool(constraint.get("preserve_layout_requested"))
+            findings.append({
+                "code": "pdf_content_rebuild_only",
+                "severity": "blocking" if preserve_layout else "recoverable",
+                "message": (
+                    f"{source} 轉為 {target.upper()} 只能重建內容，無法證明原 PDF 的排版、"
+                    "字型、浮動物件與分頁完全相同"
+                ),
+                "details": dict(constraint),
+                "candidate_preserved": True,
+            })
+        return findings
 
     def _select_template(self, request: ArtifactRequest) -> dict:
         if request.template_id:
@@ -502,6 +811,10 @@ class ArtifactService:
         template_preflight = template.get("preflight") or preflight_docx_template(
             template["data"], template["name"]
         )
+        compiled_data = template_preflight.pop("compiled_data", None)
+        if isinstance(compiled_data, bytes):
+            template["data"] = compiled_data
+            template["template_id"] = calculate_template_id(compiled_data)
         if not template_preflight.get("compatible"):
             raise ValueError(
                 "Word 範本預檢失敗：" + "；".join(template_preflight.get("hard_errors") or [])
@@ -527,6 +840,8 @@ class ArtifactService:
             required_table_ids=[
                 item["table_id"] for item in base_schema.get("tables", []) if item.get("required")
             ],
+            expected_sections=base_schema.get("sections", []),
+            allowed_tables=base_schema.get("tables", []),
         )
         writer_text = document_ir_to_writer_text(
             document, [item["table_id"] for item in base_schema.get("tables", [])]
@@ -556,7 +871,18 @@ class ArtifactService:
             "warnings": list(document.warnings),
         }
         audit["document_assets"] = asset_audit
+        if request.capability_constraints:
+            audit["capability_constraints"] = list(request.capability_constraints)
+            audit.setdefault("warnings", []).extend(self._capability_warnings(request))
         audit["navigation"] = audit_document_navigation(docx_data)
+        unresolved_placeholders = unresolved_document_placeholders(writer_text)
+        if unresolved_placeholders:
+            audit.setdefault("warnings", []).append({
+                "code": "unresolved_document_placeholders",
+                "severity": "blocking",
+                "message": "DocumentIR 仍包含未填寫的占位內容",
+                "details": unresolved_placeholders[:24],
+            })
         if ir_validation.get("status") == "failed":
             audit.setdefault("warnings", []).append({
                 "code": "document_ir_contract_incomplete",
@@ -595,6 +921,24 @@ class ArtifactService:
                 details.append("空白必填表格：" + "、".join(table_audit["blank_requested_tables"]))
             if table_audit.get("unchanged_requested_tables"):
                 details.append("表格寫入前後無差異：" + "、".join(table_audit["unchanged_requested_tables"]))
+            if table_audit.get("missing_required_fields"):
+                details.append(
+                    "必填欄位空白：" + "、".join(
+                        f"{item.get('table_id', '')}[{item.get('row', '')}].{item.get('field', '')}"
+                        for item in table_audit["missing_required_fields"][:12]
+                    )
+                )
+            if table_audit.get("min_rows_failures"):
+                details.append(
+                    "資料列不足：" + "、".join(
+                        f"{item.get('table_id', '')}({item.get('actual', 0)}/{item.get('required', 0)})"
+                        for item in table_audit["min_rows_failures"][:12]
+                    )
+                )
+            if table_audit.get("row_width_mismatches"):
+                details.append("資料列欄數錯誤")
+            if table_audit.get("duplicate_headers"):
+                details.append("輸入表格包含重複欄名")
             audit.setdefault("warnings", []).append({
                 "code": "template_targets_need_repair",
                 "severity": "blocking",
@@ -623,7 +967,10 @@ class ArtifactService:
                     "candidate_preserved": True,
                 })
 
-        reference = render_preview(template["data"], template["name"])
+        reference = template.get("reference_preview")
+        if not isinstance(reference, dict):
+            reference = render_preview(template["data"], template["name"])
+            template["reference_preview"] = reference
         candidate_preview = render_preview(docx_data, template["name"])
         audit["qa"] = self._qa(docx_data, template["name"], preview=candidate_preview)
         audit["visual_fidelity"] = audit_visual_fidelity(reference, candidate_preview)
@@ -632,6 +979,13 @@ class ArtifactService:
             docx_data, reference_data=template["data"]
         )
         audit["permanent_anchors"] = audit_docx_permanent_anchors(docx_data, template_schema)
+        if audit["qa"].get("status") != "rendered":
+            audit.setdefault("warnings", []).append({
+                "code": "render_qa_not_completed",
+                "severity": "blocking",
+                "message": "Word 未完成實際逐頁渲染 QA，已阻斷正式交付",
+                "details": audit["qa"],
+            })
         for code, result, message in (
             ("layout_integrity_failed", audit["layout_integrity"], "Word 版面結構出現異常字級、長文置中、超寬表格或內部引用碼"),
             ("permanent_anchor_failed", audit["permanent_anchors"], "Word 永久章節或表格定位未能通過 round-trip"),
@@ -652,7 +1006,15 @@ class ArtifactService:
                     "page_count_match": audit["visual_fidelity"].get("page_count_match"),
                     "geometry_match": audit["visual_fidelity"].get("geometry_match"),
                     "max_chrome_change_ratio": audit["visual_fidelity"].get("max_chrome_change_ratio"),
+                    "body_anomaly_pages": audit["visual_fidelity"].get("body_anomaly_pages", []),
                 },
+            })
+        elif audit["visual_fidelity"].get("status") == "not_available":
+            audit.setdefault("warnings", []).append({
+                "code": "visual_baseline_not_available",
+                "severity": "blocking",
+                "message": "無法取得範本與輸出的逐頁視覺基準，已阻斷正式交付",
+                "details": audit["visual_fidelity"],
             })
         if audit["font_fidelity"].get("status") == "warning":
             audit.setdefault("warnings", []).append({
@@ -689,7 +1051,9 @@ class ArtifactService:
                 "candidate_preserved": True,
             })
 
-        output_position_map = extract_docx_position_map(docx_data)
+        output_position_map = extract_docx_position_map(
+            docx_data, template_schema=template_schema
+        )
         content_audit = audit_document_ir_completeness(
             document,
             extract_text_from_bytes("output.docx", docx_data),
@@ -697,6 +1061,7 @@ class ArtifactService:
         )
         audit["delivery_completeness"] = content_audit
         audit["round_trip"] = audit_document_ir_round_trip(document, output_position_map)
+        audit["cell_round_trip"] = audit_document_ir_cell_round_trip(document, output_position_map)
         if content_audit["status"] != "pass":
             audit.setdefault("warnings", []).append({
                 "code": "document_content_needs_repair",
@@ -710,6 +1075,16 @@ class ArtifactService:
                 "severity": "blocking",
                 "message": "DocumentIR 寫入 Word 後無法完整依章節與區塊讀回",
                 "details": audit["round_trip"],
+            })
+        if audit["cell_round_trip"]["status"] == "needs_repair":
+            audit.setdefault("warnings", []).append({
+                "code": "document_cell_round_trip_failed",
+                "severity": "blocking",
+                "message": (
+                    f"Word 表格有 {audit['cell_round_trip']['missing_cells']} 個儲存格"
+                    "未在指定列與欄位完整讀回"
+                ),
+                "details": audit["cell_round_trip"],
             })
         preliminary_levels = classify_qa_findings(audit)
         audit["quality_gate"] = {
@@ -728,6 +1103,7 @@ class ArtifactService:
             "recoverable_checks": {
                 "content": content_audit["status"],
                 "round_trip": audit["round_trip"]["status"],
+                "cell_round_trip": audit["cell_round_trip"]["status"],
             },
             "candidate_preserved": True,
         }
@@ -747,6 +1123,7 @@ class ArtifactService:
                 if not audit.get("omitted_targeted_blocks")
                 and content_audit["status"] == "pass"
                 and audit["round_trip"]["status"] == "pass"
+                and audit["cell_round_trip"]["status"] in {"pass", "not_applicable"}
                 else "failed",
                 "message": "Word 定位寫入、DocumentIR round-trip 與內容完整性",
                 "omitted_targeted_blocks": audit.get("omitted_targeted_blocks", 0),
@@ -754,6 +1131,7 @@ class ArtifactService:
                 "misplaced_units": content_audit.get("misplaced_units", 0),
                 "missing_sections": audit["round_trip"].get("missing_sections", []),
                 "missing_blocks": audit["round_trip"].get("missing_blocks", []),
+                "missing_cells": audit["cell_round_trip"].get("missing_cells", 0),
             },
             "rendering": {
                 "status": "warning" if audit["qa"].get("warnings") else audit["qa"].get("status"),
@@ -764,16 +1142,59 @@ class ArtifactService:
         audit["qa_levels"] = classify_qa_findings(audit)
 
         requested_suffix = Path(request.name).suffix.lower()
+        if audit["qa_levels"].get("status") == "blocked":
+            candidate_stem = Path(request.name).stem or Path(template["name"]).stem
+            audit["candidate_only"] = True
+            audit["quality_gate"]["status"] = "failed"
+            return (
+                docx_data,
+                f"{candidate_stem}_候選.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                audit,
+            )
         if request.format_label == "PDF 文件 (.pdf)":
             data, conversion = self.pdf_converter(docx_data, template["name"])
             name = request.name if requested_suffix == ".pdf" else f"{Path(template['name']).stem}_產出.pdf"
             audit["pdf_conversion"] = conversion
-            audit["pdf_qa"] = self._qa(data, name)
-            pdf_content_audit = audit_document_ir_completeness(
-                document, extract_text_from_bytes(name, data)
+            pdf_preview = render_preview(data, name)
+            audit["pdf_qa"] = self._qa(data, name, preview=pdf_preview)
+            if audit["pdf_qa"].get("status") != "rendered":
+                audit.setdefault("warnings", []).append({
+                    "code": "pdf_render_qa_not_completed",
+                    "severity": "blocking",
+                    "message": "PDF 未完成實際逐頁渲染 QA，已阻斷正式交付",
+                    "details": audit["pdf_qa"],
+                })
+            conversion_lineage = audit_pdf_conversion_lineage(
+                source_docx=docx_data,
+                pdf_data=data,
+                source_audit=audit,
+                docx_preview=candidate_preview,
+                pdf_preview=pdf_preview,
+                conversion=conversion,
+            )
+            audit["pdf_conversion_lineage"] = conversion_lineage
+            pdf_content_audit = audit_pdf_delivery_completeness(
+                document,
+                extract_text_from_bytes(name, data),
+                conversion_lineage,
             )
             audit["pdf_delivery_completeness"] = pdf_content_audit
-            if pdf_content_audit["status"] != "pass":
+            if pdf_content_audit["status"] == "pass_by_rendered_lineage":
+                audit.setdefault("warnings", []).append({
+                    "code": "pdf_text_extraction_order_diagnostic",
+                    "severity": "warning",
+                    "message": (
+                        "PDF 文字抽取器無法連續重建部分窄欄文字；已由完整 DOCX 契約、"
+                        "Office 轉檔紀錄、PDF 渲染與全頁像素一致性證明內容未遺失"
+                    ),
+                    "details": {
+                        "extractor": pdf_content_audit.get("extractor_diagnostic"),
+                        "lineage_status": conversion_lineage.get("status"),
+                        "full_page_parity": conversion_lineage.get("full_page_parity"),
+                    },
+                })
+            elif pdf_content_audit["status"] != "pass":
                 audit.setdefault("warnings", []).append({
                     "code": "pdf_content_needs_repair",
                     "severity": "blocking",
@@ -783,14 +1204,33 @@ class ArtifactService:
             if audit["quality_gate"].get("status") != "failed":
                 audit["quality_gate"]["status"] = "warning" if audit.get("warnings") else "pass"
             audit["quality_gate"]["hard_checks"]["pdf_render"] = audit["pdf_qa"].get("status")
+            audit["quality_gate"]["hard_checks"]["pdf_conversion_lineage"] = conversion_lineage.get("status")
             audit["quality_gate"]["recoverable_checks"]["pdf_content"] = pdf_content_audit["status"]
             audit["qa_categories"]["writing"]["pdf_missing_units"] = pdf_content_audit.get("missing_units", 0)
+            audit["qa_categories"]["writing"]["pdf_extractor_diagnostic_missing_units"] = (
+                (pdf_content_audit.get("extractor_diagnostic") or {}).get("missing_units", 0)
+            )
             audit["qa_categories"]["rendering"] = {
                 "status": "warning" if audit["pdf_qa"].get("warnings") else audit["pdf_qa"].get("status"),
                 "message": audit["pdf_qa"].get("message", ""),
                 "warnings": audit["pdf_qa"].get("warnings", []),
+                "conversion_lineage": conversion_lineage.get("status"),
+                "full_page_parity": (conversion_lineage.get("full_page_parity") or {}).get("status"),
             }
             audit["qa_levels"] = classify_qa_findings(audit)
+            if audit["qa_levels"].get("status") == "blocked":
+                # A failed PDF is never exposed under the requested formal PDF
+                # name.  Preserve the last structurally valid Word package as
+                # an explicitly labelled, non-formal repair candidate instead.
+                audit["candidate_only"] = True
+                audit["quality_gate"]["status"] = "failed"
+                candidate_stem = Path(request.name).stem or Path(template["name"]).stem
+                return (
+                    docx_data,
+                    f"{candidate_stem}_候選.docx",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    audit,
+                )
             return data, name, "application/pdf", audit
         name = request.name if requested_suffix == ".docx" else f"{Path(template['name']).stem}_產出.docx"
         return docx_data, name, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", audit
@@ -850,66 +1290,34 @@ class ArtifactService:
                         except OSError:
                             pass
                     return artifact
-                try:
-                    data, generated_name, mime = build_artifact(
-                        prepared_content,
-                        request.format_label,
-                        Path(request.name).stem or "knowledge_output",
-                    )
-                    name = request.name if Path(request.name).suffix else generated_name
-                    qa = self._qa(data, name)
-                    artifact = {
-                        "name": name,
-                        "data": data,
-                        "mime": mime,
-                        "qa": qa,
-                        "warnings": [{
-                            "code": "template_pipeline_degraded",
-                            "severity": "recoverable",
-                            "message": "原範本管線未完成，已改為標準版面交付候選文件",
-                            "details": str(exc),
-                            "candidate_preserved": True,
-                        }],
-                        "quality_gate": {
-                            "status": "warning",
-                            "candidate_preserved": True,
-                            "degraded_from_template": True,
+                name = f"{Path(request.name).stem or 'knowledge_output'}_套版失敗_候選內容.txt"
+                artifact = {
+                    "name": name,
+                    "data": prepared_content.encode("utf-8-sig", errors="replace"),
+                    "mime": "text/plain",
+                    "warnings": [{
+                        "code": "template_pipeline_failed_closed",
+                        "severity": "blocking",
+                        "message": "原範本管線未完成；未建立同名或假裝成正式成果的 DOCX/PDF",
+                        "details": str(exc),
+                        "candidate_preserved": True,
+                    }],
+                    "quality_gate": {
+                        "status": "failed",
+                        "candidate_preserved": True,
+                        "degraded_from_template": False,
+                    },
+                    "qa_categories": {
+                        "retrieval": {
+                            "status": (self.knowledge_audit or {}).get("status", "not_applicable"),
+                            "message": "知識檢索與來源覆蓋",
                         },
-                        "qa_categories": {
-                            "retrieval": {
-                                "status": (self.knowledge_audit or {}).get("status", "not_applicable"),
-                                "message": "知識檢索與來源覆蓋",
-                            },
-                            "generation": {"status": "pass", "message": "已保留生成內容"},
-                            "writing": {
-                                "status": "warning",
-                                "message": "範本套版失敗，已使用標準文件版面",
-                                "error": str(exc),
-                            },
-                            "rendering": {
-                                "status": qa.get("status", "warning"),
-                                "message": qa.get("message", ""),
-                                "warnings": qa.get("warnings", []),
-                            },
-                        },
-                    }
-                except ChatJobCancelled:
-                    raise
-                except Exception as fallback_exc:
-                    name = f"{Path(request.name).stem or 'knowledge_output'}_候選內容.txt"
-                    artifact = {
-                        "name": name,
-                        "data": prepared_content.encode("utf-8-sig", errors="replace"),
-                        "mime": "text/plain",
-                        "warnings": [{
-                            "code": "binary_artifact_fallback_to_text",
-                            "severity": "recoverable",
-                            "message": "二進位文件工具鏈未完成，已保留完整文字候選內容",
-                            "details": f"template={exc}; fallback={fallback_exc}",
-                            "candidate_preserved": True,
-                        }],
-                        "quality_gate": {"status": "warning", "candidate_preserved": True},
-                    }
+                        "generation": {"status": "pass", "message": "已保留生成內容"},
+                        "writing": {"status": "failed", "message": "範本套版失敗", "error": str(exc)},
+                        "rendering": {"status": "not_run", "message": "套版失敗，未進入渲染"},
+                    },
+                }
+                artifact["qa_levels"] = classify_qa_findings(artifact)
         else:
             emit_progress(self.report, "建立交付檔案", 78, f"正在建立 {request.name or request.format_label}")
             prepared_content = delivery_content(request.content)
@@ -920,7 +1328,13 @@ class ArtifactService:
                     request.format_label,
                     Path(request.name).stem or "knowledge_output",
                 )
-                name = request.name if Path(request.name).suffix else generated_name
+                expected_suffix = Path(generated_name).suffix.lower()
+                requested_path = Path(request.name)
+                name = (
+                    request.name
+                    if requested_path.suffix.lower() == expected_suffix
+                    else f"{requested_path.stem or Path(generated_name).stem}{expected_suffix}"
+                )
                 artifact = {"name": name, "data": data, "mime": mime}
             except ChatJobCancelled:
                 raise
@@ -941,24 +1355,81 @@ class ArtifactService:
                     "quality_gate": {"status": "warning", "candidate_preserved": True},
                 }
             suffix = Path(name).suffix.lower()
+            if request.capability_constraints:
+                artifact["capability_constraints"] = list(request.capability_constraints)
+                artifact.setdefault("warnings", []).extend(self._capability_warnings(request))
             document = (
                 request.document_ir or parse_document_ir(prepared_content)
                 if suffix in structured_suffixes
                 else None
             )
             if suffix == ".docx":
-                artifact["package_validation"] = validate_docx_package(data)
+                try:
+                    artifact["package_validation"] = validate_docx_package(data)
+                except Exception as exc:
+                    artifact["package_validation"] = {"status": "invalid", "message": str(exc)}
+                    artifact.setdefault("warnings", []).append({
+                        "code": "invalid_generated_docx_package",
+                        "severity": "blocking",
+                        "message": "產生的 Word 套件無法安全開啟",
+                        "details": str(exc),
+                    })
             if suffix in structured_suffixes:
-                artifact["qa"] = self._qa(data, name)
+                try:
+                    artifact["qa"] = self._qa(data, name)
+                except Exception as exc:
+                    artifact["qa"] = {
+                        "status": "failed",
+                        "message": f"渲染 QA 未完成：{exc}",
+                        "warnings": [f"render failure: {exc}"],
+                    }
+                    artifact.setdefault("warnings", []).append({
+                        "code": "artifact_render_failed",
+                        "severity": "blocking",
+                        "message": "正式文件無法完成渲染 QA",
+                        "details": str(exc),
+                    })
+                if suffix in {".docx", ".pdf"} and artifact["qa"].get("status") != "rendered":
+                    artifact.setdefault("warnings", []).append({
+                        "code": "artifact_render_qa_not_completed",
+                        "severity": "blocking",
+                        "message": "正式 DOCX/PDF 未完成實際逐頁渲染 QA",
+                        "details": artifact["qa"],
+                    })
             if suffix in structured_suffixes and document is not None:
                 artifact["document_ir_validation"] = validate_document_ir(document)
+                if artifact["document_ir_validation"].get("status") == "failed":
+                    artifact.setdefault("warnings", []).append({
+                        "code": "document_ir_contract_failed",
+                        "severity": "blocking",
+                        "message": "DocumentIR 仍有缺章、占位內容、缺欄或表格結構錯誤",
+                        "details": artifact["document_ir_validation"],
+                    })
+                unresolved_placeholders = unresolved_document_placeholders(prepared_content)
+                if unresolved_placeholders:
+                    artifact.setdefault("warnings", []).append({
+                        "code": "unresolved_document_placeholders",
+                        "severity": "blocking",
+                        "message": "正式文件仍包含未填寫的占位內容",
+                        "details": unresolved_placeholders[:24],
+                    })
+                try:
+                    extracted_output = extract_text_from_bytes(name, data)
+                except Exception as exc:
+                    extracted_output = ""
+                    artifact.setdefault("warnings", []).append({
+                        "code": "artifact_round_trip_read_failed",
+                        "severity": "blocking",
+                        "message": "正式文件無法重新讀取並驗證內容",
+                        "details": str(exc),
+                    })
                 artifact["delivery_completeness"] = audit_document_ir_completeness(
-                    document, extract_text_from_bytes(name, data)
+                    document, extracted_output
                 )
                 if artifact["delivery_completeness"]["status"] != "pass":
                     artifact.setdefault("warnings", []).append({
                         "code": "document_content_needs_repair",
-                        "severity": "recoverable",
+                        "severity": "blocking" if suffix in {".docx", ".pdf"} else "recoverable",
                         "message": (
                             f"{suffix[1:].upper()} 有 "
                             f"{artifact['delivery_completeness']['missing_units']} 個內容單位需要檢查"
@@ -997,6 +1468,24 @@ class ArtifactService:
                         "warnings": artifact["qa"].get("warnings", []),
                     },
                 }
+            if suffix in {".docx", ".pdf"}:
+                levels = classify_qa_findings(artifact)
+                if levels.get("status") == "blocked":
+                    artifact["candidate_only"] = True
+                    artifact["quality_gate"] = {
+                        **(artifact.get("quality_gate") or {}),
+                        "status": "failed",
+                        "candidate_preserved": True,
+                    }
+                    candidate_stem = Path(request.name).stem or Path(name).stem or "knowledge_output"
+                    package_status = str((artifact.get("package_validation") or {}).get("status") or "")
+                    if suffix == ".docx" and package_status in {"valid", "validated", "pass"}:
+                        artifact["name"] = f"{candidate_stem}_候選.docx"
+                    else:
+                        artifact["name"] = f"{candidate_stem}_候選內容.txt"
+                        artifact["data"] = prepared_content.encode("utf-8-sig", errors="replace")
+                        artifact["mime"] = "text/plain"
+                    artifact["qa_levels"] = levels
         if "qa_levels" not in artifact and "template_audit" not in artifact:
             artifact["qa_levels"] = classify_qa_findings(artifact)
         if self.workspace is not None:

@@ -60,3 +60,28 @@ def test_explicit_deep_research_uses_multi_step_route():
     assert route["task_type"] == "deep_research"
     assert route["web_mode"] == "deep"
     assert route["use_agent_loop"] is True
+
+
+def test_office_attachment_alone_is_input_not_document_output():
+    route = route_task(
+        "請摘要這份 PDF 的重點",
+        is_chat=False,
+        web_requested=False,
+        attachment_names=["會議資料.pdf"],
+        knowledge_available=True,
+    )
+
+    assert route["task_type"] == "knowledge_answer"
+    assert route["use_agent_loop"] is False
+
+
+def test_attachment_layout_output_still_routes_to_template_document():
+    route = route_task(
+        "請依照附件排版輸出 Word 文件",
+        is_chat=False,
+        web_requested=False,
+        attachment_names=["原始.docx"],
+        knowledge_available=True,
+    )
+
+    assert route["task_type"] == "template_document"

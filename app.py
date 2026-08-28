@@ -11,6 +11,12 @@ from openai import OpenAI
 from src.bdbu_agent.custom_agent_workspace import render_custom_agent_workspace
 from src.bdbu_agent.artifact_builder import FORMAT_INFO, wants_artifact
 from src.bdbu_agent.document_loader import SUPPORTED_TYPES, save_uploaded_file
+from src.bdbu_agent.attachment_staging import AttachmentStagingError, stage_uploaded_files
+from src.bdbu_agent.artifact_download_cache import (
+    cache_artifact_bytes,
+    clear_cached_artifact_bytes,
+    get_cached_artifact_bytes,
+)
 from src.bdbu_agent.llm_client import (
     MODEL_PRIORITY_INTERACTIVE,
     MODEL_PRIORITY_STANDARD,
@@ -18,15 +24,19 @@ from src.bdbu_agent.llm_client import (
 )
 from src.bdbu_agent.model_keepalive import start_keepalive
 from src.bdbu_agent.conversation_store import (
+    append_conversation_message,
     append_job_result,
     as_model_messages,
     delete_conversation,
     load_artifact_bytes,
     load_conversation,
     load_state,
+    mutate_state,
     normalize_general_chat_index,
+    remove_conversation_job,
     save_conversation,
     save_state,
+    truncate_conversation_at_job,
 )
 from src.bdbu_agent.chat_jobs import (
     cancel_chat_job,
@@ -40,7 +50,11 @@ from src.bdbu_agent.chat_jobs import (
 from src.bdbu_agent.chat_response import generate_response
 from src.bdbu_agent.task_router import route_task
 from src.bdbu_agent.chat_settings import MODE_DEFAULTS, normalize_mode_settings
-from src.bdbu_agent.knowledge_index import KnowledgeIndex
+from src.bdbu_agent.knowledge_index import (
+    embedding_rebuild_succeeded,
+    is_legacy_embedding_up_to_date_error,
+    shared_knowledge_index,
+)
 from src.bdbu_agent.input_normalizer import normalize_input_items, resolve_attachment_role as resolve_role_choice
 from src.bdbu_agent.model_adapter import capabilities_for_model
 from src.bdbu_agent.source_registry import register_sources
@@ -66,10 +80,84 @@ CONVERSATION_DIR = Path(__file__).parent / ".bdbu_data" / "conversations"
 TASK_INPUT_DIR = Path(__file__).parent / ".bdbu_data" / "task_inputs"
 TASK_INPUT_DIR.mkdir(parents=True, exist_ok=True)
 configure_job_store(Path(__file__).parent / ".bdbu_data" / "jobs.sqlite3")
-KNOWLEDGE_INDEX = KnowledgeIndex(Path(__file__).parent / ".bdbu_data" / "knowledge.sqlite3")
+KNOWLEDGE_INDEX = shared_knowledge_index(
+    Path(__file__).parent / ".bdbu_data" / "knowledge.sqlite3"
+)
 
 st.set_page_config(page_title="BDBU AI 助理", page_icon="💬", layout="wide")
 st.markdown("<style>.block-container{max-width:1100px;padding-top:1.5rem}[data-testid=stChatMessage]{border:1px solid rgba(128,128,128,.18);border-radius:14px;padding:.4rem}</style>", unsafe_allow_html=True)
+st.session_state.setdefault("approval_session_nonce", uuid.uuid4().hex)
+
+
+@st.fragment(run_every=1.0)
+def render_embedding_rebuild_control() -> None:
+    """Run embedding maintenance outside Streamlit's main execution thread."""
+    state_key = "embedding_rebuild_job_id"
+    job_id = st.session_state.get(state_key)
+    snapshot = get_chat_job(job_id)
+    if snapshot and snapshot.get("status") in {
+        "queued", "running", "awaiting_approval", "cancelling", "committing"
+    }:
+        progress = int(snapshot.get("progress") or 0)
+        st.progress(progress, text=f"{progress}%｜{snapshot.get('stage') or '重建語意索引'}")
+        st.caption(snapshot.get("detail") or "正在背景重建，可安全切換工作區。")
+        if snapshot.get("status") != "committing":
+            if st.button("停止重建", key=f"stop_embedding_{job_id}", use_container_width=True):
+                cancel_chat_job(job_id)
+                st.rerun(scope="fragment")
+        return
+    if snapshot and snapshot.get("status") in {"complete", "cancelled", "failed"}:
+        legacy_up_to_date = (
+            snapshot["status"] == "failed"
+            and is_legacy_embedding_up_to_date_error(snapshot.get("error"))
+        )
+        if snapshot["status"] == "complete" or legacy_up_to_date:
+            rebuild = (snapshot.get("result") or {}).get("rebuild") or {}
+            if legacy_up_to_date or rebuild.get("status") == "up_to_date":
+                st.success("語意向量索引已是最新狀態，無須重建。")
+            elif rebuild.get("status") == "skipped":
+                st.info(str(rebuild.get("message") or "本次未執行語意向量重建。"))
+            else:
+                st.success(
+                    f"語意向量索引已重建："
+                    f"{rebuild.get('updated_revisions', 0)} 個版本"
+                )
+        elif snapshot["status"] == "cancelled":
+            st.warning("語意向量索引重建已停止，舊索引保留。")
+        else:
+            st.error(f"重建未完成，舊索引已保留：{snapshot.get('error')}")
+        if st.button("關閉重建狀態", key=f"dismiss_embedding_{job_id}", use_container_width=True):
+            forget_chat_job(job_id)
+            st.session_state.pop(state_key, None)
+            st.rerun(scope="fragment")
+        return
+
+    if st.button("重建語意向量索引", use_container_width=True):
+        new_job_id = f"embedding-{uuid.uuid4()}"
+
+        def rebuild_in_background(report, cancelled, _register_cancel_handler):
+            report("", stage="重建語意向量索引", progress=5, detail="正在讀取已編號的知識片段")
+            rebuild = KNOWLEDGE_INDEX.rebuild_embeddings(cancelled=cancelled)
+            # `up_to_date` is a successful no-op: every current knowledge
+            # revision already has a vector for the configured embedding
+            # identity.  Treating it as an error made a healthy index appear
+            # to have failed on the second rebuild.
+            if not embedding_rebuild_succeeded(rebuild):
+                raise RuntimeError(str(rebuild.get("message") or "embedding rebuild failed"))
+            report("", stage="完成語意向量索引", progress=99, detail=str(rebuild.get("message") or "已完成"))
+            return {"role": "assistant", "content": "語意向量索引已安全重建", "rebuild": rebuild}
+
+        start_chat_job(
+            new_job_id,
+            rebuild_in_background,
+            lambda _result: None,
+            queue_key="embedding-maintenance",
+            conversation_id="maintenance:embedding",
+            model=str(KNOWLEDGE_INDEX.embedding_status().get("model") or "embedding"),
+            provider="local",
+        )
+        st.session_state[state_key] = new_job_id
+        st.rerun(scope="fragment")
 
 
 def render_artifact_download(artifact: dict, key: str) -> None:
@@ -108,14 +196,22 @@ def render_artifact_download(artifact: dict, key: str) -> None:
     if blocked:
         st.error("正式 DOCX/PDF 已阻斷下載；系統不會交付缺章、空表、錯位或跑版的候選檔。")
     else:
-        cache_key = f"prepared_artifact_{key}"
         data = artifact.get("data")
         if not isinstance(data, bytes):
-            data = st.session_state.get(cache_key)
+            data = get_cached_artifact_bytes(
+                st.session_state,
+                key,
+                expected_sha256=str(artifact.get("sha256") or ""),
+            )
         if not isinstance(data, bytes):
             if st.button(f"準備下載 {artifact['name']}", key=f"prepare_{key}"):
                 try:
-                    st.session_state[cache_key] = load_artifact_bytes(CONVERSATION_DIR, artifact)
+                    cache_artifact_bytes(
+                        st.session_state,
+                        key,
+                        load_artifact_bytes(CONVERSATION_DIR, artifact),
+                        sha256=str(artifact.get("sha256") or ""),
+                    )
                     st.rerun()
                 except (OSError, ValueError) as exc:
                     st.error(f"無法讀取產物：{exc}")
@@ -123,6 +219,9 @@ def render_artifact_download(artifact: dict, key: str) -> None:
             st.download_button(
                 f"⬇️ 下載 {artifact['name']}", data=data, file_name=artifact["name"],
                 mime=artifact.get("mime", "application/octet-stream"), key=f"download_{key}",
+                on_click=lambda cache_key=key: clear_cached_artifact_bytes(
+                    st.session_state, cache_key
+                ),
             )
     if qa_categories:
         labels = {
@@ -163,7 +262,18 @@ if not st.session_state.get("conversations_loaded"):
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         }]
         save_conversation(CONVERSATION_DIR, f"general_chat_{legacy_id}", legacy_messages)
-        save_state(CONVERSATION_DIR, "general_chat_index", chat_index)
+        chat_index = mutate_state(
+            CONVERSATION_DIR,
+            "general_chat_index",
+            lambda current: [
+                chat_index[0],
+                *(
+                    item for item in normalize_general_chat_index(current)
+                    if item.get("id") != legacy_id
+                ),
+            ],
+            default=[],
+        )
     valid_ids = [item["id"] for item in chat_index]
     active_chat_id = load_state(CONVERSATION_DIR, "active_general_chat")
     if active_chat_id not in valid_ids:
@@ -275,16 +385,24 @@ for setting_name, setting_value in saved_mode_settings.items():
 
 def create_general_chat() -> None:
     conversation_id = uuid.uuid4().hex
-    index = st.session_state.general_chat_index
-    index.insert(0, {
+    new_entry = {
         "id": conversation_id,
         "title": "新對話",
         "updated_at": datetime.now().isoformat(timespec="seconds"),
-    })
+    }
+    index = mutate_state(
+        CONVERSATION_DIR,
+        "general_chat_index",
+        lambda current: [
+            new_entry,
+            *normalize_general_chat_index(current),
+        ],
+        default=[],
+    )
+    st.session_state.general_chat_index = index
     st.session_state.active_general_chat_id = conversation_id
     st.session_state[f"general_chat_{conversation_id}"] = []
     save_conversation(CONVERSATION_DIR, f"general_chat_{conversation_id}", [])
-    save_state(CONVERSATION_DIR, "general_chat_index", index)
     save_state(CONVERSATION_DIR, "active_general_chat", conversation_id)
 
 
@@ -297,13 +415,20 @@ def delete_current_general_chat() -> None:
     forget_chat_job(job_id)
     delete_conversation(CONVERSATION_DIR, conversation_key)
     st.session_state.pop(conversation_key, None)
-    remaining = [item for item in st.session_state.general_chat_index if item.get("id") != conversation_id]
+    remaining = mutate_state(
+        CONVERSATION_DIR,
+        "general_chat_index",
+        lambda current: [
+            item for item in normalize_general_chat_index(current)
+            if item.get("id") != conversation_id
+        ],
+        default=[],
+    )
     st.session_state.general_chat_index = remaining
     if not remaining:
         create_general_chat()
         return
     st.session_state.active_general_chat_id = remaining[0]["id"]
-    save_state(CONVERSATION_DIR, "general_chat_index", remaining)
     save_state(CONVERSATION_DIR, "active_general_chat", remaining[0]["id"])
 
 
@@ -345,15 +470,20 @@ if is_chat:
                     if not clean_title:
                         st.warning("聊天標題不能是空白。")
                     else:
-                        for item in st.session_state.general_chat_index:
-                            if item.get("id") == current_chat_id:
-                                item["title"] = clean_title
-                                item["updated_at"] = datetime.now().isoformat(timespec="seconds")
-                                break
-                        save_state(
+                        def rename_latest(current):
+                            index = normalize_general_chat_index(current)
+                            for item in index:
+                                if item.get("id") == current_chat_id:
+                                    item["title"] = clean_title
+                                    item["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                                    break
+                            return index
+
+                        st.session_state.general_chat_index = mutate_state(
                             CONVERSATION_DIR,
                             "general_chat_index",
-                            st.session_state.general_chat_index,
+                            rename_latest,
+                            default=[],
                         )
                         st.rerun()
         st.button(
@@ -379,15 +509,30 @@ if not active_job_id and stored_messages:
             item.get("role") == "assistant" and item.get("job_id") == candidate_id
             for item in stored_messages
         )
-        candidate = None if answered else get_chat_job(candidate_id)
-        if candidate and candidate.get("status") in {"queued", "running", "awaiting_approval", "cancelling", "failed"}:
+        candidate = None if answered else get_chat_job(
+            candidate_id,
+            approval_owner=str(st.session_state["approval_session_nonce"]),
+        )
+        if candidate and candidate.get("status") in {
+            "queued", "running", "awaiting_approval", "cancelling", "committing",
+            "complete", "cancelled", "failed",
+        }:
             st.session_state[job_state_key] = candidate_id
             active_job_id = candidate_id
-active_job = get_chat_job(active_job_id)
+active_job = get_chat_job(
+    active_job_id,
+    approval_owner=str(st.session_state["approval_session_nonce"]),
+)
 if (
     active_job
     and active_job.get("status") == "failed"
-    and active_job.get("error") == "應用程式重新啟動造成任務中斷"
+    and (
+        active_job.get("stage") == "可從檢查點續跑"
+        or active_job.get("error") in {
+            "應用程式重新啟動造成任務中斷",
+            "執行程序中斷或租約過期",
+        }
+    )
     and not st.session_state.get(f"auto_resumed_{active_job_id}")
 ):
     interrupted_user = next(
@@ -399,8 +544,10 @@ if (
     )
     if interrupted_user:
         st.session_state[f"auto_resumed_{active_job_id}"] = True
-        stored_messages.remove(interrupted_user)
-        save_conversation(CONVERSATION_DIR, message_key, stored_messages)
+        stored_messages = remove_conversation_job(
+            CONVERSATION_DIR, message_key, active_job_id
+        )
+        st.session_state[message_key] = stored_messages
         st.session_state[f"pending_edit_{message_key}"] = interrupted_user.get(
             "prompt", interrupted_user.get("content", "")
         )
@@ -431,6 +578,7 @@ kb_files = sorted(path for path in KB_DIR.iterdir() if path.is_file())
 task_files = []
 format_choice = "自動判斷"
 top_k = int(saved_mode_settings["top_k"])
+knowledge_retrieval_mode = str(saved_mode_settings.get("knowledge_retrieval_mode", "off"))
 knowledge_rerank_enabled = bool(saved_mode_settings.get("knowledge_rerank_enabled", False))
 document_strategy = saved_mode_settings["document_strategy"]
 computer_use_enabled = False
@@ -454,6 +602,31 @@ with st.sidebar:
             st.session_state.uploader_version += 1
             st.rerun()
         st.caption(f"目前共 {len(kb_files)} 個知識庫檔案")
+
+        st.subheader("🔎 知識檢索引擎")
+        retrieval_mode_labels = {
+            "off": "原生檢索（FTS5＋向量）",
+            "shadow": "比較觀察（答案不變）",
+            "hybrid": "LlamaIndex 混合檢索",
+        }
+        knowledge_retrieval_mode = st.selectbox(
+            "檢索模式",
+            ["off", "shadow", "hybrid"],
+            format_func=lambda value: retrieval_mode_labels[value],
+            key=f"knowledge_retrieval_mode_{settings_scope}",
+            help=(
+                "原生只使用現有檢索；比較觀察會雙跑但不改答案；"
+                "LlamaIndex 混合會正式以 BM25＋原生向量 fusion 排序。"
+            ),
+        )
+        KNOWLEDGE_INDEX.set_llamaindex_mode(knowledge_retrieval_mode)
+        if knowledge_retrieval_mode == "shadow":
+            st.info("目前是比較觀察模式：LlamaIndex 會執行，但不會改變本次答案。")
+        elif knowledge_retrieval_mode == "hybrid":
+            st.success("LlamaIndex 混合檢索已正式套用於知識庫結果。")
+        else:
+            st.caption("LlamaIndex 已停用，只使用原生 FTS5＋向量檢索。")
+
         embedding_status = KNOWLEDGE_INDEX.embedding_status()
         if embedding_status["configured"]:
             st.caption(
@@ -469,14 +642,30 @@ with st.sidebar:
             )
             if embedding_status.get("error"):
                 st.warning(f"Embedding 已退回備援搜尋：{embedding_status['error']}")
-            if st.button("重建語意向量索引", use_container_width=True):
-                rebuild = KNOWLEDGE_INDEX.rebuild_embeddings()
-                if rebuild["status"] == "rebuilt":
-                    st.success("語意向量索引已安全重建")
-                else:
-                    st.error(f"重建未完成，舊索引已保留：{rebuild['message']}")
+            render_embedding_rebuild_control()
         else:
             st.caption("語意索引：FTS5＋offline-hash（未設定 LOCAL_EMBEDDING_MODEL）")
+        llamaindex = embedding_status.get("llamaindex", {})
+        if llamaindex.get("error"):
+            st.warning(f"LlamaIndex 已退回原生檢索：{llamaindex['error']}")
+        with st.expander("檢索執行指標", expanded=bool(llamaindex.get("last_audit"))):
+            retrieval_audit = llamaindex.get("last_audit", {})
+            if not retrieval_audit:
+                st.caption("尚無檢索記錄；執行一次知識庫對話後會顯示比較。")
+            else:
+                st.metric("原生檢索時間", f"{float(retrieval_audit.get('native_ms', 0)):.1f} ms")
+                if knowledge_retrieval_mode != "off":
+                    st.metric("LlamaIndex BM25 時間", f"{float(retrieval_audit.get('bm25_ms', 0)):.1f} ms")
+                    st.metric("前 K 結果重疊率", f"{float(retrieval_audit.get('overlap_at_k', 0)) * 100:.0f}%")
+                    st.metric("混合結果變更率", f"{float(retrieval_audit.get('hybrid_change_ratio', 0)) * 100:.0f}%")
+                    st.caption(
+                        f"來源覆蓋：原生 {int(retrieval_audit.get('native_sources', 0))} 個 → "
+                        f"混合 {int(retrieval_audit.get('hybrid_sources', 0))} 個"
+                    )
+                st.caption(
+                    "BM25 索引："
+                    + ("已快取" if llamaindex.get("index_cached") else "尚未建立")
+                )
         for path in kb_files:
             st.text(f"• {path.name}")
         if st.button("清空知識庫", use_container_width=True, disabled=not kb_files):
@@ -505,9 +694,13 @@ with st.sidebar:
         st.caption("自動收集搜尋引擎可取得的來源，不設定人工筆數上限。")
     if not is_chat:
         agent_tools_enabled = st.toggle(
-            "🧰 知識產製多步驟調度",
+            "🧰 允許自動路由使用多步驟 Agent",
             key=f"agent_tools_enabled_{settings_scope}",
-            help="僅能使用知識庫、網路與任務工作區文件工具；不提供 Computer Use 或完整本機存取。",
+            help=(
+                "深度研究或程式類任務等路由需要時才啟用 Agent；"
+                "單次知識問答與正式文件仍使用可驗證的直接管線。"
+                "不提供 Computer Use 或完整本機存取。"
+            ),
         )
         if agent_tools_enabled:
             agent_max_rounds = st.slider(
@@ -554,6 +747,7 @@ with st.sidebar:
             "computer_use_requested": computer_use_requested,
             "computer_use_max_steps": computer_use_max_steps,
             "top_k": top_k,
+            "knowledge_retrieval_mode": knowledge_retrieval_mode,
             "knowledge_rerank_enabled": knowledge_rerank_enabled,
             "document_strategy": document_strategy,
             "local_paths": local_path_text,
@@ -643,7 +837,19 @@ for message_index, message in enumerate(messages):
                     citation_id = source.get("citation_id", index)
                     quality = f"品質：{source.get('quality_label', '未評分')} {source.get('quality_score', '')}"
                     fetch = "已讀取全文" if source.get("fetch_status") == "ok" else "僅搜尋摘要"
-                    st.markdown(f"**[S{citation_id}] [{source['title']}]({source['url']})**  \n{quality}｜{fetch}  \n{source.get('snippet', '')}")
+                    version = source.get("source_version")
+                    version_label = f" v{version}" if version else ""
+                    snapshot_label = ""
+                    if "source_snapshot_complete" in source:
+                        snapshot_label = (
+                            "完整快照" if source.get("source_snapshot_complete")
+                            else f"截斷快照（{int(source.get('source_snapshot_chars') or 0):,} 字）"
+                        )
+                    integrity = f"｜{snapshot_label}" if snapshot_label else ""
+                    st.markdown(
+                        f"**[S{citation_id}{version_label}] [{source['title']}]({source['url']})**  \n"
+                        f"{quality}｜{fetch}{integrity}  \n{source.get('snippet', '')}"
+                    )
         if message.get("research_plans"):
             with st.expander(f"🧭 多查詢研究計畫（{len(message['research_plans'])}）"):
                 for plan_index, plan in enumerate(message["research_plans"], 1):
@@ -683,8 +889,12 @@ for message_index, message in enumerate(messages):
                         old_job_id = st.session_state.pop(job_state_key, None)
                         cancel_chat_job(old_job_id)
                         forget_chat_job(old_job_id)
-                        messages[:] = messages[:message_index]
-                        save_conversation(CONVERSATION_DIR, message_key, messages)
+                        st.session_state[message_key] = truncate_conversation_at_job(
+                            CONVERSATION_DIR,
+                            message_key,
+                            str(message.get("job_id") or ""),
+                            message_id=message.get("id"),
+                        )
                         st.session_state[f"pending_edit_{message_key}"] = edited_prompt.strip()
                         st.session_state[f"retry_paths_{message_key}"] = message.get("task_input_paths", [])
                         st.session_state[f"retry_roles_{message_key}"] = message.get("task_input_roles", {})
@@ -697,10 +907,11 @@ for message_index, message in enumerate(messages):
 @st.fragment(run_every=1.0)
 def render_active_response() -> None:
     job_id = st.session_state.get(job_state_key)
-    snapshot = get_chat_job(job_id)
+    approval_session_nonce = str(st.session_state["approval_session_nonce"])
+    snapshot = get_chat_job(job_id, approval_owner=approval_session_nonce)
     if not snapshot:
         return
-    if snapshot["status"] in {"queued", "running", "awaiting_approval", "cancelling"}:
+    if snapshot["status"] in {"queued", "running", "awaiting_approval", "cancelling", "committing"}:
         with st.chat_message("assistant"):
             stage = snapshot.get("stage") or "背景處理"
             progress = int(snapshot.get("progress") or 0)
@@ -720,23 +931,50 @@ def render_active_response() -> None:
             if snapshot["status"] == "awaiting_approval":
                 approval = snapshot.get("approval_request") or {}
                 st.warning(approval.get("summary", "Agent 正在等待本機操作核准"))
-                st.json(approval.get("arguments", {}), expanded=False)
-                approve_col, reject_col = st.columns(2)
-                if approve_col.button("允許這次操作", key=f"approve_{job_id}", type="primary"):
-                    resolve_job_approval(job_id, True)
-                    st.rerun()
-                if reject_col.button("拒絕這次操作", key=f"reject_{job_id}"):
-                    resolve_job_approval(job_id, False)
-                    st.rerun()
+                preview = approval.get("preview") or {}
+                with st.expander("檢視這次將實際執行的內容", expanded=True):
+                    if preview.get("cwd"):
+                        st.caption(f"工作目錄：{preview['cwd']}")
+                    if preview.get("timeout"):
+                        st.caption(f"逾時：{preview['timeout']} 秒")
+                    if preview.get("path"):
+                        st.caption(f"目標路徑：{preview['path']}")
+                    st.code(
+                        str(preview.get("content") or "（沒有文字內容）"),
+                        language=str(preview.get("language") or "text"),
+                    )
+                with st.expander("稽核參數（敏感內容雜湊）"):
+                    st.json(approval.get("arguments", {}), expanded=True)
+                if snapshot.get("approval_local"):
+                    approve_col, reject_col = st.columns(2)
+                    if approve_col.button("允許這次操作", key=f"approve_{job_id}", type="primary"):
+                        resolve_job_approval(
+                            job_id, True, approval_owner=approval_session_nonce
+                        )
+                        st.rerun()
+                    if reject_col.button("拒絕這次操作", key=f"reject_{job_id}"):
+                        resolve_job_approval(
+                            job_id, False, approval_owner=approval_session_nonce
+                        )
+                        st.rerun()
+                else:
+                    st.error("完整操作預覽只保留在原執行程序；本頁面不能在看不到實際內容時代為核准。")
+                # Cancelling does not authorize the proposed side effect and
+                # therefore must remain available after a browser/session
+                # refresh even when approval ownership cannot be recovered.
                 if st.button("⏹ 中斷整個任務", key=f"stop_approval_{message_key}_{job_id}"):
-                    cancel_chat_job(job_id)
+                    if not cancel_chat_job(job_id):
+                        st.warning("任務已由其他程序接管或已結束；請重新整理以取得最新狀態。")
                     st.rerun()
             elif snapshot["status"] in {"queued", "running"}:
                 if st.button("⏹️ 停止生成", key=f"stop_{message_key}_{job_id}", type="secondary"):
                     cancel_chat_job(job_id)
                     st.rerun()
             else:
-                st.warning("正在中斷模型連線…")
+                if snapshot["status"] == "committing":
+                    st.info("回答已進入原子提交階段，正在安全寫入對話。")
+                else:
+                    st.warning("正在中斷模型連線…")
         return
     if snapshot["status"] in {"complete", "cancelled"}:
         st.session_state[message_key] = load_conversation(CONVERSATION_DIR, message_key)
@@ -758,8 +996,9 @@ def render_active_response() -> None:
                 current_messages = st.session_state[message_key]
                 failed_user = current_messages[-1] if current_messages and current_messages[-1].get("job_id") == job_id else None
                 if failed_user:
-                    current_messages.pop()
-                    save_conversation(CONVERSATION_DIR, message_key, current_messages)
+                    st.session_state[message_key] = remove_conversation_job(
+                        CONVERSATION_DIR, message_key, job_id
+                    )
                     st.session_state[f"pending_edit_{message_key}"] = failed_user.get("prompt", failed_user["content"])
                     st.session_state[f"retry_paths_{message_key}"] = failed_user.get("task_input_paths", [])
                     st.session_state[f"retry_roles_{message_key}"] = failed_user.get("task_input_roles", {})
@@ -807,7 +1046,13 @@ if role_candidates:
 
 placeholder = "輸入訊息，按 Enter 傳送…" if is_chat else "描述要產出的內容、格式、語氣與限制，按 Enter 傳送…"
 pending_edit_prompt = st.session_state.pop(f"pending_edit_{message_key}", None)
-submitted_prompt = st.chat_input(placeholder, disabled=bool(get_chat_job(st.session_state.get(job_state_key))))
+submitted_prompt = st.chat_input(
+    placeholder,
+    disabled=bool(get_chat_job(
+        st.session_state.get(job_state_key),
+        approval_owner=str(st.session_state["approval_session_nonce"]),
+    )),
+)
 prompt = pending_edit_prompt if pending_edit_prompt is not None else submitted_prompt
 if prompt:
     retry_role_map = st.session_state.pop(f"retry_roles_{message_key}", {})
@@ -853,20 +1098,24 @@ if prompt:
     persisted_task_inputs = []
     task_input_roles = {}
     task_input_role_modes = {}
-    for uploaded in task_files or []:
-        try:
-            saved_path = str(save_uploaded_file(uploaded, TASK_INPUT_DIR))
-            persisted_task_inputs.append(saved_path)
-            task_input_roles[saved_path] = resolve_attachment_role(
-                uploaded.name, key=f"upload:{uploaded.name}", persisted_path=saved_path
-            )
-            task_input_role_modes[saved_path] = (
-                attachment_role_choices.get(f"upload:{uploaded.name}")
-                or retry_role_mode_map.get(saved_path)
-                or "自動判斷"
-            )
-        except Exception:
-            pass
+    try:
+        staged_uploads = stage_uploaded_files(task_files or [], TASK_INPUT_DIR)
+    except AttachmentStagingError as exc:
+        st.session_state[f"pending_edit_{message_key}"] = prompt
+        st.error(str(exc))
+        st.info("本次訊息尚未送出；請移除無法讀取的附件後再試。")
+        st.stop()
+    for uploaded, staged in zip(task_files or [], staged_uploads):
+        saved_path = staged["path"]
+        persisted_task_inputs.append(saved_path)
+        task_input_roles[saved_path] = resolve_attachment_role(
+            staged["name"], key=f"upload:{uploaded.name}", persisted_path=saved_path
+        )
+        task_input_role_modes[saved_path] = (
+            attachment_role_choices.get(f"upload:{uploaded.name}")
+            or retry_role_mode_map.get(saved_path)
+            or "自動判斷"
+        )
     persisted_task_inputs.extend(
         str(path) for path in valid_local_paths if path.resolve().is_relative_to(retry_root)
     )
@@ -881,26 +1130,43 @@ if prompt:
                 or retry_role_mode_map.get(path_key)
                 or "自動判斷"
             )
-    messages.append({
+    job_id = str(uuid.uuid4())
+    user_message = {
         "role": "user", "content": display_prompt, "prompt": prompt, "id": len(messages),
+        "job_id": job_id,
         "task_input_paths": list(dict.fromkeys(persisted_task_inputs)),
         "task_input_roles": task_input_roles,
         "task_input_role_modes": task_input_role_modes,
-    })
-    save_conversation(CONVERSATION_DIR, message_key, messages)
+    }
+    messages = append_conversation_message(
+        CONVERSATION_DIR, message_key, user_message
+    )
+    st.session_state[message_key] = messages
     if is_chat:
         conversation_id = st.session_state.active_general_chat_id
-        current_item = next(
-            item for item in st.session_state.general_chat_index if item.get("id") == conversation_id
+        def touch_latest(current):
+            index = normalize_general_chat_index(current)
+            current_item = next(
+                (item for item in index if item.get("id") == conversation_id), None
+            )
+            if current_item is None:
+                current_item = {"id": conversation_id, "title": "新對話"}
+            if current_item.get("title") in {None, "", "新對話"}:
+                current_item["title"] = (
+                    prompt.strip().replace("\n", " ")[:28] or "新對話"
+                )
+            current_item["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            return [
+                current_item,
+                *(item for item in index if item.get("id") != conversation_id),
+            ]
+
+        st.session_state.general_chat_index = mutate_state(
+            CONVERSATION_DIR,
+            "general_chat_index",
+            touch_latest,
+            default=[],
         )
-        if current_item.get("title") in {None, "", "新對話"}:
-            current_item["title"] = prompt.strip().replace("\n", " ")[:28] or "新對話"
-        current_item["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        st.session_state.general_chat_index = [
-            current_item,
-            *(item for item in st.session_state.general_chat_index if item.get("id") != conversation_id),
-        ]
-        save_state(CONVERSATION_DIR, "general_chat_index", st.session_state.general_chat_index)
     with st.chat_message("user"):
         st.markdown(display_prompt)
 
@@ -928,15 +1194,16 @@ if prompt:
     )
     history_messages = as_model_messages(messages[-history_size:-1])
 
-    job_id = str(uuid.uuid4())
-    messages[-1]["job_id"] = job_id
-    save_conversation(CONVERSATION_DIR, message_key, messages)
     should_build_file = wants_artifact(prompt) or task_route["task_type"] in {
         "template_document", "knowledge_document"
     }
     attachment_specs = []
     seen_attachment_paths = set()
-    uploaded_paths = {str(Path(path).resolve()) for path in persisted_task_inputs}
+    # Keep upload/local-path provenance distinct even when both are persisted
+    # into the same immutable job input list for retry/recovery.
+    uploaded_paths = {
+        str(Path(staged["path"]).resolve()) for staged in staged_uploads
+    }
     for raw_path in [*persisted_task_inputs, *(str(path) for path in valid_local_paths)]:
         path = Path(raw_path).resolve()
         path_key = str(path)
@@ -950,19 +1217,53 @@ if prompt:
             "role": task_input_roles.get(path_key) or resolve_attachment_role(
                 path.name, key=f"path:{path}", persisted_path=path_key
             ),
+            "role_explicit": task_input_role_modes.get(path_key) not in {
+                None, "", "自動判斷"
+            },
         })
 
+    structured_model_output = should_build_file and any(
+        item.get("role") == "template" for item in attachment_specs
+    )
+    route_task_type = str(task_route.get("task_type") or "")
+    model_workload = (
+        "document"
+        if should_build_file
+        else "aggregate"
+        if route_task_type in {"deep_research", "code_task", "agent_task"}
+        else "chat"
+    )
     resolved_model, model_routing = select_model_for_task(
         active_model,
         available_models,
         task_route,
         benchmarks_path=Path(__file__).parent / ".bdbu_data" / "model_benchmarks.json",
-        structured_output=should_build_file and any(
-            item.get("role") == "template" for item in attachment_specs
-        ),
+        workload_profile=model_workload,
+        structured_output=structured_model_output,
+        base_url=BASE_URL,
     )
 
-    def generate_in_background(report, cancelled, register_cancel_handler):
+    # Freeze retrieval behavior into this job. Streamlit reruns and another
+    # knowledge session may change the UI mode while this request is queued.
+    job_knowledge_index = KNOWLEDGE_INDEX
+    job_retrieval_mode = knowledge_retrieval_mode
+
+    def generate_in_background(
+        report,
+        cancelled,
+        register_cancel_handler,
+        approval_owner_nonce=str(st.session_state["approval_session_nonce"]),
+    ):
+        def job_knowledge_search_many(*args, **kwargs):
+            kwargs.setdefault("retrieval_mode", job_retrieval_mode)
+            kwargs.setdefault("cancelled", cancelled)
+            return job_knowledge_index.search_many(*args, **kwargs)
+
+        def job_knowledge_search_many_batch(requests, **kwargs):
+            kwargs.setdefault("retrieval_mode", job_retrieval_mode)
+            kwargs.setdefault("cancelled", cancelled)
+            return job_knowledge_index.search_many_batch(requests, **kwargs)
+
         prepared = prepare_request_in_background(
             prompt=prompt,
             is_chat=is_chat,
@@ -974,9 +1275,10 @@ if prompt:
             external_tool_context=external_tool_context,
             task_route=task_route,
             format_choice=format_choice,
-            knowledge_index=KNOWLEDGE_INDEX,
+            knowledge_index=job_knowledge_index,
             kb_dir=KB_DIR,
             top_k=top_k,
+            knowledge_retrieval_mode=job_retrieval_mode,
             report=report,
             cancelled=cancelled,
         )
@@ -985,6 +1287,7 @@ if prompt:
             api_key=API_KEY,
             request_timeout=REQUEST_TIMEOUT,
             model=resolved_model,
+            fallback_models=model_routing.get("fallback_models", []),
             reasoning_level=reasoning_level,
             request_messages=prepared["request_messages"],
             temperature=temperature,
@@ -1007,14 +1310,20 @@ if prompt:
             web_tool_enabled=effective_web_enabled,
             full_access=False,
             task_route=task_route,
-            request_approval=lambda request: wait_for_job_approval(job_id, request),
+            request_approval=lambda request: wait_for_job_approval(
+                job_id, request, approval_owner=approval_owner_nonce
+            ),
             source_registrar=lambda items: register_sources(
                 Path(__file__).parent / ".bdbu_data" / "sources.sqlite3", message_key, items
             ),
             checkpoint_database=Path(__file__).parent / ".bdbu_data" / "document_checkpoints.sqlite3",
             knowledge_chunks=prepared["knowledge_chunks"],
-            knowledge_search_many=KNOWLEDGE_INDEX.search_many if not is_chat else None,
+            knowledge_search_many=job_knowledge_search_many if not is_chat else None,
+            knowledge_search_many_batch=(
+                job_knowledge_search_many_batch if not is_chat else None
+            ),
             knowledge_top_k=top_k,
+            knowledge_retrieval_mode=job_retrieval_mode,
             knowledge_rerank_enabled=knowledge_rerank_enabled,
             document_strategy=document_strategy,
             document_assets=prepared["document_assets"],
@@ -1022,7 +1331,10 @@ if prompt:
                 MODEL_PRIORITY_INTERACTIVE if is_chat else MODEL_PRIORITY_STANDARD
             ),
         )
-        result["model_routing"] = model_routing
+        result["model_routing"] = {
+            **model_routing,
+            "actual_model": result.get("actual_model") or resolved_model,
+        }
         if prepared["template_previews"]:
             result["template_previews"] = prepared["template_previews"]
         if prepared["load_errors"]:
@@ -1065,6 +1377,7 @@ if prompt:
         persist_background_result,
         queue_key=BASE_URL,
         conversation_id=message_key,
+        conversation_store_dir=CONVERSATION_DIR,
         model=resolved_model,
         provider=model_capabilities.provider,
         input_items=typed_input_items,

@@ -1,6 +1,10 @@
 ddgs>=9.5.0,<10.0.0
 beautifulsoup4>=4.12.0,<5.0.0
-openai>=1.40.0,<3.0.0
+jsonschema>=4.23.0,<5.0.0
+openai>=1.108.1,<3.0.0
+llama-index-core>=0.14.24,<0.15.0
+llama-index-llms-openai-like>=0.7.2,<0.8.0
+llama-index-retrievers-bm25>=0.7.1,<0.8.0
 openpyxl>=3.1.5,<4.0.0
 pillow>=10.4.0,<13.0.0
 pyautogui>=0.9.54,<1.0.0

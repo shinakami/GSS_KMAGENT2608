@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,8 +19,11 @@ from .computer_use import run_computer_task
 from .document_loader import extract_text
 from .office_toolchain import extract_docx_section_map
 from .web_search import research_web, sources_as_context
-from .workspace_tools import list_workspace, read_text, resolve_inside, run_powershell, run_python, save_text
-from .knowledge_index import KnowledgeIndex
+from .workspace_tools import (
+    list_workspace, read_text, resolve_inside, run_powershell, run_python,
+    save_text_path,
+)
+from .knowledge_index import shared_knowledge_index
 
 
 class ToolApprovalRequired(PermissionError):
@@ -48,6 +52,7 @@ class ToolContext:
     source_registrar: Callable[[list[dict]], list[dict]] | None = None
     docx_templates: list[dict] = field(default_factory=list)
     web_mode: str = "deep"
+    knowledge_retrieval_mode: str = "off"
     allowed_tools: set[str] | None = None
     artifacts: list[dict] = field(default_factory=list)
     sources: list[dict] = field(default_factory=list)
@@ -196,7 +201,10 @@ def validate_tool_arguments(name: str, arguments: dict) -> dict:
 def redact_tool_arguments(name: str, arguments: dict) -> dict:
     """Keep an audit trace without persisting generated source or document bodies."""
     redacted = dict(arguments)
-    for key in ("code", "command", "content"):
+    protected_keys = {"code", "command", "content"}
+    if name == "computer_use":
+        protected_keys.add("task")
+    for key in protected_keys:
         value = redacted.get(key)
         if isinstance(value, str):
             redacted[key] = {
@@ -205,6 +213,61 @@ def redact_tool_arguments(name: str, arguments: dict) -> dict:
                 "characters": len(value),
             }
     return redacted
+
+
+def audit_tool_result(name: str, result: object) -> dict:
+    """Create a durable audit without retaining file contents or command output."""
+    text = str(result)
+    audit: dict[str, object] = {
+        "redacted": True,
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "characters": len(text),
+    }
+    if name in {"run_python", "run_powershell"}:
+        try:
+            execution = json.loads(text)
+        except (TypeError, ValueError):
+            execution = None
+        if isinstance(execution, dict):
+            audit["exit_code"] = execution.get("exit_code")
+            audit["cancel_supported"] = bool(execution.get("cancel_supported"))
+            audit["execution_mode"] = execution.get("execution_mode")
+            for stream_name in ("stdout", "stderr"):
+                stream = str(execution.get(stream_name) or "")
+                audit[f"{stream_name}_characters"] = len(stream)
+                audit[f"{stream_name}_sha256"] = hashlib.sha256(
+                    stream.encode("utf-8")
+                ).hexdigest()
+    return audit
+
+
+def approval_preview(name: str, arguments: dict) -> dict:
+    """Return the exact operation for one-time user review.
+
+    This preview is kept only in the live job object.  Durable traces continue
+    to use :func:`redact_tool_arguments`, so generated source and document
+    bodies do not become a second persistent copy.
+    """
+    preview: dict[str, object] = {
+        "tool": name,
+        "cwd": arguments.get("cwd"),
+        "timeout": arguments.get("timeout"),
+    }
+    if name == "run_python":
+        preview.update({"language": "python", "content": str(arguments.get("code") or "")})
+    elif name == "run_powershell":
+        preview.update({"language": "powershell", "content": str(arguments.get("command") or "")})
+    elif name == "computer_use":
+        preview.update({"language": "text", "content": str(arguments.get("task") or "")})
+    elif name == "write_text_file":
+        preview.update({
+            "language": "text",
+            "path": arguments.get("path"),
+            "content": str(arguments.get("content") or ""),
+        })
+    else:
+        preview.update({"language": "json", "content": json.dumps(arguments, ensure_ascii=False, indent=2)})
+    return preview
 
 
 def parse_tool_call(text: str) -> dict | None:
@@ -253,11 +316,13 @@ def _resolve(context: ToolContext, value: str, must_exist: bool = False) -> Path
 
 
 def _knowledge_search(context: ToolContext, query: str, top_k: int) -> str:
-    index = KnowledgeIndex(context.kb_dir.parent / ".bdbu_data" / "knowledge.sqlite3")
-    index.refresh(context.kb_dir)
+    index = shared_knowledge_index(context.kb_dir.parent / ".bdbu_data" / "knowledge.sqlite3")
+    index.refresh(context.kb_dir, cancelled=context.cancelled)
     selected = index.search_many(
         [query], top_k=max(1, min(30, top_k)), max_chars=70000,
         min_score=0.02, per_source_limit=max(3, min(8, int(top_k) // 2)),
+        retrieval_mode=context.knowledge_retrieval_mode,
+        cancelled=context.cancelled,
     )
     return "\n\n".join(f"來源：{item['source']}\n{item['text']}" for item in selected) or "知識庫沒有符合內容"
 
@@ -287,23 +352,52 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
 
     approval_needed = name in {"run_python", "run_powershell", "computer_use"}
     requested_path = str(arguments.get("path") or arguments.get("cwd") or ".")
+    path_tools = {
+        "list_files", "read_file", "write_text_file", "run_python", "run_powershell"
+    }
+    bound_target: Path | None = None
+    if name in path_tools:
+        bound_target = _resolve(
+            context,
+            requested_path,
+            must_exist=name in {"list_files", "read_file", "run_python", "run_powershell"},
+        )
     if name in {"list_files", "read_file", "write_text_file"}:
-        candidate = Path(requested_path).expanduser()
-        approval_needed = candidate.is_absolute() and not candidate.resolve().is_relative_to(context.workspace.resolve())
+        assert bound_target is not None
+        approval_needed = not bound_target.is_relative_to(context.workspace.resolve())
     if approval_needed:
-        if context.request_approval is None:
-            raise ToolApprovalRequired({
-                "action": name,
-                "summary": f"Agent 要求執行 {name}",
-                "arguments": trace_arguments,
-            })
+        preview = approval_preview(name, arguments)
+        if bound_target is not None:
+            preview["canonical_target"] = str(bound_target)
+            preview["path"] = str(bound_target)
         request = {
             "action": name,
             "summary": f"Agent 要求執行 {name}",
             "arguments": trace_arguments,
+            "canonical_target": str(bound_target) if bound_target is not None else None,
+            "preview": preview,
         }
+        if context.request_approval is None:
+            raise ToolApprovalRequired(request)
         if not context.request_approval(request):
             raise PermissionError(f"使用者已拒絕操作：{name}")
+        # Approval and task cancellation can race.  Re-check at the authority
+        # boundary before spawning a process, writing externally, or issuing a
+        # desktop action; a late approval must never resurrect a stopped job.
+        if context.cancelled():
+            raise ChatJobCancelled()
+        if bound_target is not None:
+            rebound = _resolve(
+                context,
+                requested_path,
+                must_exist=name in {"list_files", "read_file", "run_python", "run_powershell"},
+            )
+            canonical_key = os.path.normcase(os.path.abspath(str(bound_target)))
+            rebound_key = os.path.normcase(os.path.abspath(str(rebound)))
+            if canonical_key != rebound_key:
+                raise PermissionError(
+                    "核准後目標路徑已改變；已拒絕執行，請重新發起核准"
+                )
 
     if name == "knowledge_search":
         result = _knowledge_search(context, str(arguments.get("query") or context.task), int(arguments.get("top_k") or 12))
@@ -329,31 +423,52 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
             sources_as_context(current_sources or context.sources) or "沒有找到公開網頁來源"
         )
     elif name == "list_files":
-        root = _resolve(context, str(arguments.get("path") or "."), must_exist=True)
+        root = bound_target
+        assert root is not None
         if not root.is_dir():
             raise ValueError("指定路徑不是資料夾")
         result = json.dumps(list_workspace(root, max_files=500), ensure_ascii=False)
     elif name == "read_file":
-        path = _resolve(context, str(arguments.get("path", "")), must_exist=True)
+        path = bound_target
+        assert path is not None
         result = extract_text(path)
     elif name == "write_text_file":
-        path_value = str(arguments.get("path", ""))
         content = str(arguments.get("content", ""))
-        target = _resolve(context, path_value)
-        if target.is_relative_to(context.workspace.resolve()):
-            saved = save_text(context.workspace, str(target.relative_to(context.workspace.resolve())), content)
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            saved = target
+        target = bound_target
+        assert target is not None
+        relative = (
+            target.relative_to(context.workspace.resolve())
+            if target.is_relative_to(context.workspace.resolve()) else None
+        )
+        saved = save_text_path(
+            target,
+            content,
+            versioned=bool(
+                relative is not None
+                and relative.parts
+                and relative.parts[0].casefold() == "outputs"
+            ),
+        )
         result = f"已儲存：{saved}"
     elif name == "run_python":
-        cwd = _resolve(context, str(arguments.get("cwd") or "."), must_exist=True)
-        execution = run_python(cwd, str(arguments.get("code", "")), timeout=max(1, min(300, int(arguments.get("timeout") or 60))))
+        cwd = bound_target
+        assert cwd is not None
+        execution = run_python(
+            cwd,
+            str(arguments.get("code", "")),
+            timeout=max(1, min(300, int(arguments.get("timeout") or 60))),
+            register_cancel_handler=context.register_cancel_handler,
+        )
         result = json.dumps(execution, ensure_ascii=False)
     elif name == "run_powershell":
-        cwd = _resolve(context, str(arguments.get("cwd") or "."), must_exist=True)
-        execution = run_powershell(cwd, str(arguments.get("command", "")), timeout=max(1, min(300, int(arguments.get("timeout") or 60))))
+        cwd = bound_target
+        assert cwd is not None
+        execution = run_powershell(
+            cwd,
+            str(arguments.get("command", "")),
+            timeout=max(1, min(300, int(arguments.get("timeout") or 60))),
+            register_cancel_handler=context.register_cancel_handler,
+        )
         result = json.dumps(execution, ensure_ascii=False)
     elif name == "create_file":
         requested_name = Path(str(arguments.get("name") or "knowledge_output")).name
@@ -383,7 +498,9 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
             model=context.model,
             reasoning_level=context.reasoning_level,
             task=str(arguments.get("task") or context.task),
-            max_steps=max(1, min(context.computer_use_max_steps, int(arguments.get("max_steps") or context.computer_use_max_steps))),
+            # One approved invocation may perform at most one desktop action.
+            # Further actions require a new tool call and a fresh approval.
+            max_steps=1,
             report=context.report,
             cancelled=context.cancelled,
             register_cancel_handler=context.register_cancel_handler,
@@ -392,5 +509,9 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
         result = json.dumps(computer_result, ensure_ascii=False)
 
     clipped = str(result)[:80000]
-    context.trace.append({"tool": name, "arguments": trace_arguments, "result": clipped[:4000]})
+    context.trace.append({
+        "tool": name,
+        "arguments": trace_arguments,
+        "result": json.dumps(audit_tool_result(name, result), ensure_ascii=False),
+    })
     return clipped

@@ -57,7 +57,7 @@ def test_chapter_grounding_audits_merge_after_file_citations_are_removed():
     assert merged["cited_chunks"] == 1
 
 
-def test_uncited_but_strongly_matching_claim_uses_local_inferred_support():
+def test_uncited_but_strongly_matching_claim_remains_reviewable_not_passed():
     chunks = [{
         "knowledge_id": "K123456789ABC", "chunk_no": 0,
         "source": "policy.docx",
@@ -70,7 +70,80 @@ def test_uncited_but_strongly_matching_claim_uses_local_inferred_support():
         ["inventory"],
     )
 
-    assert audit["status"] == "pass"
+    assert audit["status"] == "needs_review"
     assert audit["inferred_support_claims"] == 1
-    assert audit["uncited_claims"] == 0
+    assert audit["uncited_claims"] == 1
     assert audit["details"][0]["citation_mode"] == "inferred"
+    assert audit["details"][0]["suggested_knowledge_id"] == "K123456789ABC"
+
+
+def test_cited_claim_with_unsupported_number_is_weak_support():
+    chunks = [{
+        "knowledge_id": "K123456789ABC", "chunk_no": 0,
+        "source": "policy.docx", "text": "系統回應時間應低於 5 秒。",
+    }]
+
+    audit = audit_knowledge_grounding(
+        "系統回應時間應低於 1 秒。[K123456789ABC]", chunks
+    )
+
+    assert audit["status"] == "needs_review"
+    assert audit["weak_support_claims"] == 1
+    assert "1 秒" in audit["details"][0]["fact_mismatches"] or "1秒" in audit["details"][0]["fact_mismatches"]
+
+
+def test_multiple_knowledge_ids_in_one_bracket_are_all_resolved():
+    chunks = [
+        {
+            "knowledge_id": "KAAAAAAAAAAAA", "source": "a.docx",
+            "text": "藥品庫存每日監測。",
+        },
+        {
+            "knowledge_id": "KBBBBBBBBBBBB", "source": "b.docx",
+            "text": "異常時發送採購通知。",
+        },
+    ]
+
+    audit = audit_knowledge_grounding(
+        "系統應每日監測藥品庫存，異常時發送採購通知。"
+        "[KAAAAAAAAAAAA, KBBBBBBBBBBBB]",
+        chunks,
+    )
+
+    assert audit["invalid_citations"] == 0
+    assert audit["cited_chunks"] == 2
+    assert audit["supported_claims"] == 1
+
+
+def test_table_protocol_lines_and_headers_are_not_claims():
+    chunks = [{
+        "knowledge_id": "KAAAAAAAAAAAA", "source": "a.docx",
+        "text": "功能編號 F01 為庫存預警。",
+    }]
+    content = (
+        "[[SECTION:functions]]\n[[TABLE:features]]\n"
+        "功能編號 | 功能說明\n--- | ---\n"
+        "F01 | 庫存預警 [KAAAAAAAAAAAA]\n[[END_TABLE]]"
+    )
+
+    audit = audit_knowledge_grounding(content, chunks, ["functions"])
+
+    assert audit["claim_units"] == 1
+    assert audit["supported_claims"] == 1
+    assert audit["status"] == "pass"
+
+
+def test_chinese_adjacent_numbers_dates_and_codes_are_checked():
+    chunks = [{
+        "knowledge_id": "KAAAAAAAAAAAA", "source": "sla.docx",
+        "text": "CP4111F03 規定回應時間低於5秒，期限為2026年12月31日。",
+    }]
+
+    audit = audit_knowledge_grounding(
+        "CP4111F03 規定回應時間低於1秒，期限為2026年12月31日。[KAAAAAAAAAAAA]",
+        chunks,
+    )
+
+    assert audit["weak_support_claims"] == 1
+    assert "1秒" in audit["details"][0]["fact_mismatches"]
+    assert "cp4111f03" not in audit["details"][0]["fact_mismatches"]
