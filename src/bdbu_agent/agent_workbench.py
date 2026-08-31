@@ -179,7 +179,12 @@ def render_agent_workbench(
                         with st.expander("網路來源"):
                             for source_index, source in enumerate(step["sources"], 1):
                                 citation_id = source.get("citation_id", source_index)
-                                st.markdown(f"[S{citation_id}] [{source['title']}]({source['url']})｜品質 {source.get('quality_label', '未評分')} {source.get('quality_score', '')}")
+                                st.markdown(
+                                    f"[S{citation_id}] [{source['title']}]({source['url']})"
+                                    f"｜品質 {source.get('quality_label', '未評分')} {source.get('quality_score', '')}"
+                                    f"｜採用 {source.get('adoption_status', 'legacy')}"
+                                    f"｜矛盾 {source.get('conflict_status', 'clear')}"
+                                )
                     if step.get("research_plans"):
                         with st.expander("多查詢研究計畫"):
                             st.json(step["research_plans"])

@@ -157,3 +157,61 @@ def test_json_wrapper_repair_is_deterministic_and_markdown_fallback_is_forbidden
             expected_sections=sections,
             allow_legacy_fallback=True,
         )
+
+
+def test_structured_payload_repairs_only_unique_contract_metadata():
+    sections = [{"section_id": "SEC-001", "title": "系統安全設計"}]
+    tables = [{
+        "table_id": "security-controls",
+        "title": "安全控制措施",
+        "section_id": "SEC-001",
+        "required": True,
+        "fields": [
+            {"field_id": "control_id", "title": "控制編號"},
+            {"field_id": "description", "title": "控制說明"},
+        ],
+    }]
+    content = json.dumps({
+        "sections": [{
+            "section_id": "系統安全設計",
+            "blocks": [{
+                "type": "table",
+                "table_id": "安全控制措施",
+                "headers": ["控制編號", "控制說明"],
+                "rows": [{"控制編號": "SEC-01", "控制說明": "完整安全需求"}],
+            }],
+        }],
+    }, ensure_ascii=False)
+
+    document = parse_structured_document_ir(
+        content,
+        expected_sections=sections,
+        allowed_tables=tables,
+    )
+
+    assert document.schema_version == 2
+    assert document.sections[0].section_id == "SEC-001"
+    block = document.sections[0].blocks[0]
+    assert block.table_id == "security-controls"
+    assert block.headers == ["control_id", "description"]
+    assert block.rows == [["SEC-01", "完整安全需求"]]
+    assert {item["kind"] for item in document.metadata["protocol_repairs"]} == {
+        "schema_version", "section_alias", "table_alias", "field_aliases", "table_row_objects",
+    }
+
+
+def test_structured_payload_does_not_guess_ambiguous_section_alias():
+    sections = [
+        {"section_id": "SEC-A", "title": "共同標題"},
+        {"section_id": "SEC-B", "title": "共同標題"},
+    ]
+    content = json.dumps({
+        "schema_version": 2,
+        "sections": [{
+            "section_id": "共同標題",
+            "blocks": [{"type": "paragraph", "text": "內容"}],
+        }],
+    }, ensure_ascii=False)
+
+    with pytest.raises(ValueError, match="JSON Schema validation failed"):
+        parse_structured_document_ir(content, expected_sections=sections)

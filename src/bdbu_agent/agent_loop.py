@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
@@ -11,6 +12,7 @@ from openai import OpenAI
 from .chat_jobs import ChatJobCancelled, emit_progress
 from .llm_client import create_completion
 from .model_adapter import capabilities_for_model, create_native_agent_turn, native_tools_unsupported
+from .response_integrity import audit_response_completeness, join_response_continuation
 from .tool_orchestrator import (
     ToolApprovalRequired,
     ToolContext,
@@ -21,7 +23,14 @@ from .tool_orchestrator import (
     redact_tool_arguments,
     tool_schemas,
 )
-from .web_search import sources_as_context, validate_citations
+from .web_search import (
+    answer_has_substantive_web_content,
+    inherit_scoped_citations,
+    insufficient_evidence_answer,
+    prune_unsupported_claims,
+    sources_as_context,
+    validate_citations,
+)
 
 
 def _stream_text(
@@ -38,33 +47,73 @@ def _stream_text(
 ) -> str:
     if cancelled():
         raise ChatJobCancelled()
-    stream = create_completion(
-        client,
-        reasoning_level,
-        cancelled=cancelled,
-        model=model,
-        fallback_models=fallback_models or [],
-        context_update=context_update,
-        messages=messages,
-        temperature=temperature,
-        stream=True,
-    )
-    close_stream = getattr(stream, "close", lambda: None)
-    register_cancel_handler(close_stream)
-    chunks = []
-    try:
-        for event in stream:
+    base_messages = list(messages)
+    active_messages = base_messages
+    chunks: list[str] = []
+    max_continuations = max(0, min(5, int(os.getenv("BDBU_MAX_OUTPUT_CONTINUATIONS", "3"))))
+    for continuation_no in range(max_continuations + 1):
+        segment_chunks: list[str] = []
+        stream = create_completion(
+            client,
+            reasoning_level,
+            cancelled=cancelled,
+            model=model,
+            fallback_models=fallback_models or [],
+            context_update=context_update,
+            messages=active_messages,
+            temperature=temperature,
+            stream=True,
+        )
+        close_stream = getattr(stream, "close", lambda: None)
+        register_cancel_handler(close_stream)
+        finish_reason = ""
+        try:
+            for event in stream:
+                if cancelled():
+                    raise ChatJobCancelled()
+                choices = list(getattr(event, "choices", None) or [])
+                if not choices:
+                    continue
+                choice = choices[0]
+                if getattr(choice, "finish_reason", None):
+                    finish_reason = str(choice.finish_reason)
+                delta = getattr(choice, "delta", None)
+                text = getattr(delta, "content", None) if delta is not None else None
+                if text:
+                    segment_chunks.append(str(text))
+        except Exception:
             if cancelled():
                 raise ChatJobCancelled()
-            text = event.choices[0].delta.content
-            if text:
-                chunks.append(text)
-    except Exception:
-        if cancelled():
-            raise ChatJobCancelled()
-        raise
-    finally:
-        close_stream()
+            raise
+        finally:
+            close_stream()
+        segment = "".join(segment_chunks)
+        current_text = join_response_continuation("".join(chunks), segment)
+        chunks[:] = [current_text]
+        length_truncated = finish_reason.casefold() in {
+            "length", "max_tokens", "max_completion_tokens"
+        }
+        integrity = audit_response_completeness(current_text)
+        semantic_truncated = finish_reason.casefold() == "stop" and not integrity["complete"]
+        if not length_truncated and not semantic_truncated:
+            return current_text
+        if continuation_no >= max_continuations:
+            issue_text = "、".join(item["message"] for item in integrity.get("issues", []))
+            raise ValueError(
+                f"模型回答連續 {continuation_no + 1} 次未完整結束"
+                + (f"（{issue_text}）" if issue_text else "")
+            )
+        active_messages = [
+            *base_messages,
+            {"role": "assistant", "content": current_text},
+            {
+                "role": "user",
+                "content": (
+                    "請從上一段的中斷處直接接續，不要重複；"
+                    "填完尚未完成的標題、表格或清單，並完成原任務。"
+                ),
+            },
+        ]
     return "".join(chunks)
 
 
@@ -233,8 +282,10 @@ def run_agent_loop(
         )
 
     citation_audit = None
-    if context.sources and final_text.strip():
-        citation_audit = validate_citations(final_text, context.sources)
+    if (context.sources or context.research_plans) and final_text.strip():
+        final_text, inherited_citations = inherit_scoped_citations(final_text)
+        citation_audit = validate_citations(final_text, context.sources, cancelled=context.cancelled)
+        citation_audit["inherited_scoped_citations"] = inherited_citations
         issue_count = citation_audit["uncited_sentences"] + citation_audit["invalid_sentences"]
         if issue_count:
             emit_progress(report, "驗證與修正引用", 82, f"正在修正 {issue_count} 個引用問題")
@@ -264,7 +315,21 @@ def run_agent_loop(
                 register_cancel_handler=register_cancel_handler,
                 context_update=context_update,
             )
-            citation_audit = validate_citations(final_text, context.sources)
+            final_text, repaired_inherited = inherit_scoped_citations(final_text)
+            citation_audit = validate_citations(final_text, context.sources, cancelled=context.cancelled)
+            citation_audit["inherited_scoped_citations"] = (
+                inherited_citations + repaired_inherited
+            )
+            final_text, removed_claims = prune_unsupported_claims(final_text, citation_audit)
+            if removed_claims:
+                citation_audit = validate_citations(final_text, context.sources, cancelled=context.cancelled)
+                citation_audit["inherited_scoped_citations"] = (
+                    inherited_citations + repaired_inherited
+                )
+                citation_audit["removed_claims"] = removed_claims
+            if not answer_has_substantive_web_content(final_text):
+                final_text = insufficient_evidence_answer(context.task, context.sources)
+                citation_audit["status"] = "insufficient_evidence"
 
     try:
         report(final_text, kind="output")

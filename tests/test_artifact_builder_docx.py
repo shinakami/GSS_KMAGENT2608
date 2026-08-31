@@ -7,7 +7,7 @@ from pypdf import PdfReader
 import pytest
 
 from src.bdbu_agent import artifact_builder
-from src.bdbu_agent.artifact_builder import build_artifact, infer_format, infer_formats
+from src.bdbu_agent.artifact_builder import build_artifact, infer_format, infer_formats, wants_artifact
 from src.bdbu_agent.office_toolchain import _render_text_diagnostics, render_preview
 
 
@@ -59,6 +59,13 @@ def test_format_routing_distinguishes_source_from_conversion_target_and_multiple
     assert infer_formats("請輸出 Word 與 PDF") == ["Word 文件 (.docx)", "PDF 文件 (.pdf)"]
 
 
+def test_summary_to_pdf_wording_is_recognized_as_artifact_request():
+    prompt = "請幫我整理需求訪談會議紀錄以及專案工作計畫書，並總結成一份PDF"
+
+    assert wants_artifact(prompt) is True
+    assert infer_format(prompt) == "PDF 文件 (.pdf)"
+
+
 def test_pptx_and_xlsx_do_not_silently_drop_long_or_narrative_content():
     long_lines = [f"第 {index} 個完整重點" for index in range(1, 26)]
     pptx_data, _name, _mime = build_artifact(
@@ -89,6 +96,37 @@ def test_generic_docx_materializes_markdown_table_as_word_table():
     assert [cell.text for cell in document.tables[0].rows[0].cells] == ["欄位", "說明"]
     assert [cell.text for cell in document.tables[0].rows[1].cells] == ["A", "完整內容"]
     assert all(run.bold for cell in document.tables[0].rows[0].cells for run in cell.paragraphs[0].runs)
+
+
+def test_generic_docx_has_formal_bdbu_page_and_typography_defaults():
+    data, _name, _mime = build_artifact(
+        "# 正式報告\n## 執行摘要\n完整內容",
+        "Word 文件 (.docx)",
+        "formal-report",
+    )
+    document = Document(BytesIO(data))
+    normal = document.styles["Normal"]
+    footer_xml = document.sections[0].footer._element.xml
+
+    assert normal.font.name == "Microsoft JhengHei"
+    assert 2.0 <= document.sections[0].top_margin.cm <= 2.4
+    assert "PAGE" in footer_xml
+    assert document.core_properties.author == "BDBU AI 助理"
+    assert document.paragraphs[0].style.name == "Heading 1"
+    assert document.paragraphs[1].style.name == "Heading 2"
+
+
+def test_generic_pdf_has_metadata_hierarchy_and_page_footer():
+    body = "\n".join(["# BDBU 正式報告", "## 執行摘要", *(f"第 {index} 項完整內容" for index in range(120))])
+    data, _name, _mime = build_artifact(body, "PDF 文件 (.pdf)", "formal-report")
+    reader = PdfReader(BytesIO(data))
+    extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
+
+    assert len(reader.pages) >= 2
+    assert reader.metadata.author == "BDBU AI 助理"
+    assert reader.metadata.title == "BDBU 正式報告"
+    assert "第 1 頁" in extracted
+    assert "第 119 項完整內容" in extracted
 
 
 def test_pdf_ttf_failure_uses_validated_cjk_font_not_helvetica(monkeypatch):

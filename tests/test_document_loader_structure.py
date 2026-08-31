@@ -198,3 +198,51 @@ def test_mixed_pdf_ocr_runs_only_for_pages_with_insufficient_text(monkeypatch):
     assert calls == [(2, [2])]
     assert "Page one has a usable text layer." in extracted
     assert "OCR page two" in extracted
+
+
+def test_pure_scanned_pdf_without_ocr_is_rejected_before_indexing(monkeypatch):
+    class FakePage:
+        def extract_text(self, **_kwargs):
+            return ""
+
+    class FakeReader:
+        is_encrypted = False
+
+        def __init__(self, _stream):
+            self.pages = [FakePage(), FakePage()]
+
+    monkeypatch.setattr(document_loader, "PdfReader", FakeReader)
+    monkeypatch.setattr(document_loader, "pdf_ocr_available", lambda: False)
+    monkeypatch.setattr(
+        document_loader,
+        "pdf_ocr_status",
+        lambda: {"message": "缺少 Tesseract 與 chi_tra 語言包"},
+    )
+
+    with pytest.raises(ValueError, match="所有頁面.*無法安全納入知識庫"):
+        extract_text_from_bytes("scan.pdf", b"%PDF-1.7\nmock")
+
+
+def test_mixed_pdf_diagnostic_markers_are_not_indexed(monkeypatch):
+    class FakePage:
+        def __init__(self, text):
+            self.text = text
+
+        def extract_text(self, **_kwargs):
+            return self.text
+
+    class FakeReader:
+        is_encrypted = False
+
+        def __init__(self, _stream):
+            self.pages = [FakePage("這是可正常索引的第一頁文字內容。"), FakePage("")]
+
+    monkeypatch.setattr(document_loader, "PdfReader", FakeReader)
+    monkeypatch.setattr(document_loader, "pdf_ocr_available", lambda: False)
+
+    extracted = extract_text_from_bytes("mixed.pdf", b"%PDF-1.7\nmock")
+    chunks = make_chunks(extracted, "mixed.pdf")
+    indexed = "\n".join(item["text"] for item in chunks)
+
+    assert "可正常索引" in indexed
+    assert "本機 OCR 不可用" not in indexed

@@ -63,6 +63,35 @@ def test_validate_citations_rejects_unsupported_numeric_claim():
     assert "80%" in audit["details"][0]["support"][0]["fact_mismatches"]
 
 
+def test_validate_citations_accepts_formatted_and_derived_market_numbers():
+    sources = [{
+        "citation_id": 1,
+        "title": "官方指數",
+        "url": "https://example.com/index",
+        "full_text": (
+            "日期=20260831；時間=13:33:00；"
+            "昨收指數=46331.45；最新指數=46128.47"
+        ),
+    }]
+
+    audit = web_search.validate_citations(
+        "2026 年 8 月 31 日 13:33，指數由 46,331.45 "
+        "降至 46,128.47，下跌 202.98 點。[S1]",
+        sources,
+        embedding_service=False,
+    )
+
+    assert audit["supported_sentences"] == 1
+    assert audit["contradicted_sentences"] == 0
+
+    formula_audit = web_search.validate_citations(
+        "$46,128.47 - 46,331.45 = -202.98$ [S1]",
+        sources,
+        embedding_service=False,
+    )
+    assert formula_audit["supported_sentences"] == 1
+
+
 def test_validate_citations_checks_chinese_adjacent_sla_and_date_facts():
     sources = [{
         "citation_id": 1,
@@ -99,7 +128,7 @@ def test_validate_citations_accepts_multiple_sources_in_one_bracket():
 def test_research_plan_uses_multiple_queries_and_keeps_existing_ids(monkeypatch):
     def fake_search(query, _max_results):
         suffix = "a" if query == "市場規模" else "b"
-        return [{"title": suffix, "url": f"https://example.com/{suffix}", "snippet": query, "queries": [query]}]
+        return [{"title": suffix, "url": f"https://data.gov.tw/{suffix}", "snippet": query, "queries": [query]}]
 
     monkeypatch.setattr(web_search, "search_web", fake_search)
     monkeypatch.setattr(
@@ -107,7 +136,7 @@ def test_research_plan_uses_multiple_queries_and_keeps_existing_ids(monkeypatch)
         "enrich_sources",
         lambda sources, **_kwargs: [web_search.score_source_quality({**source, "fetch_status": "ok", "full_text": source["snippet"] * 100, "content_chars": 2000}) for source in sources],
     )
-    existing = [{"citation_id": 7, "title": "old", "url": "https://example.com/old", "snippet": "old"}]
+    existing = [{"citation_id": 7, "title": "old", "url": "https://data.gov.tw/old", "snippet": "old"}]
     merged, plan = web_search.research_web(["市場規模", "官方統計"], existing)
 
     assert plan["queries"] == ["市場規模", "官方統計"]
@@ -124,12 +153,12 @@ def test_private_urls_are_blocked_before_fetch():
         raise AssertionError("private URL was not blocked")
 
 
-def test_quick_research_keeps_all_sources_but_fetches_only_eight(monkeypatch):
+def test_quick_research_keeps_candidates_in_audit_but_returns_only_adopted_evidence(monkeypatch):
     monkeypatch.setattr(
         web_search,
         "search_web",
         lambda query, _max: [
-            {"title": f"來源 {index}", "url": f"https://example.com/{index}", "snippet": query, "queries": [query]}
+            {"title": f"來源 {index}", "url": f"https://data.gov.tw/{index}", "snippet": query, "queries": [query]}
             for index in range(20)
         ],
     )
@@ -137,15 +166,103 @@ def test_quick_research_keeps_all_sources_but_fetches_only_eight(monkeypatch):
 
     def fake_enrich(sources, **_kwargs):
         attempted.extend(sources)
-        return [{**item, "fetch_status": "ok", "full_text": item["snippet"] * 100, "content_chars": 2000} for item in sources]
+        return [
+            {
+                **item,
+                "fetch_status": "ok",
+                "full_text": (item["title"] + " " + item["snippet"]) * 100,
+                "content_chars": 2000,
+            }
+            for item in sources
+        ]
 
     monkeypatch.setattr(web_search, "enrich_sources", fake_enrich)
     sources, plan = web_search.research_web(["台灣出生人數"], mode="quick")
 
-    assert len(sources) == 20
+    assert len(sources) == 8
+    assert all(item["adoption_status"] == "adopted" for item in sources)
+    assert plan["candidate_sources"] == 20
+    assert plan["permanent_registry_policy"] == "adopted_evidence_only"
     assert len(attempted) == 8
     assert plan["full_text_attempted"] == 8
     assert plan["metadata_only"] == 12
+
+
+def test_taiwan_market_query_seeds_first_party_apis():
+    queries = web_search.plan_web_queries("請整理今天台股走勢", "quick")
+
+    sources = web_search._official_market_sources(queries)
+
+    assert [item["url"] for item in sources] == [
+        "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_t00.tw%7Cotc_o00.tw&json=1&delay=0",
+        "https://openapi.twse.com.tw/v1/exchangeReport/FMTQIK",
+        "https://www.tpex.org.tw/openapi/v1/tpex_index",
+    ]
+    assert all(item["official_api"] for item in sources)
+
+
+def test_wrong_date_market_article_is_ineligible_but_official_latest_is_kept():
+    queries = ["今天台股走勢 2026-08-31"]
+    values = web_search._apply_temporal_eligibility([
+        {
+            "title": "8月26日台股大漲",
+            "url": "https://example.com/old-news",
+            "full_text": "2026-08-26 台股上漲 600 點。",
+        },
+        {
+            "title": "臺灣證券交易所官方資料",
+            "url": "https://openapi.twse.com.tw/v1/exchangeReport/FMTQIK",
+            "full_text": "最新可得交易日資料。",
+            "official_api": True,
+        },
+    ], queries)
+
+    assert values[0]["temporal_status"] == "rejected_wrong_or_unknown_date"
+    assert values[0]["eligibility_rejection"]
+    assert values[1]["temporal_status"] == "official_latest_available"
+    assert "eligibility_rejection" not in values[1]
+
+
+def test_json_api_payload_becomes_readable_evidence():
+    text, metadata = web_search._extract_json(
+        b'[{"Date":"20260831","TAIEX":"46128.47","Change":"-202.98"}]',
+        "utf-8",
+    )
+
+    assert "日期=20260831" in text
+    assert "發行量加權股價指數=46128.47" in text
+    assert metadata["record_count"] == 1
+
+
+def test_dated_json_records_are_presented_newest_first():
+    text, _metadata = web_search._extract_json(
+        b'[{"Date":"20260828"},{"Date":"20260829"},{"Date":"20260831"}]',
+        "utf-8",
+    )
+
+    assert text.splitlines()[0].endswith("日期=20260831")
+
+
+def test_search_uses_supported_safe_mode_and_discards_unsafe_noise(monkeypatch):
+    calls = []
+
+    class FakeSearch:
+        def __init__(self, **_kwargs):
+            pass
+
+        def text(self, query, **kwargs):
+            calls.append(kwargs)
+            return [
+                {"title": "台股市場官方資料", "href": "https://data.gov.tw/market", "body": "台股市場指數"},
+                {"title": "禁漫天堂", "href": "https://unsafe.invalid/", "body": "H動漫"},
+            ]
+
+    monkeypatch.setattr(web_search, "DDGS", FakeSearch)
+
+    values = web_search.search_web("台股市場")
+
+    assert calls[0]["safesearch"] == "on"
+    assert [item["url"] for item in values] == ["https://data.gov.tw/market"]
 
 
 def test_source_context_respects_total_character_budget():

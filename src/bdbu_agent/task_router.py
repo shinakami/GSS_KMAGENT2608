@@ -10,8 +10,8 @@ DOCUMENT_WORDS = {
     "文件", "檔案", "簡報", "試算表", "報告",
 }
 DOCUMENT_ACTION_WORDS = {
-    "輸出", "產出", "產製", "生成", "製作", "建立", "匯出", "做成", "做一份",
-    "整理成", "撰寫一份",
+    "輸出", "產出", "產製", "生成", "產生", "製作", "建立", "匯出", "做成", "做一份",
+    "整理成", "總結成", "彙整成", "合併成", "另存為", "撰寫一份",
 }
 TEMPLATE_WORDS = {
     "範本", "模板", "套版", "格式相同", "排版相同", "維持格式", "保留格式", "原格式",
@@ -40,6 +40,8 @@ def route_task(
     web_requested: bool,
     attachment_names: list[str] | None = None,
     knowledge_available: bool = False,
+    response_speed: str = "平衡",
+    reasoning_level: str = "中",
 ) -> dict:
     """Choose the lightest pipeline that still satisfies the user's request."""
     attachment_names = attachment_names or []
@@ -56,7 +58,9 @@ def route_task(
         output_requested and _contains_any(prompt, DOCUMENT_WORDS)
     )
     explicitly_needs_web = _contains_any(prompt, WEB_WORDS)
-    deep_research = _contains_any(prompt, DEEP_RESEARCH_WORDS)
+    explicit_deep_research = _contains_any(prompt, DEEP_RESEARCH_WORDS)
+    configured_deep_research = bool(web_requested and response_speed == "完整")
+    deep_research = explicit_deep_research or configured_deep_research
     is_code = _contains_any(prompt, CODE_WORDS)
     reasons = []
 
@@ -92,9 +96,14 @@ def route_task(
         use_agent_loop = deep_research
         recommended_rounds = 6 if deep_research else 1
         reasons.append("使用者已啟用網路搜尋")
-        reasons.append("只擷取最相關來源全文，完整來源清單仍保留" if not deep_research else "使用多查詢與較完整的來源全文研究")
+        reasons.append(
+            "優先讀取最相關來源全文，只有通過證據門檻者進入永久引用表"
+            if not deep_research else "使用多查詢與較完整的來源全文研究"
+        )
         if explicitly_needs_web:
             reasons.append("任務內容包含即時、最新或外部來源需求")
+        if configured_deep_research and not explicit_deep_research:
+            reasons.append("回覆速度設為完整，因此使用深度檢索與完整回答契約")
     elif is_code:
         task_type = "code_task"
         label = "程式任務"
@@ -129,5 +138,8 @@ def route_task(
         "use_agent_loop": use_agent_loop,
         "recommended_rounds": recommended_rounds,
         "citation_validation": use_web,
+        "response_speed": response_speed,
+        "reasoning_level": reasoning_level,
+        "depth_contract": bool(use_web and deep_research),
         "reasons": reasons,
     }

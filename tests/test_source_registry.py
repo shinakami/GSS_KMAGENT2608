@@ -1,6 +1,11 @@
 import sqlite3
 
-from src.bdbu_agent.source_registry import register_sources, resolve_source_version
+from src.bdbu_agent.source_registry import (
+    citation_ids_in_messages,
+    prune_conversation_sources,
+    register_sources,
+    resolve_source_version,
+)
 
 
 def test_source_ids_are_permanent_within_each_conversation(tmp_path):
@@ -118,3 +123,63 @@ def test_legacy_source_registry_migrates_without_losing_the_old_excerpt(tmp_path
     assert legacy["snapshot_text"] == "舊版摘要"
     assert legacy["snapshot_complete"] is False
     assert legacy["origin_content_chars"] == 9000
+
+
+def test_source_registry_remaps_and_restores_selected_web_chunks(tmp_path):
+    database = tmp_path / "sources.sqlite3"
+    registered = register_sources(database, "chat-a", [{
+        "citation_id": 99,
+        "title": "A", "url": "https://example.com/a", "full_text": "complete evidence",
+        "content_chars": len("complete evidence"), "fetch_status": "ok",
+        "evidence_chunks": [{
+            "citation_id": 99, "chunk_id": "S99-C1", "chunk_no": 1,
+            "text": "complete evidence", "fusion_score": 0.9,
+        }],
+    }])[0]
+
+    assert registered["citation_id"] == 1
+    assert registered["evidence_chunks"][0]["chunk_id"] == "S1-C1"
+    restored = resolve_source_version(database, "chat-a", 1)
+    assert restored["evidence_chunks"][0]["chunk_id"] == "S1-C1"
+    assert restored["evidence_chunks"][0]["text"] == "complete evidence"
+
+
+def test_prune_sources_removes_only_unreachable_citations(tmp_path):
+    database = tmp_path / "sources.sqlite3"
+    register_sources(database, "chat-a", [
+        {
+            "url": "https://example.com/keep", "title": "Keep",
+            "full_text": "kept evidence", "fetch_status": "ok",
+            "evidence_chunks": [{"chunk_no": 1, "text": "kept evidence"}],
+        },
+        {
+            "url": "https://example.com/drop", "title": "Drop",
+            "full_text": "dropped evidence", "fetch_status": "ok",
+            "evidence_chunks": [{"chunk_no": 1, "text": "dropped evidence"}],
+        },
+    ])
+    messages = [{
+        "role": "assistant", "content": "保留此主張。[S1]",
+        "sources": [{"citation_id": 1}],
+    }]
+
+    keep = citation_ids_in_messages(messages)
+    removed = prune_conversation_sources(database, "chat-a", keep)
+
+    assert keep == {1}
+    assert removed["source_registry"] == 1
+    assert resolve_source_version(database, "chat-a", 1) is not None
+    assert resolve_source_version(database, "chat-a", 2) is None
+
+
+def test_prune_sources_clears_failed_run_ledger_when_no_message_references_it(tmp_path):
+    database = tmp_path / "sources.sqlite3"
+    register_sources(database, "chat-a", [{
+        "url": "https://example.com/failed", "title": "Failed candidate",
+        "full_text": "temporary evidence", "fetch_status": "ok",
+    }])
+
+    removed = prune_conversation_sources(database, "chat-a", set())
+
+    assert removed["source_registry"] == 1
+    assert resolve_source_version(database, "chat-a", 1) is None

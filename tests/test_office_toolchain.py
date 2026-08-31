@@ -82,10 +82,8 @@ def test_docx_preflight_repairs_duplicate_zero_nonvisual_ids_before_strict_valid
     assert validate_docx_package(audit["compiled_data"])["status"] == "valid"
 
 
-def test_real_cp4111_template_is_repaired_without_mocking_preflight():
-    path = Path(r"C:\Users\shina_chung\Downloads\CP4111F03-系統需求分析規格書v5.1.docx")
-    if not path.is_file():
-        pytest.skip("real CP4111 regression template is unavailable")
+def test_real_cp4111_template_is_repaired_without_mocking_preflight(cp4111_template_path):
+    path = cp4111_template_path
 
     audit = preflight_docx_template(path.read_bytes(), path.name)
 

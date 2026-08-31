@@ -43,7 +43,11 @@ from .input_normalizer import normalize_input_items
 from .llm_client import behavior_instruction
 from .model_adapter import capabilities_for_model
 from .request_preparation import prepare_agent_attachments_in_background
-from .source_registry import register_sources
+from .source_registry import (
+    citation_ids_in_messages,
+    prune_conversation_sources,
+    register_sources,
+)
 from .tool_orchestrator import ToolContext
 
 
@@ -90,26 +94,27 @@ def _render_download(state_dir: Path, artifact: dict, key: str) -> None:
             expected_sha256=str(artifact.get("sha256") or ""),
         )
     if not isinstance(data, bytes):
+        st.caption("檔案已生成並保存；首次點擊會載入並驗證檔案，接著即可下載。")
         if st.button(f"準備下載 {artifact.get('name', '產物')}", key=f"prepare_{key}"):
             try:
+                data = load_artifact_bytes(state_dir, artifact)
                 cache_artifact_bytes(
                     st.session_state,
                     key,
-                    load_artifact_bytes(state_dir, artifact),
+                    data,
                     sha256=str(artifact.get("sha256") or ""),
                 )
-                st.rerun()
             except (OSError, ValueError) as exc:
                 st.error(f"無法讀取產物：{exc}")
-        return
-    st.download_button(
-        f"⬇️ 下載 {artifact.get('name', '產物')}", data=data,
-        file_name=artifact.get("name", "artifact.bin"),
-        mime=artifact.get("mime", "application/octet-stream"), key=f"download_{key}",
-        on_click=lambda cache_key=key: clear_cached_artifact_bytes(
-            st.session_state, cache_key
-        ),
-    )
+    if isinstance(data, bytes):
+        st.download_button(
+            f"⬇️ 下載 {artifact.get('name', '產物')}", data=data,
+            file_name=artifact.get("name", "artifact.bin"),
+            mime=artifact.get("mime", "application/octet-stream"), key=f"download_{key}",
+            on_click=lambda cache_key=key: clear_cached_artifact_bytes(
+                st.session_state, cache_key
+            ),
+        )
 
 
 def render_custom_agent_workspace(
@@ -268,6 +273,10 @@ def render_custom_agent_workspace(
                 ):
                     cancel_chat_job(task.get("last_job_id"))
                     delete_conversation(state_dir, _conversation_key(selected_task_id))
+                    prune_conversation_sources(
+                        state_dir.parent / "sources.sqlite3",
+                        _conversation_key(selected_task_id),
+                    )
                     _remove_task_files(workspace_root, selected_task_id)
                     store.delete_task(selected_task_id)
                     remaining_tasks = store.list_tasks(profile["agent_id"])
@@ -318,6 +327,10 @@ def render_custom_agent_workspace(
                         cancel_chat_job(profile_task.get("last_job_id"))
                     for task_id in store.delete_profile(profile["agent_id"]):
                         delete_conversation(state_dir, _conversation_key(task_id))
+                        prune_conversation_sources(
+                            state_dir.parent / "sources.sqlite3",
+                            _conversation_key(task_id),
+                        )
                         _remove_task_files(workspace_root, task_id)
                     replacement_profile, replacement_task = store.ensure_default(active_model)
                     st.session_state.custom_agent_id = replacement_profile["agent_id"]
@@ -342,7 +355,12 @@ def render_custom_agent_workspace(
                 with st.expander(f"網路來源（{len(message['sources'])}）"):
                     for index, source in enumerate(message["sources"], 1):
                         citation_id = source.get("citation_id", index)
-                        st.markdown(f"[S{citation_id}] [{source.get('title', source.get('url'))}]({source.get('url')})")
+                        st.markdown(
+                            f"[S{citation_id}] [{source.get('title', source.get('url'))}]({source.get('url')})"
+                            f" ｜品質 {source.get('quality_score', 'N/A')}"
+                            f" ｜採用 {source.get('adoption_status', 'legacy')}"
+                            f" ｜矛盾 {source.get('conflict_status', 'clear')}"
+                        )
             if message.get("tool_trace"):
                 with st.expander(f"工具執行紀錄（{len(message['tool_trace'])}）"):
                     for trace in message["tool_trace"]:
@@ -366,6 +384,11 @@ def render_custom_agent_workspace(
                                 message_key,
                                 str(message.get("job_id") or ""),
                                 message_id=message.get("id"),
+                            )
+                            prune_conversation_sources(
+                                state_dir.parent / "sources.sqlite3",
+                                message_key,
+                                citation_ids_in_messages(st.session_state[message_key]),
                             )
                             st.session_state[f"pending_agent_prompt_{selected_task_id}"] = edited.strip()
                             st.session_state[f"pending_agent_paths_{selected_task_id}"] = message.get("task_input_paths", [])
@@ -432,6 +455,11 @@ def render_custom_agent_workspace(
             st.error(f"任務執行失敗：{snapshot.get('error')}")
             if st.button("清除失敗狀態並繼續對話", key=f"agent_clear_failed_{job_id}"):
                 forget_chat_job(job_id)
+                prune_conversation_sources(
+                    state_dir.parent / "sources.sqlite3",
+                    message_key,
+                    citation_ids_in_messages(load_conversation(state_dir, message_key)),
+                )
                 store.update_task(selected_task_id, status="failed", last_job_id=None)
                 st.rerun()
 

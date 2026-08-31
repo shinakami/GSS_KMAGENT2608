@@ -11,6 +11,10 @@ from openai import OpenAI
 from src.bdbu_agent.custom_agent_workspace import render_custom_agent_workspace
 from src.bdbu_agent.artifact_builder import FORMAT_INFO, wants_artifact
 from src.bdbu_agent.document_loader import SUPPORTED_TYPES, save_uploaded_file
+from src.bdbu_agent.ocr_service import (
+    clear_pdf_ocr_status_cache,
+    pdf_ocr_status,
+)
 from src.bdbu_agent.attachment_staging import AttachmentStagingError, stage_uploaded_files
 from src.bdbu_agent.artifact_download_cache import (
     cache_artifact_bytes,
@@ -57,7 +61,11 @@ from src.bdbu_agent.knowledge_index import (
 )
 from src.bdbu_agent.input_normalizer import normalize_input_items, resolve_attachment_role as resolve_role_choice
 from src.bdbu_agent.model_adapter import capabilities_for_model
-from src.bdbu_agent.source_registry import register_sources
+from src.bdbu_agent.source_registry import (
+    citation_ids_in_messages,
+    prune_conversation_sources,
+    register_sources,
+)
 from src.bdbu_agent.request_preparation import prepare_request_in_background
 from src.bdbu_agent.model_router import AUTO_MODEL, select_model_for_task
 
@@ -77,6 +85,7 @@ KB_DIR.mkdir(exist_ok=True)
 AGENT_WORKSPACE = Path(__file__).parent / "agent_workspace"
 AGENT_WORKSPACE.mkdir(exist_ok=True)
 CONVERSATION_DIR = Path(__file__).parent / ".bdbu_data" / "conversations"
+SOURCE_DATABASE = Path(__file__).parent / ".bdbu_data" / "sources.sqlite3"
 TASK_INPUT_DIR = Path(__file__).parent / ".bdbu_data" / "task_inputs"
 TASK_INPUT_DIR.mkdir(parents=True, exist_ok=True)
 configure_job_store(Path(__file__).parent / ".bdbu_data" / "jobs.sqlite3")
@@ -204,18 +213,19 @@ def render_artifact_download(artifact: dict, key: str) -> None:
                 expected_sha256=str(artifact.get("sha256") or ""),
             )
         if not isinstance(data, bytes):
+            st.caption("檔案已生成並安全保存；首次點擊會載入並驗證檔案，接著即可下載。")
             if st.button(f"準備下載 {artifact['name']}", key=f"prepare_{key}"):
                 try:
+                    data = load_artifact_bytes(CONVERSATION_DIR, artifact)
                     cache_artifact_bytes(
                         st.session_state,
                         key,
-                        load_artifact_bytes(CONVERSATION_DIR, artifact),
+                        data,
                         sha256=str(artifact.get("sha256") or ""),
                     )
-                    st.rerun()
                 except (OSError, ValueError) as exc:
                     st.error(f"無法讀取產物：{exc}")
-        else:
+        if isinstance(data, bytes):
             st.download_button(
                 f"⬇️ 下載 {artifact['name']}", data=data, file_name=artifact["name"],
                 mime=artifact.get("mime", "application/octet-stream"), key=f"download_{key}",
@@ -414,6 +424,7 @@ def delete_current_general_chat() -> None:
     cancel_chat_job(job_id)
     forget_chat_job(job_id)
     delete_conversation(CONVERSATION_DIR, conversation_key)
+    prune_conversation_sources(SOURCE_DATABASE, conversation_key)
     st.session_state.pop(conversation_key, None)
     remaining = mutate_state(
         CONVERSATION_DIR,
@@ -602,6 +613,38 @@ with st.sidebar:
             st.session_state.uploader_version += 1
             st.rerun()
         st.caption(f"目前共 {len(kb_files)} 個知識庫檔案")
+        ocr_status = pdf_ocr_status()
+        if ocr_status["available"]:
+            st.caption("掃描 PDF OCR：" + ocr_status["message"])
+        else:
+            st.info(
+                "掃描 PDF OCR 未就緒（只影響純圖片掃描 PDF）。"
+                "一般含文字層的 PDF 仍可正常使用。"
+            )
+        with st.expander("PDF OCR 環境診斷", expanded=False):
+            tesseract_status = ocr_status["tesseract"]
+            pdftoppm_status = ocr_status["pdftoppm"]
+            st.write(
+                f"Tesseract：{'可用' if tesseract_status['available'] else '缺少'}"
+                + (f"（{tesseract_status.get('version') or tesseract_status.get('path')}）"
+                   if tesseract_status["available"] else "")
+            )
+            st.write(
+                f"Poppler pdftoppm：{'可用' if pdftoppm_status['available'] else '缺少'}"
+            )
+            st.write(
+                "OCR 語言包："
+                + ("、".join(ocr_status["installed_languages"]) or "無法讀取")
+            )
+            st.write(
+                f"設定：{ocr_status['languages']}，{ocr_status['dpi']} DPI，"
+                f"單次上限 {ocr_status['max_pages']} 頁"
+            )
+            for issue in ocr_status["issues"]:
+                st.error(issue["message"])
+            if st.button("PDF OCR 重新檢查", use_container_width=True):
+                clear_pdf_ocr_status_cache()
+                st.rerun()
 
         st.subheader("🔎 知識檢索引擎")
         retrieval_mode_labels = {
@@ -686,7 +729,15 @@ with st.sidebar:
         use_container_width=True,
     )
     temperature = st.slider("Temperature", 0.0, 2.0, step=0.1, key=f"temperature_{settings_scope}")
-    response_speed = st.select_slider("回覆速度", options=["快速", "平衡", "完整"], key=f"response_speed_{settings_scope}")
+    response_speed = st.select_slider(
+        "回覆速度",
+        options=["快速", "平衡", "完整"],
+        key=f"response_speed_{settings_scope}",
+        help=(
+            "完整模式會在網路任務中使用深度多查詢檢索，並檢查結論、關鍵證據、"
+            "分析與推論、限制與後續觀察是否齊全；所需時間會高於快速或平衡模式。"
+        ),
+    )
     reasoning_level = st.select_slider("推理程度", options=["低", "中", "高"], key=f"reasoning_level_{settings_scope}")
     web_enabled = st.toggle("🌐 自動搜尋網路", key=f"web_enabled_{settings_scope}", help="搜尋公開網頁並在回答下方提供可點擊來源。")
     web_result_count = None
@@ -811,6 +862,32 @@ for message_index, message in enumerate(messages):
         if message.get("model_routing"):
             routing = message["model_routing"]
             st.caption(f"模型路由：{routing.get('selected', '')}｜{routing.get('reason', '')}")
+        if message.get("generation_audit"):
+            generation = message["generation_audit"]
+            continuations = int(generation.get("continuations", 0) or 0)
+            finish_reasons = " → ".join(generation.get("finish_reasons", []) or ["未回報"])
+            status = "完整" if generation.get("complete", True) else "可能截斷"
+            st.caption(
+                f"輸出完整性：{status}｜服務端結束原因：{finish_reasons}"
+                + (f"｜已自動接續 {continuations} 次" if continuations else "")
+            )
+        if message.get("response_depth_audit", {}).get("required"):
+            depth = message["response_depth_audit"]
+            depth_status = "完整" if depth.get("complete") else "仍需補強"
+            expansions = sum(
+                1 for item in depth.get("attempts", []) if item.get("phase") == "expanded"
+            )
+            missing = "、".join(
+                item.get("message", "") for item in depth.get("issues", [])
+                if item.get("message")
+            )
+            st.caption(
+                f"回答深度：{depth_status}｜公開分析 {depth.get('public_reasoning_units', 0)} 個單位"
+                f"｜引用證據 {depth.get('evidence_claims', 0)} 個單位"
+                + (f"｜已自動補強 {expansions} 次" if expansions else "")
+            )
+            if missing:
+                st.warning("完整回答仍缺少：" + missing)
         if message.get("template_previews"):
             with st.expander(f"🧩 範本編譯預覽（{len(message['template_previews'])}）"):
                 for preview in message["template_previews"]:
@@ -846,10 +923,17 @@ for message_index, message in enumerate(messages):
                             else f"截斷快照（{int(source.get('source_snapshot_chars') or 0):,} 字）"
                         )
                     integrity = f"｜{snapshot_label}" if snapshot_label else ""
+                    adoption = source.get("adoption_status", "legacy")
+                    conflict = source.get("conflict_status", "clear")
                     st.markdown(
                         f"**[S{citation_id}{version_label}] [{source['title']}]({source['url']})**  \n"
-                        f"{quality}｜{fetch}{integrity}  \n{source.get('snippet', '')}"
+                        f"{quality}｜{fetch}{integrity}｜採用：{adoption}｜矛盾：{conflict}  \n"
+                        f"{source.get('snippet', '')}"
                     )
+                    if source.get("quality_dimensions"):
+                        st.caption("五維品質：" + "｜".join(
+                            f"{key} {value}" for key, value in source["quality_dimensions"].items()
+                        ))
         if message.get("research_plans"):
             with st.expander(f"🧭 多查詢研究計畫（{len(message['research_plans'])}）"):
                 for plan_index, plan in enumerate(message["research_plans"], 1):
@@ -894,6 +978,11 @@ for message_index, message in enumerate(messages):
                             message_key,
                             str(message.get("job_id") or ""),
                             message_id=message.get("id"),
+                        )
+                        prune_conversation_sources(
+                            SOURCE_DATABASE,
+                            message_key,
+                            citation_ids_in_messages(st.session_state[message_key]),
                         )
                         st.session_state[f"pending_edit_{message_key}"] = edited_prompt.strip()
                         st.session_state[f"retry_paths_{message_key}"] = message.get("task_input_paths", [])
@@ -999,6 +1088,11 @@ def render_active_response() -> None:
                     st.session_state[message_key] = remove_conversation_job(
                         CONVERSATION_DIR, message_key, job_id
                     )
+                    prune_conversation_sources(
+                        SOURCE_DATABASE,
+                        message_key,
+                        citation_ids_in_messages(st.session_state[message_key]),
+                    )
                     st.session_state[f"pending_edit_{message_key}"] = failed_user.get("prompt", failed_user["content"])
                     st.session_state[f"retry_paths_{message_key}"] = failed_user.get("task_input_paths", [])
                     st.session_state[f"retry_roles_{message_key}"] = failed_user.get("task_input_roles", {})
@@ -1075,6 +1169,8 @@ if prompt:
         web_requested=web_enabled,
         attachment_names=attachment_names,
         knowledge_available=bool(kb_files),
+        response_speed=response_speed,
+        reasoning_level=reasoning_level,
     )
     if is_chat:
         task_route = {**task_route, "use_agent_loop": False, "recommended_rounds": 1}
@@ -1314,7 +1410,7 @@ if prompt:
                 job_id, request, approval_owner=approval_owner_nonce
             ),
             source_registrar=lambda items: register_sources(
-                Path(__file__).parent / ".bdbu_data" / "sources.sqlite3", message_key, items
+                SOURCE_DATABASE, message_key, items
             ),
             checkpoint_database=Path(__file__).parent / ".bdbu_data" / "document_checkpoints.sqlite3",
             knowledge_chunks=prepared["knowledge_chunks"],
@@ -1330,6 +1426,7 @@ if prompt:
             model_priority=(
                 MODEL_PRIORITY_INTERACTIVE if is_chat else MODEL_PRIORITY_STANDARD
             ),
+            response_speed=response_speed,
         )
         result["model_routing"] = {
             **model_routing,

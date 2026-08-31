@@ -2,9 +2,6 @@ import csv
 import hashlib
 import json
 import re
-import shutil
-import subprocess
-import tempfile
 import uuid
 import zipfile
 from collections import Counter
@@ -21,6 +18,11 @@ from pypdf import PdfReader
 from charset_normalizer import from_bytes
 
 from .input_preflight import validate_file_payload
+from .ocr_service import (
+    ocr_pdf_pages,
+    pdf_ocr_available,
+    pdf_ocr_status,
+)
 
 
 SUPPORTED_TYPES = ["pdf", "docx", "pptx", "xlsx", "csv", "txt", "md", "json"]
@@ -35,24 +37,10 @@ _OFFICE_REQUIRED_PART = {
     ".pptx": "ppt/presentation.xml",
     ".xlsx": "xl/workbook.xml",
 }
-
-
-def _find_local_tool(name: str, candidates: list[str]) -> str | None:
-    discovered = shutil.which(name)
-    return discovered or next((item for item in candidates if Path(item).is_file()), None)
-
-
-def pdf_ocr_available() -> bool:
-    tesseract = _find_local_tool("tesseract", [
-        "C:/Program Files/Tesseract-OCR/tesseract.exe",
-        "C:/Program Files (x86)/Tesseract-OCR/tesseract.exe",
-        "/opt/homebrew/bin/tesseract",
-        "/usr/local/bin/tesseract",
-    ])
-    pdftoppm = _find_local_tool("pdftoppm", [
-        str(Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/poppler/Library/bin/pdftoppm.exe"),
-    ])
-    return bool(tesseract and pdftoppm)
+_OCR_DIAGNOSTIC_RE = re.compile(
+    r"^\[(?:此頁\s*)?(?:OCR\s+失敗|文字層不足|未辨識出文字)[^\]]*\]$",
+    re.IGNORECASE,
+)
 
 
 def _preflight_office_zip(name: str, data: bytes) -> dict:
@@ -119,52 +107,7 @@ def _ocr_pdf(
     page_count: int,
     page_numbers: list[int] | None = None,
 ) -> list[str]:
-    requested_pages = list(page_numbers or range(1, page_count + 1))
-    if len(requested_pages) > 100:
-        raise ValueError("掃描 PDF 超過 100 頁 OCR 安全上限，請先拆分檔案")
-    if any(page < 1 or page > page_count for page in requested_pages):
-        raise ValueError("PDF OCR 頁碼超出文件範圍")
-    tesseract = _find_local_tool("tesseract", [
-        "C:/Program Files/Tesseract-OCR/tesseract.exe",
-        "C:/Program Files (x86)/Tesseract-OCR/tesseract.exe",
-        "/opt/homebrew/bin/tesseract",
-        "/usr/local/bin/tesseract",
-    ])
-    pdftoppm = _find_local_tool("pdftoppm", [
-        str(Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/poppler/Library/bin/pdftoppm.exe"),
-    ])
-    if not tesseract or not pdftoppm:
-        raise ValueError("PDF 沒有可用文字層，且本機尚未安裝 Tesseract OCR")
-    with tempfile.TemporaryDirectory(prefix="bdbu_pdf_ocr_") as temp_name:
-        temp = Path(temp_name)
-        source = temp / "source.pdf"
-        source.write_bytes(data)
-        pages = []
-        for page_number in requested_pages:
-            prefix = temp / f"page-{page_number}"
-            rendered = subprocess.run(
-                [
-                    pdftoppm, "-png", "-r", "200", "-f", str(page_number),
-                    "-l", str(page_number), "-singlefile", str(source), str(prefix),
-                ],
-                capture_output=True, text=True, timeout=120,
-            )
-            image = prefix.with_suffix(".png")
-            if rendered.returncode != 0 or not image.is_file():
-                raise ValueError("PDF OCR 前置渲染失敗：" + (rendered.stderr or rendered.stdout))
-            completed = subprocess.run(
-                [tesseract, str(image), "stdout", "-l", "chi_tra+eng"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-            )
-            if completed.returncode != 0:
-                completed = subprocess.run(
-                    [tesseract, str(image), "stdout", "-l", "eng"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-                )
-            if completed.returncode != 0:
-                raise ValueError("Tesseract OCR 失敗：" + (completed.stderr or completed.stdout))
-            pages.append(completed.stdout.strip())
-        return pages
+    return ocr_pdf_pages(data, page_count, page_numbers)
 
 
 def _docx_supplementary_text(data: bytes) -> list[str]:
@@ -468,6 +411,7 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
             index for index, text in enumerate(pages, 1)
             if len(re.sub(r"\s+", "", text)) < 8
         ]
+        ocr_errors: list[str] = []
         if low_text_pages:
             if pdf_ocr_available():
                 try:
@@ -479,6 +423,7 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
                             pages[page_number - 1] = "[此頁未辨識出文字]"
                 except Exception as exc:
                     detail = re.sub(r"\s+", " ", str(exc)).strip()[:180]
+                    ocr_errors.append(detail)
                     for page_number in low_text_pages:
                         original = pages[page_number - 1].strip()
                         marker = f"[此頁 OCR 失敗：{detail}]"
@@ -488,6 +433,20 @@ def extract_text_from_bytes(name: str, data: bytes) -> str:
                     original = pages[page_number - 1].strip()
                     marker = "[此頁文字層不足；本機 OCR 不可用]"
                     pages[page_number - 1] = f"{original}\n{marker}".strip()
+        usable_pages = [
+            text for text in pages
+            if len(re.sub(r"\s+", "", "\n".join(
+                line for line in text.splitlines()
+                if not _OCR_DIAGNOSTIC_RE.fullmatch(line.strip())
+            ))) >= 8
+        ]
+        if low_text_pages and not usable_pages:
+            status = pdf_ocr_status()
+            detail = ocr_errors[0] if ocr_errors else status.get("message", "OCR 不可用")
+            raise ValueError(
+                "PDF 所有頁面皆缺少可用文字層，無法安全納入知識庫："
+                + str(detail)
+            )
         return "\n\n".join(f"[第 {index + 1} 頁]\n{text}" for index, text in enumerate(pages))
     if suffix == ".docx":
         _preflight_office_zip(name, data)
@@ -587,6 +546,8 @@ def make_chunks(text: str, source: str, chunk_size: int = 1800, overlap: int = 2
     current: list[str] = []
     for line in text.splitlines():
         stripped = line.strip()
+        if _OCR_DIAGNOSTIC_RE.fullmatch(stripped):
+            continue
         if structural_marker.match(stripped) and current:
             blocks.append("\n".join(current).strip())
             current = []
@@ -597,6 +558,10 @@ def make_chunks(text: str, source: str, chunk_size: int = 1800, overlap: int = 2
             current = []
     if current:
         blocks.append("\n".join(current).strip())
+    blocks = [
+        block for block in blocks
+        if not re.fullmatch(r"\[第\s*\d+\s*頁\]", block.strip(), re.IGNORECASE)
+    ]
 
     def split_long(value: str) -> list[str]:
         parts: list[str] = []

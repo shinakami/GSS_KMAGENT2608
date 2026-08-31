@@ -12,6 +12,7 @@ from llama_index.core.schema import TextNode
 from llama_index.retrievers.bm25 import BM25Retriever
 
 from .embedding_service import shared_embedding_service
+from .web_evidence_index import WebEvidenceIndex
 
 
 def _bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -192,8 +193,10 @@ def _configured_embedding_service():
 
 
 def _adoption(source: dict) -> tuple[str, list[str]]:
-    threshold = _bounded_int("BDBU_WEB_MIN_QUALITY_SCORE", 50, 0, 100)
+    threshold = _bounded_int("BDBU_WEB_MIN_QUALITY_SCORE", 60, 0, 100)
     reasons: list[str] = []
+    if source.get("eligibility_rejection"):
+        return "rejected", [str(source["eligibility_rejection"])]
     if source.get("fetch_status") != "ok":
         return "catalog_only", ["未取得可驗證全文"]
     if not source.get("evidence_chunks"):
@@ -211,22 +214,56 @@ def rank_web_evidence(
     *,
     mode: str = "deep",
     embedding_service=None,
+    evidence_index: WebEvidenceIndex | None = None,
     cancelled=lambda: False,
 ) -> tuple[list[dict], dict]:
     """Rank fetched page chunks with BM25 + embedding RRF and gate adoption."""
     started = time.perf_counter()
-    chunks = [chunk for source in sources for chunk in segment_web_source(source)]
+    index = evidence_index or WebEvidenceIndex()
+    chunks: list[dict] = []
+    index_status = "ready"
+    index_error = ""
+    for source in sources:
+        try:
+            chunks.extend(index.load_or_index(
+                source, lambda source=source: segment_web_source(source), _tokens
+            ))
+        except Exception as exc:
+            index_status = "fallback_memory"
+            index_error = str(exc)[:300]
+            chunks.extend(segment_web_source(source))
     segmentation_ms = (time.perf_counter() - started) * 1000
     candidate_count = min(len(chunks), 32 if mode == "quick" else 64)
     bm25_started = time.perf_counter()
-    bm25 = _bm25_rank(chunks, queries, candidate_count) if chunks else []
+    try:
+        bm25 = index.bm25_search(chunks, queries, _tokens, candidate_count) if chunks else []
+    except Exception as exc:
+        index_status = "fallback_memory"
+        index_error = str(exc)[:300]
+        bm25 = _bm25_rank(chunks, queries, candidate_count) if chunks else []
+    query_token_sets = [set(_tokens(query)) for query in queries if _tokens(query)]
+    # Chinese bigram queries become long after date anchoring and query
+    # expansion. 0.12 rejected first-party index APIs that shared several exact
+    # market terms; 0.08 remains an absolute non-zero gate without that failure.
+    minimum_lexical = _bounded_float("BDBU_WEB_MIN_LEXICAL_SCORE", 0.08, 0.0, 1.0)
+    for item in bm25:
+        chunk_tokens = set(_tokens(f"{item.get('title', '')} {item.get('text', '')}"))
+        item["lexical_score"] = round(max(
+            (len(chunk_tokens & query_tokens) / max(1, len(query_tokens)) for query_tokens in query_token_sets),
+            default=0.0,
+        ), 6)
+    bm25 = [item for item in bm25 if float(item["lexical_score"]) >= minimum_lexical]
+    for rank, item in enumerate(bm25, 1):
+        item["bm25_rank"] = rank
     bm25_ms = (time.perf_counter() - bm25_started) * 1000
 
     embedding_status = "disabled"
     embedding_error = ""
     embedding_audit: dict = {}
     semantic_ranked: list[dict] = []
-    service = embedding_service if embedding_service is not None else _configured_embedding_service()
+    service = None if embedding_service is False else (
+        embedding_service if embedding_service is not None else _configured_embedding_service()
+    )
     semantic_limit = _bounded_int("BDBU_WEB_EMBEDDING_CANDIDATES", 128, 8, 512)
     # Semantic retrieval must not be restricted to BM25 hits; otherwise RRF is
     # only a lexical re-ranker and cannot rescue synonym/paraphrase matches.
@@ -238,16 +275,30 @@ def rank_web_evidence(
         if cancelled():
             raise InterruptedError("web evidence ranking cancelled")
         try:
-            query_text = "\n".join(queries)[:4000]
             query_vectors, query_audit = service.embed_many(
-                [query_text], input_kind="query", cancelled=cancelled
+                [str(query)[:2000] for query in queries], input_kind="query", cancelled=cancelled
             )
             chunk_vectors, chunk_audit = service.embed_many(
                 [item["text"] for item in semantic_pool], input_kind="text", cancelled=cancelled
             )
             semantic_ranked = [
-                {**item, "semantic_score": max(0.0, _cosine(query_vectors[0], vector))}
+                {
+                    **item,
+                    "semantic_query_scores": [
+                        round(max(0.0, _cosine(query_vector, vector)), 6)
+                        for query_vector in query_vectors
+                    ],
+                    "semantic_score": max(
+                        (max(0.0, _cosine(query_vector, vector)) for query_vector in query_vectors),
+                        default=0.0,
+                    ),
+                }
                 for item, vector in zip(semantic_pool, chunk_vectors)
+            ]
+            minimum_semantic = _bounded_float("BDBU_WEB_MIN_SEMANTIC_SCORE", 0.45, 0.0, 1.0)
+            semantic_ranked = [
+                item for item in semantic_ranked
+                if float(item["semantic_score"]) >= minimum_semantic
             ]
             semantic_ranked.sort(
                 key=lambda item: (-float(item["semantic_score"]), item["chunk_id"])
@@ -281,6 +332,9 @@ def rank_web_evidence(
         if semantic.get("semantic_rank"):
             score += semantic_weight / (rrf_k + int(semantic["semantic_rank"]))
         item["fusion_score"] = round(score / max(maximum, 1e-12), 6)
+        item["relevance_pass"] = bool(
+            lexical.get("bm25_rank") or semantic.get("semantic_rank")
+        )
         fused.append(item)
     fused.sort(
         key=lambda item: (
@@ -300,7 +354,11 @@ def rank_web_evidence(
     ranked_sources: list[dict] = []
     for source in sources:
         item = dict(source)
-        selected = selected_by_citation.get(item.get("citation_id"), [])
+        minimum_fusion = _bounded_float("BDBU_WEB_MIN_FUSION_SCORE", 0.10, 0.0, 1.0)
+        selected = [
+            chunk for chunk in selected_by_citation.get(item.get("citation_id"), [])
+            if chunk.get("relevance_pass") and float(chunk.get("fusion_score", 0)) >= minimum_fusion
+        ]
         item["evidence_chunks"] = selected
         item["evidence_score"] = round(
             max((float(chunk.get("fusion_score", 0)) for chunk in selected), default=0.0), 6
@@ -330,7 +388,22 @@ def rank_web_evidence(
         "embedding_status": embedding_status,
         "embedding_error": embedding_error,
         "embedding_audit": embedding_audit,
+        "paragraph_index_status": index_status,
+        "paragraph_index_error": index_error,
+        "paragraph_index": index.stats() if index_status == "ready" else {},
+        "paragraph_index_cache_hits": sum(
+            1 for source in sources
+            if any(
+                chunk.get("paragraph_index_cache_hit")
+                for chunk in chunks if chunk.get("citation_id") == source.get("citation_id")
+            )
+        ),
         "weights": {"bm25": bm25_weight, "embedding": semantic_weight, "rrf_k": rrf_k},
+        "thresholds": {
+            "lexical": minimum_lexical,
+            "semantic": _bounded_float("BDBU_WEB_MIN_SEMANTIC_SCORE", 0.45, 0.0, 1.0),
+            "fusion": _bounded_float("BDBU_WEB_MIN_FUSION_SCORE", 0.10, 0.0, 1.0),
+        },
         "citation_verification_required": True,
         "pipeline": ["full_text_chunks", "bm25", "embedding_rrf", "quality_gate", "citation_validation"],
     }

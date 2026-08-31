@@ -18,7 +18,8 @@ FACT_RE = re.compile(
     r"\d{4}(?:[/-]\d{1,2}[/-]\d{1,2}|年\d{1,2}月\d{1,2}日)|"
     r"[vV]\d+(?:\.\d+)+|"
     r"[A-Z]{2,}[A-Z0-9_-]*\d[A-Z0-9_-]*|"
-    r"\d+(?:\.\d+)?(?:%|％|毫秒|秒|分鐘|小時|天|筆|個|次|年|月|日)?"
+    r"\d+(?:\.\d+)?(?:%|％|毫秒|秒|分鐘|小時|天|筆|個|次|年|月|日|"
+    r"TB/s|GB/s|MB/s|TB|GB|MB|KB|GHz|MHz|kW|W|V|A)?"
     r")(?![0-9A-Za-z])",
     re.IGNORECASE,
 )
@@ -50,7 +51,8 @@ def _without_knowledge_citations(text: str) -> str:
 
 def extract_facts(text: str) -> set[str]:
     normalized = re.sub(
-        r"(?<=\d)\s+(?=(?:%|％|毫秒|秒|分鐘|小時|天|筆|個|次|年|月|日))",
+        r"(?<=\d)\s+(?=(?:%|％|毫秒|秒|分鐘|小時|天|筆|個|次|年|月|日|"
+        r"TB/s|GB/s|MB/s|TB|GB|MB|KB|GHz|MHz|kW|W|V|A)(?![A-Za-z]))",
         "",
         str(text),
     )

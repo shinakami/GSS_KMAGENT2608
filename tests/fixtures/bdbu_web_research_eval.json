@@ -1,0 +1,62 @@
+[
+  {
+    "id": "gpu-spec",
+    "query": "NVIDIA A40 GPU 顯存與記憶體頻寬官方規格",
+    "expected_terms": ["48 GB", "696 GB/s"],
+    "supported_claim": "NVIDIA A40 具備 48 GB 顯存與 696 GB/s 記憶體頻寬。[S1]",
+    "rejected_claim": "NVIDIA A40 具備 80 GB 顯存。[S1]",
+    "sources": [
+      {
+        "citation_id": 1,
+        "title": "NVIDIA A40 官方規格",
+        "url": "https://www.nvidia.com/a40/spec",
+        "full_text": "NVIDIA A40 GPU memory: 48 GB GDDR6 with ECC. Memory bandwidth: 696 GB/s.",
+        "fetch_status": "ok",
+        "content_chars": 4000,
+        "quality_score": 90,
+        "quality_label": "高",
+        "search_rank": 1
+      }
+    ]
+  },
+  {
+    "id": "drug-supply-monitoring",
+    "query": "BDBU 藥品供應 AI 智慧監測 ETL 與雙層警示",
+    "expected_terms": ["ETL", "雙層警示"],
+    "supported_claim": "系統透過 ETL 整合資料，並提供雙層警示。[S1]",
+    "rejected_claim": "系統不得使用 ETL 整合資料。[S1]",
+    "sources": [
+      {
+        "citation_id": 1,
+        "title": "藥品供應AI智慧監測系統",
+        "url": "https://example.org/bdbu/drug-supply",
+        "full_text": "資料整合層使用 ETL 擷取、清洗與標準化資料。應用展示層提供業務儀表板及雙層警示通知。",
+        "fetch_status": "ok",
+        "content_chars": 3000,
+        "quality_score": 82,
+        "quality_label": "高",
+        "search_rank": 1
+      }
+    ]
+  },
+  {
+    "id": "document-contract",
+    "query": "BDBU DocumentIR JSON Schema 章節 ID 表格完整性",
+    "expected_terms": ["DocumentIR", "section_id", "table_id"],
+    "supported_claim": "DocumentIR 使用 section_id 與 table_id 保留文件定位。[S1]",
+    "rejected_claim": "DocumentIR 不使用任何章節識別碼。[S1]",
+    "sources": [
+      {
+        "citation_id": 1,
+        "title": "BDBU DocumentIR 協定",
+        "url": "https://example.org/bdbu/document-ir",
+        "full_text": "DocumentIR 規定每個章節必須有 section_id，範本表格使用 table_id 進行穩定配對與 round-trip QA。",
+        "fetch_status": "ok",
+        "content_chars": 3000,
+        "quality_score": 85,
+        "quality_label": "高",
+        "search_rank": 1
+      }
+    ]
+  }
+]

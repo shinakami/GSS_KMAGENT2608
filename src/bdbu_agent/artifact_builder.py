@@ -7,17 +7,21 @@ from io import BytesIO, StringIO
 from pathlib import Path
 
 from docx import Document
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.shared import Cm, Pt as DocxPt, RGBColor
 from openpyxl import Workbook
 from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
-from pptx.util import Inches, Pt
+from pptx.util import Pt as PptxPt
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 
@@ -102,7 +106,10 @@ def infer_format(prompt: str) -> str:
 
 def wants_artifact(prompt: str) -> bool:
     p = prompt.lower()
-    file_words = ("檔案", "文件", "下載", "匯出", "產出", "生成", "製作", "建立", "做成", "整理成")
+    file_words = (
+        "檔案", "文件", "下載", "匯出", "產出", "產製", "生成", "產生", "製作",
+        "建立", "做成", "整理成", "總結成", "彙整成", "合併成", "另存為",
+    )
     format_words = ("pdf", "word", "docx", "excel", "xlsx", "ppt", "powerpoint", "簡報", "投影片", "csv", "json", "html", "網頁", "markdown", "txt", "png", "圖片", "圖卡", "海報", "zip", "壓縮檔", "報告")
     return any(word in p for word in file_words) and any(word in p for word in format_words)
 
@@ -207,8 +214,67 @@ def _markdown_table_at(lines: list[str], index: int) -> tuple[list[list[str]], i
     return rows, cursor
 
 
+def _set_docx_style_font(style, name: str, size: float, *, bold: bool = False, color: str = "") -> None:
+    style.font.name = name
+    style.font.size = DocxPt(size)
+    style.font.bold = bold
+    if color:
+        style.font.color.rgb = RGBColor.from_string(color)
+    style._element.get_or_add_rPr().rFonts.set(qn("w:eastAsia"), name)
+
+
+def _add_docx_page_number(paragraph) -> None:
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    paragraph.add_run("第 ")
+    run = paragraph.add_run()
+    begin = OxmlElement("w:fldChar")
+    begin.set(qn("w:fldCharType"), "begin")
+    instruction = OxmlElement("w:instrText")
+    instruction.set(qn("xml:space"), "preserve")
+    instruction.text = " PAGE "
+    separate = OxmlElement("w:fldChar")
+    separate.set(qn("w:fldCharType"), "separate")
+    end = OxmlElement("w:fldChar")
+    end.set(qn("w:fldCharType"), "end")
+    run._r.extend([begin, instruction, separate, end])
+    paragraph.add_run(" 頁")
+
+
+def _configure_docx_document(doc: Document) -> None:
+    font_name = "Microsoft JhengHei"
+    normal = doc.styles["Normal"]
+    _set_docx_style_font(normal, font_name, 11)
+    normal.paragraph_format.line_spacing = 1.35
+    normal.paragraph_format.space_after = DocxPt(6)
+    heading_specs = {
+        "Heading 1": (16, "17324D"),
+        "Heading 2": (14, "244A68"),
+        "Heading 3": (12, "315E7D"),
+    }
+    for style_name, (size, color) in heading_specs.items():
+        style = doc.styles[style_name]
+        _set_docx_style_font(style, font_name, size, bold=True, color=color)
+        style.paragraph_format.keep_with_next = True
+        style.paragraph_format.space_before = DocxPt(12)
+        style.paragraph_format.space_after = DocxPt(6)
+    for section in doc.sections:
+        section.top_margin = Cm(2.2)
+        section.bottom_margin = Cm(2.0)
+        section.left_margin = Cm(2.3)
+        section.right_margin = Cm(2.3)
+        footer = section.footer.paragraphs[0]
+        _add_docx_page_number(footer)
+        for run in footer.runs:
+            run.font.name = font_name
+            run.font.size = DocxPt(9)
+            run._element.get_or_add_rPr().rFonts.set(qn("w:eastAsia"), font_name)
+    doc.core_properties.author = "BDBU AI 助理"
+    doc.core_properties.subject = "BDBU 知識內容產製"
+
+
 def _docx(text: str) -> bytes:
     doc = Document()
+    _configure_docx_document(doc)
     lines = text.splitlines()
     index = 0
     while index < len(lines):
@@ -219,6 +285,7 @@ def _docx(text: str) -> bytes:
             table = doc.add_table(rows=len(rows), cols=len(rows[0]))
             table.style = "Table Grid"
             table.autofit = True
+            table.alignment = WD_TABLE_ALIGNMENT.CENTER
             for row_index, values in enumerate(rows):
                 for column, value in enumerate(values):
                     cell = table.cell(row_index, column)
@@ -260,12 +327,35 @@ def _pdf(text: str) -> bytes:
     output = BytesIO()
     font_name = _register_pdf_cjk_font()
     styles = getSampleStyleSheet()
-    body = ParagraphStyle("CJKBody", parent=styles["BodyText"], fontName=font_name, fontSize=10.5, leading=16)
-    title = ParagraphStyle("CJKTitle", parent=styles["Heading1"], fontName=font_name, fontSize=18, leading=24)
+    body = ParagraphStyle(
+        "CJKBody", parent=styles["BodyText"], fontName=font_name,
+        fontSize=10.5, leading=16, spaceAfter=5, wordWrap="CJK",
+    )
+    heading_styles = {
+        1: ParagraphStyle(
+            "CJKHeading1", parent=styles["Heading1"], fontName=font_name,
+            fontSize=18, leading=24, textColor=colors.HexColor("#17324D"),
+            spaceBefore=10, spaceAfter=8, keepWithNext=True, wordWrap="CJK",
+        ),
+        2: ParagraphStyle(
+            "CJKHeading2", parent=styles["Heading2"], fontName=font_name,
+            fontSize=14, leading=20, textColor=colors.HexColor("#244A68"),
+            spaceBefore=9, spaceAfter=6, keepWithNext=True, wordWrap="CJK",
+        ),
+        3: ParagraphStyle(
+            "CJKHeading3", parent=styles["Heading3"], fontName=font_name,
+            fontSize=12, leading=18, textColor=colors.HexColor("#315E7D"),
+            spaceBefore=7, spaceAfter=5, keepWithNext=True, wordWrap="CJK",
+        ),
+    }
+    footer_style = ParagraphStyle(
+        "CJKFooter", parent=styles["BodyText"], fontName=font_name,
+        fontSize=8.5, leading=10, alignment=TA_CENTER, textColor=colors.HexColor("#5B6573"),
+    )
     story = []
     lines = _normalize_office_text(text).splitlines()
     index = 0
-    first_text = True
+    document_title = next((_plain(line) for line in lines if _plain(line).strip()), "BDBU 文件")
 
     def escaped(value: str) -> str:
         # Some Windows CJK TTC fonts display these mathematical glyphs but map
@@ -294,17 +384,31 @@ def _pdf(text: str) -> bytes:
                 ("RIGHTPADDING", (0, 0), (-1, -1), 4),
             ]))
             story.extend([table, Spacer(1, 7)])
-            first_text = False
             continue
         raw = lines[index]
+        if raw.strip() in {"[[PAGE_BREAK]]", "\f"}:
+            story.append(PageBreak())
+            index += 1
+            continue
         line = _plain(raw)
-        is_heading = bool(re.match(r"^#{1,3}\s+", raw))
-        story.append(Paragraph(escaped(line) or "&nbsp;", title if first_text or is_heading else body))
+        heading = re.match(r"^(#{1,6})\s+", raw)
+        style = heading_styles[min(3, len(heading.group(1)))] if heading else body
+        story.append(Paragraph(escaped(line) or "&nbsp;", style))
         story.append(Spacer(1, 5))
-        if line.strip():
-            first_text = False
         index += 1
-    SimpleDocTemplate(output, pagesize=A4, rightMargin=45, leftMargin=45, topMargin=45, bottomMargin=45).build(story)
+    document = SimpleDocTemplate(
+        output, pagesize=A4, rightMargin=50, leftMargin=50, topMargin=50, bottomMargin=48,
+        title=document_title, author="BDBU AI 助理", subject="BDBU 知識內容產製",
+    )
+
+    def draw_footer(canvas, doc):
+        canvas.saveState()
+        canvas.setFont(font_name, footer_style.fontSize)
+        canvas.setFillColor(colors.HexColor("#5B6573"))
+        canvas.drawCentredString(A4[0] / 2, 24, f"第 {doc.page} 頁")
+        canvas.restoreState()
+
+    document.build(story, onFirstPage=draw_footer, onLaterPages=draw_footer)
     return output.getvalue()
 
 
@@ -366,7 +470,7 @@ def _pptx(text: str) -> bytes:
         for line in body:
             p = frame.paragraphs[0] if not frame.text else frame.add_paragraph()
             p.text = re.sub(r"^[-*]\s*", "", line)
-            p.font.size = Pt(20)
+            p.font.size = PptxPt(20)
     output = BytesIO()
     prs.save(output)
     return output.getvalue()

@@ -11,6 +11,7 @@ from src.bdbu_agent.artifact_service import (
     audit_visual_fidelity,
     classify_qa_findings,
     delivery_content,
+    knowledge_coverage_finding,
 )
 from src.bdbu_agent.document_ir import (
     DocumentBlock,
@@ -54,6 +55,63 @@ def test_delivery_content_removes_internal_knowledge_ids_only():
     assert "K6BE169A347A2" not in cleaned
     assert "庫存需要每日監測" in cleaned
     assert "[S3]" in cleaned
+
+
+def test_knowledge_coverage_classification_distinguishes_review_from_blocking():
+    review = knowledge_coverage_finding({
+        "status": "needs_review",
+        "available_chunks": 8,
+        "claim_units": 4,
+        "supported_claims": 0,
+        "inferred_support_claims": 4,
+        "invalid_citations": 0,
+        "missing_sections": [],
+        "details": [],
+    })
+    blocked = knowledge_coverage_finding({
+        "status": "needs_review",
+        "available_chunks": 8,
+        "claim_units": 4,
+        "supported_claims": 3,
+        "inferred_support_claims": 0,
+        "invalid_citations": 0,
+        "missing_sections": ["security"],
+        "details": [],
+    })
+
+    assert review["severity"] == "recoverable"
+    assert blocked["severity"] == "blocking"
+
+
+def test_generic_pdf_applies_same_blocking_knowledge_gate(monkeypatch):
+    monkeypatch.setattr(
+        ArtifactService,
+        "_qa",
+        staticmethod(lambda _data, _name, **_kwargs: {
+            "status": "rendered", "message": "test", "pages": 1, "warnings": []
+        }),
+    )
+    service = ArtifactService(knowledge_audit={
+        "status": "needs_review",
+        "available_chunks": 5,
+        "claim_units": 2,
+        "supported_claims": 1,
+        "inferred_support_claims": 0,
+        "invalid_citations": 0,
+        "missing_sections": ["security"],
+        "details": [],
+    })
+
+    artifact = service.create(ArtifactRequest(
+        name="knowledge.pdf",
+        format_label="PDF 文件 (.pdf)",
+        content="# 報告\n完整內容",
+    ))
+
+    assert artifact["qa_levels"]["status"] == "blocked"
+    assert artifact["candidate_only"] is True
+    assert artifact["name"].endswith("_候選內容.txt")
+    assert artifact["knowledge_coverage"]["missing_sections"] == ["security"]
 
 
 def test_qa_findings_are_separated_into_blocking_recoverable_and_warning_levels():
@@ -439,10 +497,8 @@ def test_template_pipeline_blocks_docx_when_required_table_is_missing(monkeypatc
     assert audit["qa_levels"]["candidate_downloadable"] is False
 
 
-def test_real_cp4111f03_full_contract_round_trip_when_fixture_is_available():
-    path = Path.home() / "Downloads" / "CP4111F03-系統需求分析規格書v5.1.docx"
-    if not path.is_file():
-        pytest.skip("real CP4111F03 template fixture is not available")
+def test_real_cp4111f03_full_contract_round_trip_when_fixture_is_available(cp4111_template_path):
+    path = cp4111_template_path
     data = path.read_bytes()
     schema = extract_docx_template_schema(data)
     identity = template_id(data)
@@ -502,11 +558,11 @@ def test_real_cp4111f03_full_contract_round_trip_when_fixture_is_available():
     assert audit["cell_round_trip"]["missing_cells"] == 0
 
 
-def test_verified_cp4111f03_pdf_uses_rendered_lineage_when_text_order_is_non_contiguous():
-    template_path = Path.home() / "Downloads" / "CP4111F03-系統需求分析規格書v5.1.docx"
-    verified_path = Path(".bdbu_data/audit/CP4111F03_BDBU_roundtrip_verified.docx")
-    if not template_path.is_file() or not verified_path.is_file():
-        pytest.skip("verified CP4111F03 DOCX lineage fixtures are not available")
+def test_verified_cp4111f03_pdf_uses_rendered_lineage_when_text_order_is_non_contiguous(
+    cp4111_template_path, cp4111_verified_output_path,
+):
+    template_path = cp4111_template_path
+    verified_path = cp4111_verified_output_path
     template_data = template_path.read_bytes()
     verified_data = verified_path.read_bytes()
     schema = extract_docx_template_schema(template_data)

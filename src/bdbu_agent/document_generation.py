@@ -309,6 +309,133 @@ def _format_validation_error(exc: ValidationError) -> str:
     return f"DocumentIR JSON Schema validation failed at {path}: {exc.message}"
 
 
+def _contract_alias(value: Any) -> str:
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(value or "").casefold())
+
+
+def _unique_alias_map(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
+    candidates: dict[str, set[str]] = {}
+    for alias, identity in pairs:
+        key = _contract_alias(alias)
+        if key and identity:
+            candidates.setdefault(key, set()).add(str(identity))
+    return {
+        alias: next(iter(identities))
+        for alias, identities in candidates.items()
+        if len(identities) == 1
+    }
+
+
+def _repair_structured_payload(
+    payload: dict[str, Any],
+    expected_sections: list[dict],
+    allowed_tables: list[dict],
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Repair only contract-identical metadata omitted or aliased by a model.
+
+    This deliberately never invents prose, table cells, or missing chapters.
+    Every repair is backed by one unique server-owned section/table/field
+    contract, and the complete repaired payload still has to pass JSON Schema.
+    """
+    repairs: list[dict[str, str]] = []
+    sections = payload.get("sections")
+    if isinstance(sections, list) and "schema_version" not in payload:
+        payload["schema_version"] = DOCUMENT_OUTPUT_SCHEMA_VERSION
+        repairs.append({"kind": "schema_version", "value": str(DOCUMENT_OUTPUT_SCHEMA_VERSION)})
+    if not isinstance(sections, list):
+        return payload, repairs
+
+    section_ids = {str(item.get("section_id") or "") for item in expected_sections}
+    section_aliases = _unique_alias_map(
+        (alias, str(item.get("section_id") or ""))
+        for item in expected_sections
+        for alias in (item.get("section_id"), item.get("title"))
+    )
+    tables_by_id = {
+        str(item.get("table_id") or ""): item for item in allowed_tables if item.get("table_id")
+    }
+    table_aliases = _unique_alias_map(
+        (alias, str(item.get("table_id") or ""))
+        for item in allowed_tables
+        for alias in (item.get("table_id"), item.get("title"))
+    )
+    tables_by_section: dict[str, list[dict]] = {}
+    for table in allowed_tables:
+        tables_by_section.setdefault(str(table.get("section_id") or ""), []).append(table)
+
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        raw_section_id = str(section.get("section_id") or "")
+        if not raw_section_id and len(expected_sections) == 1:
+            raw_section_id = str(expected_sections[0].get("section_id") or "")
+            section["section_id"] = raw_section_id
+            repairs.append({"kind": "section_id", "value": raw_section_id})
+        elif raw_section_id not in section_ids:
+            repaired = section_aliases.get(_contract_alias(raw_section_id))
+            if repaired:
+                section["section_id"] = repaired
+                repairs.append({"kind": "section_alias", "from": raw_section_id, "value": repaired})
+                raw_section_id = repaired
+
+        owned_tables = tables_by_section.get(str(section.get("section_id") or ""), [])
+        for block in section.get("blocks") or []:
+            if not isinstance(block, dict) or block.get("type") != "table":
+                continue
+            raw_table_id = str(block.get("table_id") or "")
+            if not raw_table_id and len(owned_tables) == 1:
+                raw_table_id = str(owned_tables[0].get("table_id") or "")
+                block["table_id"] = raw_table_id
+                repairs.append({"kind": "table_id", "value": raw_table_id})
+            elif raw_table_id not in tables_by_id:
+                repaired = table_aliases.get(_contract_alias(raw_table_id))
+                if repaired:
+                    block["table_id"] = repaired
+                    repairs.append({"kind": "table_alias", "from": raw_table_id, "value": repaired})
+                    raw_table_id = repaired
+            contract = tables_by_id.get(raw_table_id)
+            fields = list((contract or {}).get("fields") or [])
+            field_ids = [str(item.get("field_id") or "") for item in fields if item.get("field_id")]
+            if not field_ids:
+                continue
+            field_aliases = _unique_alias_map(
+                (alias, str(item.get("field_id") or ""))
+                for item in fields
+                for alias in (item.get("field_id"), item.get("title"))
+            )
+            headers = block.get("headers")
+            if not headers and all(
+                isinstance(row, list) and len(row) == len(field_ids)
+                for row in (block.get("rows") or [])
+            ):
+                block["headers"] = field_ids
+                repairs.append({"kind": "table_headers", "value": raw_table_id})
+            elif isinstance(headers, list):
+                mapped = [field_aliases.get(_contract_alias(value), str(value)) for value in headers]
+                if mapped != headers:
+                    block["headers"] = mapped
+                    repairs.append({"kind": "field_aliases", "value": raw_table_id})
+            normalized_rows = []
+            changed_rows = False
+            for row in block.get("rows") or []:
+                if not isinstance(row, dict):
+                    normalized_rows.append(row)
+                    continue
+                normalized = {
+                    field_aliases.get(_contract_alias(key), str(key)): value
+                    for key, value in row.items()
+                }
+                if set(normalized) == set(field_ids):
+                    normalized_rows.append([normalized[field_id] for field_id in field_ids])
+                    changed_rows = True
+                else:
+                    normalized_rows.append(row)
+            if changed_rows:
+                block["rows"] = normalized_rows
+                repairs.append({"kind": "table_row_objects", "value": raw_table_id})
+    return payload, repairs
+
+
 def parse_structured_document_ir(
     content: str,
     *,
@@ -322,6 +449,7 @@ def parse_structured_document_ir(
     allowed = list(allowed_tables)
     try:
         payload = _extract_json_object(content)
+        payload, protocol_repairs = _repair_structured_payload(payload, expected, allowed)
         schema = document_ir_json_schema(expected, allowed)
         errors = sorted(
             Draft202012Validator(schema).iter_errors(payload),
@@ -345,7 +473,10 @@ def parse_structured_document_ir(
             "schema_version": DOCUMENT_OUTPUT_SCHEMA_VERSION,
             "template_id": template_identity,
             "sections": raw_sections,
-            "metadata": {"model_protocol": f"document-json-v{DOCUMENT_OUTPUT_SCHEMA_VERSION}"},
+            "metadata": {
+                "model_protocol": f"document-json-v{DOCUMENT_OUTPUT_SCHEMA_VERSION}",
+                "protocol_repairs": protocol_repairs,
+            },
         })
         returned_ids = {section.section_id for section in document.sections}
         returned_contracts = [

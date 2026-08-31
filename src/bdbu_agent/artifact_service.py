@@ -630,6 +630,63 @@ def classify_qa_findings(audit: dict) -> dict:
     }
 
 
+def knowledge_coverage_finding(audit: dict | None) -> dict | None:
+    """Translate retrieval/grounding evidence into one shared QA finding.
+
+    Knowledge citations are intentionally removed from delivered Office files,
+    so an audit can legitimately be ``needs_review`` while every claim has a
+    deterministic inferred match.  Missing chapters, invalid IDs, factual
+    conflicts, or a complete absence of usable evidence remain blocking;
+    uncited-but-inferred matches are recoverable and visible to the user.
+    """
+    if not isinstance(audit, dict) or not audit:
+        return None
+    status = str(audit.get("status") or "unknown")
+    if status == "pass":
+        return None
+    details = [item for item in audit.get("details", []) if isinstance(item, dict)]
+    fact_mismatches = [
+        mismatch
+        for item in details
+        for mismatch in (item.get("fact_mismatches") or [])
+    ]
+    missing_sections = list(audit.get("missing_sections") or [])
+    invalid_citations = int(audit.get("invalid_citations") or 0)
+    available_chunks = int(audit.get("available_chunks") or 0)
+    claim_units = int(audit.get("claim_units") or 0)
+    supported = int(audit.get("supported_claims") or 0)
+    inferred = int(audit.get("inferred_support_claims") or 0)
+    unsupported = max(0, claim_units - supported - inferred)
+    blocking = bool(
+        status in {"failed", "blocked"}
+        or missing_sections
+        or invalid_citations
+        or fact_mismatches
+        or (claim_units > 0 and (available_chunks <= 0 or supported + inferred <= 0))
+    )
+    return {
+        "code": "knowledge_coverage_needs_review",
+        "severity": "blocking" if blocking else "recoverable",
+        "message": (
+            "知識依據不完整，正式文件已阻斷交付"
+            if blocking else
+            "內容已有知識候選支持，但仍有未直接標註來源的主張需要人工抽查"
+        ),
+        "details": {
+            "status": status,
+            "available_chunks": available_chunks,
+            "claim_units": claim_units,
+            "supported_claims": supported,
+            "inferred_support_claims": inferred,
+            "unsupported_claims": unsupported,
+            "invalid_citations": invalid_citations,
+            "missing_sections": missing_sections,
+            "fact_mismatches": fact_mismatches[:24],
+        },
+        "candidate_preserved": True,
+    }
+
+
 @dataclass(slots=True)
 class ArtifactRequest:
     name: str
@@ -956,16 +1013,9 @@ class ArtifactService:
         )
         if self.knowledge_audit:
             audit["knowledge_coverage"] = self.knowledge_audit
-            if self.knowledge_audit.get("status") != "pass":
-                audit.setdefault("warnings", []).append({
-                    "code": "knowledge_coverage_needs_review",
-                    "severity": "blocking",
-                    "message": (
-                        f"有 {len(self.knowledge_audit.get('missing_sections', []))} 個章節"
-                        "尚未通過知識依據檢查"
-                    ),
-                    "candidate_preserved": True,
-                })
+            finding = knowledge_coverage_finding(self.knowledge_audit)
+            if finding:
+                audit.setdefault("warnings", []).append(finding)
 
         reference = template.get("reference_preview")
         if not isinstance(reference, dict):
@@ -1436,6 +1486,11 @@ class ArtifactService:
                         ),
                         "details": artifact["delivery_completeness"]["missing_preview"],
                     })
+                if self.knowledge_audit:
+                    artifact["knowledge_coverage"] = self.knowledge_audit
+                    finding = knowledge_coverage_finding(self.knowledge_audit)
+                    if finding:
+                        artifact.setdefault("warnings", []).append(finding)
                 artifact["quality_gate"] = {
                     "status": "warning" if artifact.get("warnings") else "pass",
                     "hard_checks": {

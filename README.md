@@ -12,7 +12,10 @@
 - 高保真文件工具鏈：DOCX／PPTX／XLSX 使用 OOXML 原位替換，PDF 支援表單欄位填寫，並在工具可用時渲染逐頁 QA 預覽
 - 一般聊天與知識庫產製只會將使用者明確指定的 DOCX 當作輸出範本；其他 DOCX 只是參考資料，不會被誤套版
 - 可在「一般聊天」與「知識庫內容產製」兩種模式間切換，兩者分別保存對話紀錄
-- 兩種模式皆可自動收集搜尋引擎可取得的公開網路來源；來源目錄不設人工總筆數上限，全文會先分段，再以 BM25 與 Embedding 獨立排序、RRF 融合，只將通過來源品質門檉的相關段落送入模型
+- 兩種模式皆可自動收集搜尋引擎可取得的公開網路候選；候選數不設來源目錄上限，原文完整保存後再分段，以永久 SQLite FTS5 BM25 與 Embedding 獨立排序、RRF 融合；只有通過安全、日期、絕對相關性及來源品質門檻的證據才取得永久引用編號並送入模型
+- 一般聊天開啟網路時也會自動展開官方、最新、研究及反向查證查詢；台股即時題會優先讀取證交所與櫃買中心官方資料介面，並記錄時效與跨來源矛盾
+- 來源品質分為權威性、時效性、原始性、內容品質與交叉印證；回答完成後以語意相似、具體數據與否定矛盾進行主張—證據驗證，未通過時先補查、再修復，最後移除仍無支持的已引用主張
+- 公開網頁支援 HTML 表格保留、PDF 表格擷取及掃描頁 OCR；靜態 HTML 不足時可透過本機 Chrome／Edge 進行 JavaScript 渲染，所有子請求仍套用公開網址安全檢查
 - 一般聊天可直接附加文字、圖片及文件；使用者若要求檔案，系統會依敘述自動判斷格式並提供下載
 - 模型會直接撰寫成品內容，由應用程式負責轉檔；不再錯誤宣稱無法提供 DOCX 等檔案
 - 支援一次產生多份獨立檔案，並分別顯示檔名與下載按鈕
@@ -31,6 +34,7 @@
 - 每章各自保存 checkpoint；checkpoint 與不可變 JobSpec 的模型、範本、知識版本及協定綁定，舊版或驗證失敗的結果只能修復、不會當成成功章節複用
 - 進度顯示實際完成章節數、模型批次數、必要修復次數及以近期中位數估算的剩餘時間
 - 文件 QA 同時分為知識檢索、內容生成、文件寫入及渲染排版四階段，以及「阻斷／可修復／警告」三級；未完成章節、必填空表、錯章、缺漏、永久定位失效及新增跑版一律阻斷正式 DOCX／PDF 下載，任務檢查點仍會保留供局部續跑
+- 有無 Word 範本都使用同一套知識涵蓋閘門：缺章、無證據、無效知識 ID 或事實矛盾會阻斷正式 DOCX／PDF；只有可由知識候選推定支持但未直接標註的內容會列為可修復抽查
 - Word 完整性採 `DocumentIR → OOXML → section/block manifest` round-trip QA，不再只用模型文字與整份文件做模糊字串比對
 - 知識 QA 以每章 evidence pack 進行對齊；沒有真實 `K` 引用時不會再自動補成「已引用」，數字、日期與系統代碼也必須出現在該引用證據中；弱支持只進入待審或局部修復
 - 範本套版、二進位產物或渲染工具發生可恢復錯誤時會保留完整 UTF-8 文字候選；若原要求必須沿用範本，系統不會把版面不同的標準 Word／PDF 偽裝成正式成果
@@ -40,6 +44,10 @@
 - Word 圖片附件支援章節定位、圖說與交互參照；既有目錄、圖片及版面設定會保留，開啟或轉檔時更新 Word 欄位
 - 支援 PDF、DOCX、XLSX、CSV、TXT、Markdown 與 JSON
 - 應用程式不設定輸出 Tokens 上限，由模型服務依其上下文與伺服器限制決定
+- 串流會記錄服務端 `finish_reason`；遇到 `length`，或服務端誤報 `stop` 但回答仍停在空標題、空表格、懸空清單或未關閉區塊時，會從中斷處自動接續（預設最多 3 次），並在回答下方顯示輸出完整性
+- 網路回答的數字與日期會先正規化，並允許可從來源數值直接驗算的差額；引用 QA 會保留同一行內已受支持的句子，不再因單句問題刪掉整段
+- 網路回答會提供可公開稽核的「證據與推論摘要」，說明關鍵事實、必要比較／計算與結論關係；不顯示模型私密思考鏈
+- 回覆速度選擇「完整」時，網路任務會改用深度多查詢檢索；回答必須通過結論、關鍵證據、分析與推論、限制與後續觀察四面向涵蓋 QA。模型即使回報 `stop`，缺少上述面向仍會自動補強，不再把短回答當成完整結果
 - Context Budgeter 會依各模型的 context window、文件輸出預留、結構協定與安全餘量動態計算輸入預算；只壓縮輸入，不設定使用者輸出的 `max_tokens`
 - 可分別調整回覆速度（快速／平衡／完整）與推理程度（低／中／高）；不支援原生推理參數的模型會自動相容降級
 - 全程只使用一條背景保活執行緒，每 10 分鐘只暖機目前選用的模型
@@ -52,6 +60,7 @@
 - 「模型重新排序知識候選」預設關閉；需要時可用現有聊天模型重排 FTS5 候選，不必等待 Embedding Model，但會增加模型呼叫時間
 - 下載產物獨立儲存於 `.bdbu_data/artifacts`，聊天 JSON 只保留檔案路徑、大小與 SHA-256
 - 產物只在點擊「準備下載」後才讀入，瀏覽器同時最多暫存一份並會自動過期；附件亦有整批大小與擷取文字預算，超限時會在生成前明確停止而不會靜默遺漏。限制可由 `.env.example` 中的 `BDBU_ARTIFACT_DOWNLOAD_CACHE_SECONDS`、`BDBU_MAX_TOTAL_ATTACHMENT_BYTES` 與 `BDBU_MAX_EXTRACTED_TEXT_CHARS` 調整
+- 無範本 Word／PDF 會套用 BDBU 正式文件預設值，包括繁體中文字型、A4 邊界、標題層級、表格表頭、頁碼與文件中繼資料；要求與既有附件同版時仍必須把該 DOCX 明確指定為「輸出範本」
 - Python／PowerShell 子程序只繼承允許的系統環境變數；API Key、Token、Password 與 Secret 不會傳入 Agent 程式執行環境。完整存取中的寫檔、程式、PowerShell 與 Computer Use 都會顯示實際操作內容並逐次核准
 - 可依任務自動交付 DOCX、PDF、XLSX、PPTX、HTML、Markdown、TXT、CSV、JSON、PNG 或 ZIP
 
@@ -88,11 +97,43 @@ LOCAL_LLM_API_KEY=請填入自己的金鑰
 網頁全文證據檢索會自動套用，不受 `LOCAL_LLAMA_INDEX_MODE` 影響。未設定 Embedding Model 時會安全降級為 BM25；設定後則使用 BM25＋Embedding RRF。可選調整：
 
 ```dotenv
-BDBU_WEB_MIN_QUALITY_SCORE=50
+BDBU_WEB_MIN_QUALITY_SCORE=60
 BDBU_WEB_BM25_WEIGHT=0.45
 BDBU_WEB_EMBEDDING_WEIGHT=0.55
 BDBU_WEB_RRF_K=60
 BDBU_WEB_EMBEDDING_CANDIDATES=128
+BDBU_WEB_MIN_LEXICAL_SCORE=0.08
+BDBU_WEB_MIN_SEMANTIC_SCORE=0.45
+BDBU_WEB_MIN_FUSION_SCORE=0.10
+BDBU_WEB_INDEX_DATABASE=.bdbu_data/web_evidence.sqlite3
+```
+
+JavaScript 渲染會優先使用已安裝的 Microsoft Edge 或 Google Chrome。
+
+掃描 PDF OCR 需要 Tesseract、`chi_tra`＋`eng` 語言包與 Poppler。系統會在知識庫側邊欄分別顯示執行檔、語言包與渲染工具狀態。混合型 PDF 只會 OCR 缺少文字層的頁面；純掃描 PDF 若無法辨識出合格文字，會停止索引並回報精確原因，不會把 OCR 錯誤訊息當成知識。
+
+Windows 建議將 Tesseract 安裝於 `C:\Program Files\Tesseract-OCR` 並確認 `tessdata` 含 `chi_tra.traineddata` 與 `eng.traineddata`。標準路徑會自動偵測；便攜版或自訂路徑可在 `.env` 設定：
+
+```dotenv
+BDBU_TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
+BDBU_PDFTOPPM_CMD=
+TESSDATA_PREFIX=C:\Program Files\Tesseract-OCR\tessdata
+BDBU_PDF_OCR_LANGUAGES=chi_tra+eng
+BDBU_PDF_OCR_DPI=300
+BDBU_PDF_OCR_MAX_PAGES=100
+BDBU_PDF_OCR_PSM=6
+BDBU_PDF_OCR_PREPROCESS=true
+BDBU_PDF_OCR_AUTO_ROTATE=true
+```
+
+預設會以 300 DPI 渲染、自動對比增強、去噪、銳化及小角度傾斜校正後再辨識。若安裝了 `osd` 語言資料，也會嘗試校正 90/180/270 度頁面方向。
+
+可重複的 BDBU 網路研究評測：
+
+```powershell
+.\.venv\Scripts\python.exe tests\benchmark_web_research.py
+# 需要實際連線模型並測量首字延遲時：
+.\.venv\Scripts\python.exe tests\benchmark_web_research.py --measure-ttft
 ```
 
 LlamaIndex 檢索設定：

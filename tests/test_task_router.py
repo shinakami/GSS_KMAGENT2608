@@ -51,6 +51,21 @@ def test_web_lookup_uses_fast_route_by_default():
     assert route["use_agent_loop"] is False
 
 
+def test_complete_response_setting_uses_deep_web_retrieval_contract():
+    route = route_task(
+        "請總結今日台股",
+        is_chat=True,
+        web_requested=True,
+        response_speed="完整",
+        reasoning_level="高",
+    )
+
+    assert route["task_type"] == "deep_research"
+    assert route["web_mode"] == "deep"
+    assert route["depth_contract"] is True
+    assert "回覆速度設為完整" in "；".join(route["reasons"])
+
+
 def test_explicit_deep_research_uses_multi_step_route():
     route = route_task(
         "請針對台灣人口變化進行深入研究與趨勢分析",
@@ -85,3 +100,15 @@ def test_attachment_layout_output_still_routes_to_template_document():
     )
 
     assert route["task_type"] == "template_document"
+
+
+def test_knowledge_summary_wording_routes_to_pdf_document_creation():
+    route = route_task(
+        "請幫我整理需求訪談會議紀錄以及專案工作計畫書，並總結成一份PDF",
+        is_chat=False,
+        web_requested=False,
+        knowledge_available=True,
+    )
+
+    assert route["task_type"] == "knowledge_document"
+    assert route["use_agent_loop"] is False

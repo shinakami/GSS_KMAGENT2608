@@ -94,6 +94,287 @@ def test_pdf_conversion_constraint_reaches_artifact_request_and_delivery_audit(m
     assert audit["warnings"][0]["code"] == "pdf_content_rebuild_only"
 
 
+def test_explicit_model_file_block_is_materialized_when_fast_router_missed(monkeypatch):
+    requests = []
+
+    def fake_completion(_client, _reasoning, **_kwargs):
+        content = (
+            "<<<FILE:需求與計畫統整摘要.pdf>>>\n"
+            "# 需求與計畫統整摘要\n完整內容\n"
+            "<<<END_FILE>>>"
+        )
+        return iter([
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])
+        ])
+
+    class FakeArtifactService:
+        def __init__(self, **_kwargs):
+            pass
+
+        def create(self, request):
+            requests.append(request)
+            return {
+                "data": b"%PDF-test",
+                "name": request.name,
+                "mime": "application/pdf",
+            }
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(chat_response, "ArtifactService", FakeArtifactService)
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="中",
+        request_messages=[{"role": "user", "content": "整理資料並交付"}],
+        temperature=0.2, prompt="整理資料並交付",
+        should_build_file=False, format_choice="自動判斷", sources=[],
+        docx_templates=[], report=lambda *_args, **_kwargs: None,
+        cancelled=lambda: False, register_cancel_handler=lambda _handler: None,
+        task_route={"task_type": "knowledge_answer", "label": "知識庫問答", "use_web": False},
+    )
+
+    assert len(requests) == 1
+    assert requests[0].format_label == "PDF 文件 (.pdf)"
+    assert result["artifacts"][0]["name"] == "需求與計畫統整摘要.pdf"
+    assert "<<<FILE:" not in result["content"]
+
+
+def test_length_finish_reason_automatically_continues_plain_answer(monkeypatch):
+    streams = iter([
+        iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content="第一段未完"), finish_reason="length"
+        )])]),
+        iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content="，接續完成。"), finish_reason="stop"
+        )])]),
+    ])
+    calls = []
+
+    def fake_completion(_client, _reasoning, **kwargs):
+        calls.append(kwargs["messages"])
+        return next(streams)
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="中",
+        request_messages=[{"role": "user", "content": "請完整回答"}],
+        temperature=0.2, prompt="請完整回答",
+        should_build_file=False, format_choice="自動判斷", sources=[],
+        docx_templates=[], report=lambda *_args, **_kwargs: None,
+        cancelled=lambda: False, register_cancel_handler=lambda _handler: None,
+    )
+
+    assert result["content"] == "第一段未完，接續完成。"
+    assert result["generation_audit"]["continuations"] == 1
+    assert result["generation_audit"]["finish_reasons"] == ["length", "stop"]
+    assert calls[1][-1]["role"] == "user"
+
+
+def test_stop_finish_reason_with_incomplete_structure_automatically_continues(monkeypatch):
+    streams = iter([
+        iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content="### 個股表現\n* **下跌個股**："),
+            finish_reason="stop",
+        )])]),
+        iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content="南亞下跌 3.08%。\n\n### 結論\n市場短線承壓。"),
+            finish_reason="stop",
+        )])]),
+    ])
+    calls = []
+
+    def fake_completion(_client, _reasoning, **kwargs):
+        calls.append(kwargs["messages"])
+        return next(streams)
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="中",
+        request_messages=[{"role": "user", "content": "請完整分析市場"}],
+        temperature=0.2, prompt="請完整分析市場",
+        should_build_file=False, format_choice="自動判斷", sources=[],
+        docx_templates=[], report=lambda *_args, **_kwargs: None,
+        cancelled=lambda: False, register_cancel_handler=lambda _handler: None,
+    )
+
+    assert "南亞下跌 3.08%" in result["content"]
+    assert result["content"].endswith("市場短線承壓。")
+    assert result["generation_audit"]["finish_reasons"] == ["stop", "stop"]
+    assert result["generation_audit"]["continuation_causes"] == ["semantic_incomplete"]
+    assert result["generation_audit"]["complete"] is True
+    assert len(calls) == 2
+
+
+def test_complete_web_answer_expands_when_depth_contract_is_missing(monkeypatch):
+    short_answer = "### 關鍵證據\n市場指數下跌 [S1]。"
+    expanded_answer = """### 結論
+市場短線承壓 [S1]。
+### 關鍵證據
+指數下跌 [S1]。成交量增加 [S1]。外資賣超 [S1]。科技股走弱 [S1]。
+### 分析與推論
+這表示賣壓並非單一個股現象 [S1]。因此短線波動風險提高 [S1]。
+### 限制與後續觀察
+仍需觀察後續國際市場與匯率變化 [S1]。"""
+    streams = iter([
+        iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=short_answer), finish_reason="stop",
+        )])]),
+        iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=expanded_answer), finish_reason="stop",
+        )])]),
+    ])
+    calls = []
+
+    def fake_completion(_client, _reasoning, **kwargs):
+        calls.append(kwargs["messages"])
+        return next(streams)
+
+    def fake_validate(text, _sources, **_kwargs):
+        count = text.count("[S1]")
+        return {
+            "checked_sentences": count,
+            "supported_sentences": count,
+            "uncited_sentences": 0,
+            "invalid_sentences": 0,
+            "quality_rejected_citations": 0,
+            "contradicted_sentences": 0,
+            "semantic_entailment_status": "disabled",
+            "semantic_entailment_error": "",
+            "details": [],
+        }
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(
+        chat_response,
+        "research_web",
+        lambda *_args, **_kwargs: ([{
+            "citation_id": 1,
+            "title": "市場資料",
+            "url": "https://example.com/market",
+            "full_text": "市場資料",
+            "adoption_status": "adopted",
+        }], {"mode": "deep", "queries": ["市場"]}),
+    )
+    monkeypatch.setattr(chat_response, "validate_citations", fake_validate)
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="高",
+        request_messages=[{"role": "user", "content": "請總結今日市場"}],
+        temperature=0.2, prompt="請總結今日市場",
+        should_build_file=False, format_choice="自動判斷", sources=[],
+        docx_templates=[], report=lambda *_args, **_kwargs: None,
+        cancelled=lambda: False, register_cancel_handler=lambda _handler: None,
+        web_tool_enabled=True, response_speed="完整",
+        task_route={
+            "task_type": "deep_research", "web_mode": "deep",
+            "depth_contract": True,
+        },
+    )
+
+    assert result["content"] == expanded_answer
+    assert result["response_depth_audit"]["complete"] is True
+    assert [item["phase"] for item in result["response_depth_audit"]["attempts"]] == [
+        "initial", "expanded",
+    ]
+    assert len(calls) == 2
+
+
+def test_web_repair_never_returns_an_empty_outline(monkeypatch):
+    outputs = iter([
+        "### 市場表現\n台股今日上漲 500 點。[S1]",
+        "### 市場表現\n### 核心原因\n### 後續觀察",
+    ])
+    research_queries = []
+    sources = [{
+        "citation_id": 1,
+        "title": "官方市場資料",
+        "url": "https://example.com/market",
+        "adoption_status": "adopted",
+        "fetch_status": "ok",
+        "quality_score": 95,
+        "evidence_chunks": [{"text": "市場資料尚未公布今日收盤結果。"}],
+    }]
+
+    def fake_completion(_client, _reasoning, **_kwargs):
+        content = next(outputs)
+        return iter([
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])
+        ])
+
+    def fake_research(queries, existing, **_kwargs):
+        research_queries.append(list(queries))
+        return sources, {"mode": "quick", "queries": list(queries)}
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(chat_response, "research_web", fake_research)
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="中",
+        request_messages=[{"role": "user", "content": "請幫我總結一下今天股市"}],
+        temperature=0.2, prompt="請幫我總結一下今天股市",
+        should_build_file=False, format_choice="自動判斷", sources=[],
+        docx_templates=[], report=lambda *_args, **_kwargs: None,
+        cancelled=lambda: False, register_cancel_handler=lambda _handler: None,
+        web_tool_enabled=True,
+        task_route={"task_type": "quick_web_lookup", "label": "快速網路查詢", "use_web": True, "web_mode": "quick"},
+    )
+
+    assert "公開資料不足" in result["content"]
+    assert "### 市場表現" not in result["content"]
+    assert result["citation_audit"]["status"] == "insufficient_evidence"
+    assert result["citation_audit"]["repair"]["fallback"] == "insufficient_verified_evidence"
+    assert any(any("台灣股市" in query for query in call) for call in research_queries)
+
+
+def test_web_answer_with_zero_adopted_sources_cannot_bypass_citation_audit(monkeypatch):
+    outputs = iter([
+        "今天台股大漲 9999 點。",
+        "### 今日行情\n資料不足。",
+    ])
+
+    def fake_completion(_client, _reasoning, **_kwargs):
+        return iter([
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=next(outputs)))])
+        ])
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(
+        chat_response,
+        "research_web",
+        lambda queries, existing=None, **_kwargs: (
+            [], {"mode": "quick", "queries": list(queries), "adopted_sources": 0}
+        ),
+    )
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="中",
+        request_messages=[{"role": "user", "content": "請整理今天台股"}],
+        temperature=0.2, prompt="請整理今天台股",
+        should_build_file=False, format_choice="自動判斷", sources=[],
+        docx_templates=[], report=lambda *_args, **_kwargs: None,
+        cancelled=lambda: False, register_cancel_handler=lambda _handler: None,
+        web_tool_enabled=True,
+        task_route={"task_type": "quick_web_lookup", "label": "快速網路查詢", "use_web": True, "web_mode": "quick"},
+    )
+
+    assert "公開資料不足" in result["content"]
+    assert "9999" not in result["content"]
+    assert result["citation_audit"]["status"] == "insufficient_evidence"
+
+
 def test_chapter_messages_keep_section_owned_evidence_and_drop_history():
     chunks = [
         {

@@ -42,14 +42,8 @@ def test_all_configured_models_use_the_same_resilient_completion_contract(model)
     assert result["messages"][-1]["content"] == "BDBU contract"
 
 
-def test_real_reference_template_pipeline_when_fixture_is_available(monkeypatch):
-    candidates = [
-        Path.home() / "Downloads" / "CP4111F03-系統需求分析規格書v5.1.docx",
-        Path.home() / "Downloads" / "CP4111F03-系統需求分析規格書_藥品供應AI智慧監測系統.docx",
-    ]
-    path = next((item for item in candidates if item.is_file()), None)
-    if path is None:
-        pytest.skip("real reference template is not installed")
+def test_real_reference_template_pipeline_when_fixture_is_available(monkeypatch, cp4111_template_path):
+    path = cp4111_template_path
     data = path.read_bytes()
     preflight = preflight_docx_template(data, path.name)
     assert preflight["compatible"] is True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 import threading
 import zlib
@@ -15,6 +16,7 @@ from .web_search import canonical_url
 
 
 _lock = threading.RLock()
+_CITATION_RE = re.compile(r"\bS(\d+)\b", re.IGNORECASE)
 
 
 def _ensure_schema(connection: sqlite3.Connection) -> None:
@@ -95,6 +97,17 @@ def _ensure_schema(connection: sqlite3.Connection) -> None:
     connection.execute(
         """CREATE UNIQUE INDEX IF NOT EXISTS idx_source_versions_number
            ON source_versions(conversation_key,citation_id,version_no)"""
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS source_evidence_chunks(
+            conversation_key TEXT NOT NULL, citation_id INTEGER NOT NULL,
+            version_no INTEGER NOT NULL, chunk_no INTEGER NOT NULL,
+            chunk_id TEXT NOT NULL, chunk_sha256 TEXT NOT NULL,
+            chunk_text TEXT NOT NULL, fusion_score REAL NOT NULL DEFAULT 0,
+            bm25_score REAL NOT NULL DEFAULT 0, semantic_score REAL NOT NULL DEFAULT 0,
+            selected_at TEXT NOT NULL,
+            PRIMARY KEY(conversation_key,citation_id,version_no,chunk_no)
+        )"""
     )
 
 
@@ -198,10 +211,78 @@ def register_sources(database: Path, conversation_key: str, sources: list[dict])
                 item["source_snapshot_complete"] = snapshot_complete
                 item["source_snapshot_chars"] = snapshot_chars
                 item["source_origin_chars"] = origin_chars
+                evidence_chunks = []
+                for chunk in item.get("evidence_chunks") or []:
+                    evidence_chunk = dict(chunk)
+                    chunk_no = int(evidence_chunk.get("chunk_no") or 0)
+                    chunk_text = str(evidence_chunk.get("text") or "")
+                    if chunk_no <= 0 or not chunk_text:
+                        continue
+                    chunk_id = f"S{citation_id}-C{chunk_no}"
+                    evidence_chunk.update({"citation_id": citation_id, "chunk_id": chunk_id})
+                    evidence_chunks.append(evidence_chunk)
+                    connection.execute(
+                        """INSERT OR REPLACE INTO source_evidence_chunks(
+                            conversation_key,citation_id,version_no,chunk_no,chunk_id,
+                            chunk_sha256,chunk_text,fusion_score,bm25_score,semantic_score,selected_at
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            conversation_key, citation_id, version, chunk_no, chunk_id,
+                            hashlib.sha256(chunk_text.encode("utf-8")).hexdigest(), chunk_text,
+                            float(evidence_chunk.get("fusion_score") or 0),
+                            float(evidence_chunk.get("bm25_score") or 0),
+                            float(evidence_chunk.get("semantic_score") or 0), now,
+                        ),
+                    )
+                if evidence_chunks:
+                    item["evidence_chunks"] = evidence_chunks
             item["url"] = url
             item["citation_id"] = citation_id
             registered.append(item)
         return registered
+
+
+def citation_ids_in_messages(messages: list[dict]) -> set[int]:
+    """Collect source IDs still reachable from retained conversation messages."""
+    values: set[int] = set()
+    for message in messages or []:
+        values.update(int(item) for item in _CITATION_RE.findall(str(message.get("content") or "")))
+        for source in message.get("sources") or []:
+            citation_id = source.get("citation_id")
+            if isinstance(citation_id, int) and not isinstance(citation_id, bool) and citation_id > 0:
+                values.add(citation_id)
+    return values
+
+
+def prune_conversation_sources(
+    database: Path,
+    conversation_key: str,
+    keep_citation_ids: set[int] | None = None,
+) -> dict[str, int]:
+    """Remove source rows no longer reachable after edit, retry, or chat deletion."""
+    database = Path(database)
+    if not database.is_file():
+        return {"source_evidence_chunks": 0, "source_versions": 0, "source_registry": 0}
+    keep = sorted(
+        value for value in (keep_citation_ids or set())
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+    )
+    removed: dict[str, int] = {}
+    with _lock, sqlite_connection(database, timeout=20) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_schema(connection)
+        suffix = ""
+        parameters: list[object] = [conversation_key]
+        if keep:
+            suffix = " AND citation_id NOT IN (" + ",".join("?" for _ in keep) + ")"
+            parameters.extend(keep)
+        for table in ("source_evidence_chunks", "source_versions", "source_registry"):
+            cursor = connection.execute(
+                f"DELETE FROM {table} WHERE conversation_key=?{suffix}",
+                parameters,
+            )
+            removed[table] = max(0, int(cursor.rowcount))
+    return removed
 
 
 def resolve_source_version(
@@ -239,6 +320,13 @@ def resolve_source_version(
             snapshot = zlib.decompress(bytes(row["snapshot_zlib"] or b"")).decode("utf-8")
         except (ValueError, zlib.error, UnicodeDecodeError):
             snapshot = str(row["excerpt"] or "")
+        chunk_rows = connection.execute(
+            """SELECT chunk_no,chunk_id,chunk_text,fusion_score,bm25_score,semantic_score
+               FROM source_evidence_chunks
+               WHERE conversation_key=? AND citation_id=? AND version_no=?
+               ORDER BY chunk_no""",
+            (conversation_key, int(citation_id), int(row["version_no"])),
+        ).fetchall()
         return {
             "conversation_key": str(row["conversation_key"]),
             "citation_id": int(row["citation_id"]),
@@ -253,4 +341,12 @@ def resolve_source_version(
             "first_fetched_at": str(row["first_fetched_at"] or row["fetched_at"]),
             "last_seen_at": str(row["last_seen_at"] or row["fetched_at"]),
             "fetch_status": str(row["fetch_status"] or ""),
+            "evidence_chunks": [
+                {
+                    "chunk_no": int(item[0]), "chunk_id": str(item[1]), "text": str(item[2]),
+                    "fusion_score": float(item[3]), "bm25_score": float(item[4]),
+                    "semantic_score": float(item[5]),
+                }
+                for item in chunk_rows
+            ],
         }
