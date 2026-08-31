@@ -1,4 +1,4 @@
-from src.bdbu_agent import web_search
+from src.bdbu_agent import web_retrieval, web_search
 
 
 def test_merge_sources_preserves_permanent_ids_and_query_history():
@@ -175,3 +175,88 @@ def test_invalid_registered_source_is_not_exposed_as_snone():
     assert web_search.sources_as_context(invalid) == ""
     audit = web_search.validate_citations("可驗證的敘述。[S1]", invalid)
     assert audit["invalid_sentences"] == 1
+
+
+def test_full_web_text_is_split_into_stable_bounded_chunks():
+    chunks = web_retrieval.segment_web_source({
+        "citation_id": 4,
+        "title": "長篇報告",
+        "url": "https://example.com/report",
+        "full_text": ("第一段說明。" * 180) + "\n" + ("第二段說明。" * 180),
+    })
+
+    assert len(chunks) > 1
+    assert chunks[0]["chunk_id"] == "S4-C1"
+    assert all(len(item["text"]) <= 1600 for item in chunks)
+
+
+def test_bm25_selects_relevant_web_paragraph_without_embedding(monkeypatch):
+    monkeypatch.setattr(web_retrieval, "_configured_embedding_service", lambda: None)
+    sources = [{
+        "citation_id": 1,
+        "title": "系統規格",
+        "url": "https://example.com/spec",
+        "full_text": ("一般背景資料。" * 250) + "\nCP4111F03 規定回應時間必須低於 5 秒。",
+        "fetch_status": "ok",
+        "quality_score": 80,
+        "quality_label": "高",
+        "search_rank": 1,
+    }]
+
+    ranked, audit = web_retrieval.rank_web_evidence(sources, ["CP4111F03 回應時間"])
+
+    assert audit["embedding_status"] == "disabled"
+    assert audit["bm25_candidates"] > 0
+    assert ranked[0]["adoption_status"] == "adopted"
+    assert any("CP4111F03" in item["text"] for item in ranked[0]["evidence_chunks"])
+
+
+def test_embedding_and_bm25_are_combined_by_rrf():
+    class FakeEmbeddingService:
+        def embed_many(self, texts, *, input_kind, cancelled):
+            if input_kind == "query":
+                return [[1.0, 0.0]], {"kind": "query"}
+            vectors = [
+                [1.0, 0.0] if "semantic-target" in text else [0.0, 1.0]
+                for text in texts
+            ]
+            return vectors, {"kind": "text"}
+
+    sources = [{
+        "citation_id": 1,
+        "title": "融合測試",
+        "url": "https://example.com/fusion",
+        "full_text": "精確關鍵字 BM25 排序段落。\n" + ("間隔文字。" * 220) + "\nsemantic-target 語意相關段落。",
+        "fetch_status": "ok",
+        "quality_score": 90,
+        "search_rank": 1,
+    }]
+
+    ranked, audit = web_retrieval.rank_web_evidence(
+        sources,
+        ["精確關鍵字 BM25"],
+        embedding_service=FakeEmbeddingService(),
+    )
+
+    assert audit["embedding_status"] == "ready"
+    assert audit["weights"]["bm25"] > 0
+    assert audit["weights"]["embedding"] > 0
+    assert all("fusion_score" in item for item in ranked[0]["evidence_chunks"])
+
+
+def test_quality_gate_excludes_source_from_context_and_citation_acceptance():
+    source = {
+        "citation_id": 1,
+        "title": "低品質來源",
+        "url": "http://example.com/post",
+        "full_text": "BDBU 2026 年營收成長 20%。",
+        "fetch_status": "ok",
+        "quality_score": 20,
+        "adoption_status": "review_only",
+        "evidence_chunks": [{"chunk_id": "S1-C1", "text": "BDBU 2026 年營收成長 20%。"}],
+    }
+
+    assert web_search.sources_as_context([source]) == ""
+    audit = web_search.validate_citations("BDBU 2026 年營收成長 20%。[S1]", [source])
+    assert audit["supported_sentences"] == 0
+    assert audit["quality_rejected_citations"] == 1

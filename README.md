@@ -12,7 +12,7 @@
 - 高保真文件工具鏈：DOCX／PPTX／XLSX 使用 OOXML 原位替換，PDF 支援表單欄位填寫，並在工具可用時渲染逐頁 QA 預覽
 - 一般聊天與知識庫產製只會將使用者明確指定的 DOCX 當作輸出範本；其他 DOCX 只是參考資料，不會被誤套版
 - 可在「一般聊天」與「知識庫內容產製」兩種模式間切換，兩者分別保存對話紀錄
-- 兩種模式皆可自動收集搜尋引擎可取得的公開網路來源；來源目錄不設人工總筆數上限，每輪只把最相關全文送入模型
+- 兩種模式皆可自動收集搜尋引擎可取得的公開網路來源；來源目錄不設人工總筆數上限，全文會先分段，再以 BM25 與 Embedding 獨立排序、RRF 融合，只將通過來源品質門檉的相關段落送入模型
 - 一般聊天可直接附加文字、圖片及文件；使用者若要求檔案，系統會依敘述自動判斷格式並提供下載
 - 模型會直接撰寫成品內容，由應用程式負責轉檔；不再錯誤宣稱無法提供 DOCX 等檔案
 - 支援一次產生多份獨立檔案，並分別顯示檔名與下載按鈕
@@ -84,6 +84,16 @@ LOCAL_LLM_API_KEY=請填入自己的金鑰
 ```
 
 `LOCAL_EMBEDDING_MODEL`、`LOCAL_EMBEDDING_BASE_URL` 與 `LOCAL_EMBEDDING_API_KEY` 為選填。未設定時，一般聊天不受影響，知識庫仍可使用 FTS5 與離線向量搜尋；設定後可使用真正的語意 Embedding 檢索。請勿把 `.env` 或 API Key 傳給他人或提交到版本控制。
+
+網頁全文證據檢索會自動套用，不受 `LOCAL_LLAMA_INDEX_MODE` 影響。未設定 Embedding Model 時會安全降級為 BM25；設定後則使用 BM25＋Embedding RRF。可選調整：
+
+```dotenv
+BDBU_WEB_MIN_QUALITY_SCORE=50
+BDBU_WEB_BM25_WEIGHT=0.45
+BDBU_WEB_EMBEDDING_WEIGHT=0.55
+BDBU_WEB_RRF_K=60
+BDBU_WEB_EMBEDDING_CANDIDATES=128
+```
 
 LlamaIndex 檢索設定：
 

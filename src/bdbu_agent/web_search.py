@@ -18,6 +18,7 @@ from pypdf import PdfReader
 
 from .chat_jobs import ChatJobCancelled, emit_progress
 from .knowledge_grounding import extract_facts
+from .web_retrieval import rank_web_evidence
 
 
 USER_AGENT = "BDBU-Agent/1.0 (+web research; user-initiated)"
@@ -202,8 +203,12 @@ def merge_sources(existing: list[dict], incoming: list[dict]) -> list[dict]:
             current = by_url[key]
             current_queries = list(current.get("queries", []))
             current["queries"] = current_queries + [q for q in item.get("queries", []) if q not in current_queries]
-            for field in ("title", "snippet", "full_text", "content_chars", "fetch_status", "fetch_error",
-                          "content_type", "quality_score", "quality_label", "quality_reasons"):
+            for field in (
+                "title", "snippet", "full_text", "content_chars", "fetch_status", "fetch_error",
+                "content_type", "quality_score", "quality_label", "quality_reasons", "search_rank",
+                "relevance_score", "evidence_chunks", "evidence_score", "adoption_status",
+                "adoption_reasons",
+            ):
                 if item.get(field) not in (None, "", []):
                     current[field] = item[field]
             continue
@@ -252,7 +257,13 @@ def _rank_sources(sources: list[dict], queries: list[str]) -> list[dict]:
         relevance = len(query_tokens & metadata_tokens) / max(1, len(query_tokens))
         scored["relevance_score"] = round(relevance, 3)
         ranked.append(scored)
-    return sorted(ranked, key=lambda item: (item.get("relevance_score", 0), item.get("quality_score", 0)), reverse=True)
+    ranked.sort(
+        key=lambda item: (item.get("relevance_score", 0), item.get("quality_score", 0)),
+        reverse=True,
+    )
+    for index, item in enumerate(ranked, 1):
+        item["search_rank"] = index
+    return ranked
 
 
 def research_web(
@@ -290,7 +301,9 @@ def research_web(
                 discovered.extend(future.result())
             except Exception as exc:
                 errors.append({"query": query, "error": str(exc)})
-    before_fetch = merge_sources([], discovered)
+    # Assign permanent citation IDs before chunk IDs are produced. Otherwise an
+    # existing chat catalog could renumber a newly created S1-C1 chunk on merge.
+    before_fetch = merge_sources(existing or [], discovered)
     ranked = _rank_sources(before_fetch, clean_queries)
     fetch_limit = 8 if mode == "quick" else 24
     selected = ranked[:fetch_limit]
@@ -301,19 +314,31 @@ def research_web(
         f"找到 {len(before_fetch)} 個不重複來源，優先讀取 {len(selected)} 個全文",
     )
     enriched = enrich_sources(selected, cancelled=cancelled, report=report)
-    all_scored = merge_sources(ranked, enriched)
-    merged = merge_sources(existing or [], all_scored)
+    emit_progress(report, "排序網頁證據", 31, "全文分段、BM25 排序及語意 RRF 融合")
+    ranked_evidence, evidence_audit = rank_web_evidence(
+        enriched,
+        clean_queries,
+        mode=mode,
+        cancelled=cancelled,
+    )
+    merged = merge_sources(ranked, ranked_evidence)
+    for item in merged:
+        if not item.get("adoption_status"):
+            item["adoption_status"] = "catalog_only"
+            item["adoption_reasons"] = ["本輪未讀取全文，僅保留於來源目錄"]
+    merged.sort(key=lambda item: int(item.get("citation_id") or 10**9))
     plan = {
         "mode": mode,
         "queries": clean_queries,
         "discovered": len(discovered),
-        "unique_sources": len(merged) - len(existing or []),
+        "unique_sources": max(0, len(merged) - len(existing or [])),
         "full_text_ok": sum(1 for item in enriched if item.get("fetch_status") == "ok"),
         "full_text_attempted": len(selected),
         "metadata_only": max(0, len(before_fetch) - len(selected)),
         "source_catalog_unbounded": True,
         "evidence_full_text_batch": fetch_limit,
-        "note": "來源目錄保留所有搜尋結果；每輪只將最相關全文送入模型，避免超出上下文容量。",
+        "web_evidence": evidence_audit,
+        "note": "來源目錄保留所有搜尋結果；僅將通過全文分段、BM25＋Embedding RRF 排序與品質門檉的證據送入模型。",
         "errors": errors,
     }
     return merged, plan
@@ -329,6 +354,8 @@ def sources_as_context(
     ordered = sorted(
         enumerate(sources, 1),
         key=lambda pair: (
+            pair[1].get("adoption_status") == "adopted",
+            pair[1].get("evidence_score", 0),
             pair[1].get("fetch_status") == "ok",
             pair[1].get("relevance_score", 0),
             pair[1].get("quality_score", 0),
@@ -336,14 +363,24 @@ def sources_as_context(
         reverse=True,
     )
     for fallback_index, source in ordered:
+        # Legacy callers have no adoption field; explicit decisions are strict.
+        if source.get("adoption_status") and source.get("adoption_status") != "adopted":
+            continue
         citation_id = source.get("citation_id", fallback_index)
         if not isinstance(citation_id, int) or isinstance(citation_id, bool) or citation_id <= 0:
             continue
-        evidence = source.get("full_text") or source.get("snippet") or ""
+        selected_chunks = source.get("evidence_chunks") or []
+        if selected_chunks:
+            evidence = "\n".join(
+                f"{chunk.get('chunk_id', '')}：{chunk.get('text', '')}" for chunk in selected_chunks
+            )
+        else:
+            evidence = source.get("full_text") or source.get("snippet") or ""
         section = (
             f"[S{citation_id}] 標題：{source['title']}\n"
             f"網址：{source['url']}\n"
             f"品質：{source.get('quality_label', '未評分')}（{source.get('quality_score', 'N/A')}）\n"
+            f"證據排序：{source.get('evidence_score', 'N/A')}\n"
             f"查詢：{'；'.join(source.get('queries', []))}\n"
             f"內容：{evidence[:max_text_per_source]}"
         )
@@ -391,7 +428,14 @@ def validate_citations(text: str, sources: list[dict]) -> dict:
             source = source_map.get(citation_id)
             if not source:
                 continue
-            evidence = " ".join((source.get("title", ""), source.get("snippet", ""), source.get("full_text", "")))
+            quality_accepted = source.get("adoption_status") in (None, "", "adopted")
+            selected_chunks = source.get("evidence_chunks") or []
+            selected_text = " ".join(str(item.get("text", "")) for item in selected_chunks)
+            evidence = " ".join((
+                source.get("title", ""),
+                source.get("snippet", ""),
+                selected_text or source.get("full_text", ""),
+            ))
             evidence_tokens = _evidence_tokens(evidence)
             overlap = len(claim_tokens & evidence_tokens) / max(1, len(claim_tokens))
             evidence_facts = extract_facts(evidence)
@@ -400,7 +444,9 @@ def validate_citations(text: str, sources: list[dict]) -> dict:
                 "citation_id": citation_id,
                 "overlap": round(overlap, 3),
                 "fact_mismatches": fact_mismatches,
-                "supported": overlap >= 0.20 and not fact_mismatches,
+                "quality_accepted": quality_accepted,
+                "adoption_status": source.get("adoption_status") or "legacy",
+                "supported": quality_accepted and overlap >= 0.20 and not fact_mismatches,
             })
         status = "ok" if ids and not invalid and any(item["supported"] for item in support) else "invalid"
         if not ids:
@@ -411,5 +457,11 @@ def validate_citations(text: str, sources: list[dict]) -> dict:
         "supported_sentences": sum(1 for item in details if item["status"] == "ok"),
         "uncited_sentences": sum(1 for item in details if item["status"] == "uncited"),
         "invalid_sentences": sum(1 for item in details if item["status"] == "invalid"),
+        "quality_rejected_citations": sum(
+            1
+            for item in details
+            for support in item["support"]
+            if not support.get("quality_accepted", True)
+        ),
         "details": details,
     }
