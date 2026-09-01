@@ -186,12 +186,22 @@ def run_agent_loop(
                 )
                 response_text = native_turn.content
                 calls = native_turn.tool_calls
+                from .model_capabilities import record_capability
+                record_capability(
+                    getattr(client, "base_url", "default"), model,
+                    "native_tool_calling", True, source="runtime_success",
+                )
             except Exception as exc:
                 if cancelled():
                     raise ChatJobCancelled() from exc
                 if not (native_tools_unsupported(exc) or isinstance(exc, (ValueError, json.JSONDecodeError))):
                     raise
                 native_tools_enabled = False
+                from .model_capabilities import record_capability
+                record_capability(
+                    getattr(client, "base_url", "default"), model,
+                    "native_tool_calling", False, source="runtime_rejection",
+                )
                 emit_progress(
                     report,
                     "工具相容模式",

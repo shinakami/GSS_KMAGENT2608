@@ -25,6 +25,22 @@ def test_detects_empty_markdown_table_even_when_more_headings_follow():
     assert "dangling_heading" in codes
 
 
+def test_detects_and_removes_empty_internal_section_after_citation_pruning():
+    text = """### 結論
+台股有行情 [S1]。
+### 分析與推論
+
+### 限制與後續觀察
+本次檢索未取得美股來源。"""
+
+    assert "empty_section" in {
+        item["code"] for item in audit_response_completeness(text)["issues"]
+    }
+    cleaned = remove_orphan_markdown(text)
+    assert "### 分析與推論" not in cleaned
+    assert "### 限制與後續觀察" in cleaned
+
+
 def test_remove_orphan_markdown_cleans_pruned_answer_tail():
     text = """台股指數低於昨日收盤 [S1]。
 
@@ -75,3 +91,22 @@ def test_complete_web_depth_requires_evidence_reasoning_and_limits():
         required=True,
     )
     assert complete["complete"] is True
+
+
+def test_public_reasoning_recognizes_plain_showing_wording():
+    audit = audit_response_depth(
+        """### 結論
+市場偏強 [S1]。
+### 關鍵證據
+指數上漲 [S1]。成交量增加 [S2]。電子股走強 [S3]。外資買超 [S4]。
+### 分析與推論
+上述資料顯示市場買盤增強 [S2]。這反映出風險偏好上升 [S3]。
+### 限制與後續觀察
+仍需觀察收盤結果 [S4]。""",
+        required=True,
+    )
+
+    assert audit["public_reasoning_units"] == 2
+    assert "insufficient_public_reasoning" not in {
+        item["code"] for item in audit["issues"]
+    }

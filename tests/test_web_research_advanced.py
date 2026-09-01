@@ -345,6 +345,22 @@ def test_heading_citation_is_safely_inherited_by_table_rows_and_bullets():
     assert audit["supported_sentences"] == 2
 
 
+def test_citation_on_list_parent_is_inherited_only_by_nested_children():
+    text = """### 關鍵證據
+* **指數表現（截至 13:33）** [S2]：
+    * 加權指數為 46948.72 點。
+    * 昨收為 46128.47 點。
+* **其他主題**：
+    * 這個句子不得繼承 S2。"""
+
+    normalized, inherited = web_search.inherit_scoped_citations(text)
+
+    assert "46948.72 點 [S2]。" in normalized
+    assert "46128.47 點 [S2]。" in normalized
+    assert "這個句子不得繼承 S2。 [S2]" not in normalized
+    assert inherited == 2
+
+
 def test_empty_web_outline_gets_honest_insufficient_evidence_answer():
     assert web_search.answer_has_substantive_web_content(
         "### 市場表現\n### 產業焦點\n**注意事項：** 請以官方資訊為準。"

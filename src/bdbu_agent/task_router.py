@@ -41,6 +41,7 @@ def route_task(
     attachment_names: list[str] | None = None,
     knowledge_available: bool = False,
     response_speed: str = "平衡",
+    research_mode: str = "自動判斷",
     reasoning_level: str = "中",
 ) -> dict:
     """Choose the lightest pipeline that still satisfies the user's request."""
@@ -59,8 +60,12 @@ def route_task(
     )
     explicitly_needs_web = _contains_any(prompt, WEB_WORDS)
     explicit_deep_research = _contains_any(prompt, DEEP_RESEARCH_WORDS)
-    configured_deep_research = bool(web_requested and response_speed == "完整")
+    if research_mode not in {"自動判斷", "快速查詢", "深度研究"}:
+        research_mode = "自動判斷"
+    configured_deep_research = bool(web_requested and research_mode == "深度研究")
     deep_research = explicit_deep_research or configured_deep_research
+    if research_mode == "快速查詢":
+        deep_research = False
     is_code = _contains_any(prompt, CODE_WORDS)
     reasons = []
 
@@ -103,7 +108,9 @@ def route_task(
         if explicitly_needs_web:
             reasons.append("任務內容包含即時、最新或外部來源需求")
         if configured_deep_research and not explicit_deep_research:
-            reasons.append("回覆速度設為完整，因此使用深度檢索與完整回答契約")
+            reasons.append("研究模式指定為深度研究，因此使用多查詢與完整研究契約")
+        elif research_mode == "快速查詢":
+            reasons.append("研究模式指定為快速查詢，回答長度不會自動放大檢索流程")
     elif is_code:
         task_type = "code_task"
         label = "程式任務"
@@ -139,6 +146,7 @@ def route_task(
         "recommended_rounds": recommended_rounds,
         "citation_validation": use_web,
         "response_speed": response_speed,
+        "research_mode": research_mode,
         "reasoning_level": reasoning_level,
         "depth_contract": bool(use_web and deep_research),
         "reasons": reasons,

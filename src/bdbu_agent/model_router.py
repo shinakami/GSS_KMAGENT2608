@@ -213,10 +213,31 @@ def select_model_for_task(
             "reason": "使用者指定模型；失敗時不自動改用其他模型",
         }
 
-    if measured:
-        selection_pool = qualified_models if structured_output and qualified_models else ranked_measured
-        chosen = selection_pool[0]
-        reason = "依本機基準測試選擇結構遵循率／品質／延遲最合適的模型"
+    configured_document_models = [
+        model for model in models if "gpt-oss-20b" in model.casefold()
+    ]
+    if active_workload == "document" and configured_document_models:
+        # This is an explicit workflow policy, independent of prose/chat
+        # benchmarks: gpt-oss owns DocumentIR structure and other models may
+        # still be used by separate non-structural tasks.
+        chosen = configured_document_models[0]
+        reason = "文件結構固定使用 gpt-oss-20b；基準結果僅用於判斷後援與警告"
+    elif measured:
+        document_schema_models = [
+            model for model in qualified_models
+            if "gpt-oss-20b" in model.casefold()
+        ]
+        if active_workload == "document" and document_schema_models:
+            # DocumentIR is the file pipeline's structural authority. Prefer
+            # the locally benchmarked model that proved constrained-schema
+            # acceptance instead of letting a prose-quality tie select a model
+            # which can only imitate JSON through prompting.
+            chosen = document_schema_models[0]
+            reason = "文件結構固定優先使用通過本機 JSON Schema 基準的 gpt-oss-20b"
+        else:
+            selection_pool = qualified_models if structured_output and qualified_models else ranked_measured
+            chosen = selection_pool[0]
+            reason = "依本機基準測試選擇結構遵循率／品質／延遲最合適的模型"
     else:
         # Conservative fallback until the administrator runs the benchmark.
         unmeasured = [model for model in models if model not in profiles]

@@ -236,6 +236,83 @@ def document_ir_json_schema(sections: Iterable[dict], allowed_tables: Iterable[d
     return schema
 
 
+def section_ir_transport_schema(
+    sections: Iterable[dict], allowed_tables: Iterable[dict] = ()
+) -> dict:
+    """Return the small schema sent to local model grammar engines.
+
+    The model supplies content and stable contract references only. Python
+    normalizes aliases and validates the result against the complete
+    ``document_ir_json_schema`` before any writer sees it. This avoids large
+    oneOf/prefixItems/uniqueItems grammars that local gateways only partially
+    implement.
+    """
+    section_ids = [str(item.get("section_id")) for item in sections if item.get("section_id")]
+    table_ids = [str(item.get("table_id")) for item in allowed_tables if item.get("table_id")]
+    block_properties = {
+        "type": {
+            "type": "string",
+            "enum": ["paragraph", "heading", "list_item", "table", "image", "text"],
+        },
+        "text": {"type": "string"},
+        "content": {"type": "string"},
+        "level": {"type": "integer", "minimum": 1, "maximum": 6},
+        "table_id": ({"type": "string", "enum": table_ids} if table_ids else {"type": "string"}),
+        "headers": {"type": "array", "items": {"type": "string"}},
+        "fields": {"type": "array", "items": {"type": "string"}},
+        "rows": {
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "items": {"type": "string"},
+            },
+        },
+        "asset_name": {"type": "string"},
+        "caption": {"type": "string"},
+        "source_id": {"type": "string"},
+        "source_ids": {"type": "array", "items": {"type": "string"}},
+        "metadata": {"type": "object"},
+    }
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "BDBU SectionIR transport",
+        "type": "object",
+        "required": ["schema_version", "sections"],
+        "additionalProperties": False,
+        "properties": {
+            "schema_version": {"type": "integer", "const": DOCUMENT_OUTPUT_SCHEMA_VERSION},
+            "sections": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "required": ["section_id", "blocks"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "section_id": (
+                            {"type": "string", "enum": section_ids}
+                            if section_ids else {"type": "string", "minLength": 1}
+                        ),
+                        "title": {"type": "string"},
+                        "blocks": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "required": ["type"],
+                                "additionalProperties": False,
+                                "properties": block_properties,
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+    Draft202012Validator.check_schema(schema)
+    return schema
+
+
 def _balanced_json_value_at(text: str, start: int) -> str:
     stack: list[str] = []
     in_string = False
@@ -363,6 +440,7 @@ def _repair_structured_payload(
     for table in allowed_tables:
         tables_by_section.setdefault(str(table.get("section_id") or ""), []).append(table)
 
+    repaired_sections = []
     for section in sections:
         if not isinstance(section, dict):
             continue
@@ -377,11 +455,42 @@ def _repair_structured_payload(
                 section["section_id"] = repaired
                 repairs.append({"kind": "section_alias", "from": raw_section_id, "value": repaired})
                 raw_section_id = repaired
+            elif section_ids:
+                repairs.append({"kind": "unrequested_section_removed", "value": raw_section_id})
+                continue
+
+        repaired_sections.append(section)
 
         owned_tables = tables_by_section.get(str(section.get("section_id") or ""), [])
         for block in section.get("blocks") or []:
-            if not isinstance(block, dict) or block.get("type") != "table":
+            if not isinstance(block, dict):
                 continue
+            block_type = str(block.get("type") or "").casefold()
+            if not block_type:
+                inferred = "table" if block.get("table_id") or block.get("rows") else "paragraph"
+                block["type"] = inferred
+                block_type = inferred
+                repairs.append({"kind": "block_type_inferred", "value": inferred})
+            if block_type in {"text", "body", "prose"}:
+                block["type"] = "paragraph"
+                repairs.append({"kind": "block_type", "from": block_type, "value": "paragraph"})
+            if "text" not in block and isinstance(block.get("content"), str):
+                block["text"] = block.pop("content")
+                repairs.append({"kind": "block_content", "value": "text"})
+            elif "content" in block:
+                block.pop("content", None)
+            if "source_ids" not in block and isinstance(block.get("source_id"), str):
+                block["source_ids"] = [block.pop("source_id")]
+                repairs.append({"kind": "source_id", "value": "source_ids"})
+            elif "source_id" in block:
+                block.pop("source_id", None)
+            if block.get("type") != "table":
+                continue
+            if "headers" not in block and isinstance(block.get("fields"), list):
+                block["headers"] = block.pop("fields")
+                repairs.append({"kind": "table_fields", "value": "headers"})
+            elif "fields" in block:
+                block.pop("fields", None)
             raw_table_id = str(block.get("table_id") or "")
             if not raw_table_id and len(owned_tables) == 1:
                 raw_table_id = str(owned_tables[0].get("table_id") or "")
@@ -431,8 +540,19 @@ def _repair_structured_payload(
                 else:
                     normalized_rows.append(row)
             if changed_rows:
-                block["rows"] = normalized_rows
+                block["rows"] = [
+                    ["" if value is None else str(value) for value in row]
+                    if isinstance(row, list) else row
+                    for row in normalized_rows
+                ]
                 repairs.append({"kind": "table_row_objects", "value": raw_table_id})
+            elif isinstance(block.get("rows"), list):
+                block["rows"] = [
+                    ["" if value is None else str(value) for value in row]
+                    if isinstance(row, list) else row
+                    for row in block["rows"]
+                ]
+    payload["sections"] = repaired_sections
     return payload, repairs
 
 

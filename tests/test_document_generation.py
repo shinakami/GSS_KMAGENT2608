@@ -5,6 +5,7 @@ from src.bdbu_agent.document_generation import (
     adaptive_section_batches,
     document_ir_json_schema,
     parse_structured_document_ir,
+    section_ir_transport_schema,
 )
 
 
@@ -215,3 +216,79 @@ def test_structured_payload_does_not_guess_ambiguous_section_alias():
 
     with pytest.raises(ValueError, match="JSON Schema validation failed"):
         parse_structured_document_ir(content, expected_sections=sections)
+
+
+def test_transport_schema_avoids_fragile_local_gateway_keywords():
+    schema = section_ir_transport_schema(
+        [{"section_id": "SEC-001", "title": "需求"}],
+        [{"table_id": "REQ-TABLE", "section_id": "SEC-001"}],
+    )
+
+    def keys(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                yield key
+                yield from keys(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from keys(item)
+
+    schema_keys = set(keys(schema))
+    assert "oneOf" not in schema_keys
+    assert "prefixItems" not in schema_keys
+    assert "uniqueItems" not in schema_keys
+    assert schema["properties"]["sections"]["items"]["properties"]["section_id"]["enum"] == [
+        "SEC-001"
+    ]
+
+
+def test_section_ir_normalizes_common_local_model_aliases_and_drops_extra_sections():
+    sections = [{"section_id": "SEC-001", "title": "需求規格"}]
+    tables = [{
+        "table_id": "REQ-TABLE",
+        "title": "需求表",
+        "section_id": "SEC-001",
+        "required": True,
+        "fields": [
+            {"field_id": "requirement_id", "title": "需求編號"},
+            {"field_id": "description", "title": "說明"},
+        ],
+    }]
+    payload = {
+        "sections": [
+            {
+                "section_id": "需求規格",
+                "blocks": [
+                    {"type": "text", "content": "完整需求。"},
+                    {
+                        "type": "table",
+                        "table_id": "需求表",
+                        "fields": ["需求編號", "說明"],
+                        "rows": [[1, "系統應支援查詢"]],
+                    },
+                ],
+            },
+            {
+                "section_id": "UNREQUESTED",
+                "blocks": [{"type": "paragraph", "text": "不得流入文件"}],
+            },
+        ]
+    }
+
+    document = parse_structured_document_ir(
+        json.dumps(payload, ensure_ascii=False),
+        expected_sections=sections,
+        allowed_tables=tables,
+    )
+
+    assert [section.section_id for section in document.sections] == ["SEC-001"]
+    assert document.sections[0].blocks[0].type == "paragraph"
+    assert document.sections[0].blocks[0].text == "完整需求。"
+    table = document.sections[0].blocks[1]
+    assert table.headers == ["requirement_id", "description"]
+    assert table.rows == [["1", "系統應支援查詢"]]
+    repair_kinds = {item["kind"] for item in document.metadata["protocol_repairs"]}
+    assert {
+        "schema_version", "section_alias", "block_type", "block_content",
+        "table_alias", "table_fields", "field_aliases", "unrequested_section_removed",
+    } <= repair_kinds

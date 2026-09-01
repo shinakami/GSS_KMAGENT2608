@@ -199,6 +199,7 @@ class EmbeddingService:
             self.base_url,
             priority=priority,
             cancelled=cancelled,
+            workload="embedding",
         )
 
     def _claim_missing(

@@ -34,7 +34,8 @@ def _populate_embedding_cache_before_releasing_lease(
     release,
 ):
     lease = _CrossProcessModelLease(
-        database=Path(queue_database), service_key=service_key
+        database=Path(queue_database),
+        service_key=f"{service_key}::embedding::slot-0",
     )
     lease.acquire(
         priority=MODEL_PRIORITY_STANDARD, cancelled=None, queue_update=None
@@ -247,7 +248,7 @@ def test_cancelled_waiter_stops_without_cancelling_inflight_producer(tmp_path):
     assert producer_result == [[[3.0, 1.0]]]
 
 
-def test_same_endpoint_embedding_shares_llm_capacity_across_processes(tmp_path, monkeypatch):
+def test_same_endpoint_embedding_has_independent_capacity_from_llm(tmp_path, monkeypatch):
     base_url = "http://shared-model-service/v1"
     queue_database = tmp_path / "model-queue.sqlite3"
     monkeypatch.setenv("LOCAL_LLM_BASE_URL", base_url)
@@ -298,11 +299,10 @@ def test_same_endpoint_embedding_shares_llm_capacity_across_processes(tmp_path, 
     thread = threading.Thread(target=embed)
     thread.start()
     try:
-        assert not endpoint_called.wait(0.4), (
-            "embedding bypassed the cross-process LLM endpoint capacity"
+        assert endpoint_called.wait(0.4), (
+            "embedding incorrectly waited behind the independent LLM queue"
         )
         release.set()
-        assert endpoint_called.wait(5)
         thread.join(5)
         process.join(5)
         assert errors == []

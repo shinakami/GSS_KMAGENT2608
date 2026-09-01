@@ -58,12 +58,26 @@ def test_complete_response_setting_uses_deep_web_retrieval_contract():
         web_requested=True,
         response_speed="完整",
         reasoning_level="高",
+        research_mode="深度研究",
     )
 
     assert route["task_type"] == "deep_research"
     assert route["web_mode"] == "deep"
     assert route["depth_contract"] is True
-    assert "回覆速度設為完整" in "；".join(route["reasons"])
+    assert "研究模式指定為深度研究" in "；".join(route["reasons"])
+
+
+def test_complete_answer_length_does_not_force_deep_research():
+    route = route_task(
+        "請查今天的公告",
+        is_chat=True,
+        web_requested=True,
+        response_speed="完整",
+        reasoning_level="高",
+        research_mode="快速查詢",
+    )
+
+    assert route["task_type"] == "quick_web_lookup"
 
 
 def test_explicit_deep_research_uses_multi_step_route():

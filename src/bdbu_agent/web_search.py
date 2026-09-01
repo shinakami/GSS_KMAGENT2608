@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import ipaddress
+import hashlib
 import json
 import os
 import re
 import socket
+from pathlib import Path
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from io import BytesIO
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -30,6 +32,7 @@ from .response_integrity import (
 )
 from .web_retrieval import rank_web_evidence
 from .web_browser import render_public_page
+from .sqlite_utils import sqlite_connection
 
 
 USER_AGENT = "BDBU-Agent/1.0 (+web research; user-initiated)"
@@ -43,10 +46,122 @@ _OFFICIAL_MARKET_HOSTS = {
     "openapi.twse.com.tw",
     "www.tpex.org.tw",
 }
+_US_MARKET_RE = re.compile(
+    r"美股|美國股市|道瓊|標普(?:\s*500)?|那斯達克|納斯達克|"
+    r"S&P\s*500|NASDAQ|DOW(?:\s+JONES)?|NYSE",
+    re.IGNORECASE,
+)
+_TW_MARKET_RE = re.compile(
+    r"台股|臺股|台灣股市|臺灣股市|加權指數|櫃買",
+    re.IGNORECASE,
+)
 _UNSAFE_RESULT_RE = re.compile(
     r"(?:成人|色情|情色|裸聊|AV片|無碼|h動漫|禁漫|missav|njav|porn|xxx|casino|賭場)",
     re.IGNORECASE,
 )
+
+
+def _query_cache_database() -> Path:
+    configured = os.getenv("BDBU_WEB_QUERY_CACHE_DB", "").strip()
+    return Path(configured or Path(__file__).resolve().parents[2] / ".bdbu_data" / "web_query_cache.sqlite3")
+
+
+def _durable_search_cache_get(cache_key: str) -> list[dict] | None:
+    database = _query_cache_database()
+    if not database.exists():
+        return None
+    try:
+        with sqlite_connection(database, timeout=5) as connection:
+            row = connection.execute(
+                "SELECT results_json,expires_at FROM web_query_cache WHERE cache_key=?",
+                (cache_key,),
+            ).fetchone()
+            if row is None or float(row[1]) <= time.time():
+                return None
+            value = json.loads(row[0])
+            return [dict(item) for item in value] if isinstance(value, list) else None
+    except Exception:
+        return None
+
+
+def _durable_search_cache_put(cache_key: str, sources: list[dict]) -> None:
+    database = _query_cache_database()
+    database.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        ttl = max(30, int(os.getenv("BDBU_WEB_SEARCH_CACHE_SECONDS", "300")))
+    except (TypeError, ValueError):
+        ttl = 300
+    try:
+        with sqlite_connection(database, timeout=10) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS web_query_cache(
+                       cache_key TEXT PRIMARY KEY, results_json TEXT NOT NULL,
+                       expires_at REAL NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO web_query_cache VALUES(?,?,?,CURRENT_TIMESTAMP)",
+                (cache_key, json.dumps(sources, ensure_ascii=False), time.time() + ttl),
+            )
+    except Exception:
+        # Search remains available if a cache file is temporarily locked.
+        return
+
+
+def _research_cache_key(queries: list[str], mode: str) -> str:
+    payload = json.dumps({"queries": queries, "mode": mode}, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _research_cache_get(cache_key: str) -> tuple[list[dict], dict] | None:
+    database = _query_cache_database()
+    if not database.exists():
+        return None
+    try:
+        with sqlite_connection(database, timeout=5) as connection:
+            row = connection.execute(
+                "SELECT sources_json,audit_json,expires_at FROM web_research_cache WHERE cache_key=?",
+                (cache_key,),
+            ).fetchone()
+        if row is None or float(row[2]) <= time.time():
+            return None
+        sources, audit = json.loads(row[0]), json.loads(row[1])
+        if isinstance(sources, list) and isinstance(audit, dict):
+            return [dict(item) for item in sources], dict(audit)
+    except Exception:
+        return None
+    return None
+
+
+def _research_cache_put(cache_key: str, sources: list[dict], audit: dict) -> None:
+    database = _query_cache_database()
+    database.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        ttl = max(30, int(os.getenv("BDBU_WEB_RESEARCH_CACHE_SECONDS", "300")))
+    except (TypeError, ValueError):
+        ttl = 300
+    cache_sources = [
+        {key: value for key, value in item.items() if key != "citation_id"}
+        for item in sources
+    ]
+    try:
+        with sqlite_connection(database, timeout=10) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS web_research_cache(
+                       cache_key TEXT PRIMARY KEY, sources_json TEXT NOT NULL,
+                       audit_json TEXT NOT NULL, expires_at REAL NOT NULL,
+                       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO web_research_cache VALUES(?,?,?,?,CURRENT_TIMESTAMP)",
+                (
+                    cache_key, json.dumps(cache_sources, ensure_ascii=False),
+                    json.dumps(audit, ensure_ascii=False), time.time() + ttl,
+                ),
+            )
+    except Exception:
+        return
 
 
 def canonical_url(url: str) -> str:
@@ -567,35 +682,43 @@ def _search_result_allowed(source: dict, query: str) -> bool:
     return overlap >= 0.05
 
 
-def _target_date_from_queries(queries: list[str]):
-    joined = " ".join(queries)
-    if not re.search(r"今天|今日|現在|目前|即時|本日|today|current", joined, re.IGNORECASE):
-        return None
-    if not re.search(r"股市|股價|大盤|指數|台股|臺股|美股|日股|港股|market|stock", joined, re.IGNORECASE):
-        return None
-    match = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})\b", joined)
-    if not match:
-        return None
-    try:
-        return datetime.strptime(match.group(0), "%Y-%m-%d").date()
-    except ValueError:
-        return None
+def _target_dates_from_queries(queries: list[str]) -> list[date]:
+    """Return every explicit market date instead of collapsing mixed markets."""
+    values: list[date] = []
+    for query in queries:
+        if not re.search(
+            r"股市|股價|大盤|指數|台股|臺股|美股|日股|港股|market|stock|NASDAQ|NYSE|S&P|DOW",
+            str(query),
+            re.IGNORECASE,
+        ):
+            continue
+        for raw in re.findall(r"\b20\d{2}-\d{2}-\d{2}\b", str(query)):
+            try:
+                parsed = datetime.strptime(raw, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if parsed not in values:
+                values.append(parsed)
+    return values
 
 
 def _apply_temporal_eligibility(sources: list[dict], queries: list[str]) -> list[dict]:
     """Keep old market articles from being treated as evidence for today's move."""
-    target = _target_date_from_queries(queries)
-    if target is None:
+    global_targets = _target_dates_from_queries(queries)
+    if not global_targets:
         return sources
-    roc_year = target.year - 1911
-    markers = {
-        target.isoformat(), target.strftime("%Y/%m/%d"), target.strftime("%Y.%m.%d"),
-        target.strftime("%Y%m%d"), f"{target.year}年{target.month}月{target.day}日",
-        f"{roc_year}{target:%m%d}", f"{roc_year}年{target.month}月{target.day}日",
-    }
     values = []
     for source in sources:
         item = dict(source)
+        targets = _target_dates_from_queries(list(item.get("queries") or [])) or global_targets
+        markers: set[str] = set()
+        for target in targets:
+            roc_year = target.year - 1911
+            markers.update({
+                target.isoformat(), target.strftime("%Y/%m/%d"), target.strftime("%Y.%m.%d"),
+                target.strftime("%Y%m%d"), f"{target.year}年{target.month}月{target.day}日",
+                f"{roc_year}{target:%m%d}", f"{roc_year}年{target.month}月{target.day}日",
+            })
         host = (urlsplit(str(item.get("url") or "")).hostname or "").casefold()
         # Use the article header, metadata and leading body as the publication
         # date signal. Sidebars and "latest stories" widgets often contain
@@ -613,7 +736,9 @@ def _apply_temporal_eligibility(sources: list[dict], queries: list[str]) -> list
         else:
             item["temporal_status"] = "rejected_wrong_or_unknown_date"
             item["eligibility_rejection"] = (
-                f"內容無法確認屬於查詢日期 {target.isoformat()}，不可用來解釋當日行情"
+                "內容無法確認屬於查詢日期 "
+                + "、".join(target.isoformat() for target in targets)
+                + "，不可用來解釋指定交易日行情"
             )
         values.append(item)
     return values
@@ -625,6 +750,11 @@ def search_web(query: str, max_results: int | None = None) -> list[dict]:
         cached = _SEARCH_CACHE.get(cache_key)
     if cached and cached[0] > time.monotonic():
         return [dict(item) for item in cached[1]]
+    persisted = _durable_search_cache_get(cache_key)
+    if persisted is not None:
+        with _CACHE_LOCK:
+            _SEARCH_CACHE[cache_key] = (time.monotonic() + 300, [dict(item) for item in persisted])
+        return persisted
     results = DDGS(timeout=15).text(query, region="tw-tzh", safesearch="on", max_results=max_results)
     sources = []
     for item in results or []:
@@ -641,6 +771,7 @@ def search_web(query: str, max_results: int | None = None) -> list[dict]:
             sources.append(source)
     with _CACHE_LOCK:
         _SEARCH_CACHE[cache_key] = (time.monotonic() + 300, [dict(item) for item in sources])
+    _durable_search_cache_put(cache_key, sources)
     return sources
 
 
@@ -655,20 +786,49 @@ def plan_web_queries(prompt: str, mode: str = "quick") -> list[str]:
     now = datetime.now().astimezone()
     year = str(now.year)
     date_value = now.date().isoformat()
-    relative_time = bool(re.search(r"今天|今日|現在|目前|即時|本日|本週|這週|this week|today|current", base, re.IGNORECASE))
+    relative_time = bool(re.search(
+        r"今天|今日|現在|目前|即時|本日|昨天|昨日|前一交易日|本週|這週|"
+        r"this week|today|current|yesterday",
+        base,
+        re.IGNORECASE,
+    ))
     finance = bool(re.search(r"股市|股價|大盤|指數|台股|美股|日股|港股|盤中|收盤|market|stock", base, re.IGNORECASE))
     if relative_time and finance:
-        has_market_scope = bool(re.search(r"台股|美股|日股|港股|陸股|中國股市|歐股|全球", base, re.IGNORECASE))
-        taiwan_scope = bool(re.search(r"台股|臺股|台灣股市|臺灣股市|加權指數|櫃買", base, re.IGNORECASE))
-        roc_date = f"{now.year - 1911}{now:%m%d}" if taiwan_scope else ""
-        candidates = [
-            f"{base} 查詢日期 {date_value}",
-            (
-                f"{date_value} 台灣股市 加權指數 櫃買 盤中 收盤 官方"
-                if not has_market_scope else f"{base} {date_value} {roc_date} 官方 指數 盤中 收盤"
-            ),
-            f"{date_value} 全球主要股市 指數 盤中 收盤 原始資料",
-        ]
+        us_scope = bool(_US_MARKET_RE.search(base))
+        taiwan_scope = bool(_TW_MARKET_RE.search(base))
+        yesterday_requested = bool(re.search(r"昨天|昨日|前一交易日|yesterday", base, re.IGNORECASE))
+        previous_day = now.date() - timedelta(days=1)
+        while previous_day.weekday() >= 5:
+            previous_day -= timedelta(days=1)
+        us_date = previous_day.isoformat() if yesterday_requested else date_value
+        roc_date = f"{now.year - 1911}{now:%m%d}"
+        if us_scope and taiwan_scope:
+            candidates = [
+                f"{us_date} 美股 道瓊 標普500 那斯達克 收盤 漲跌",
+                f"{us_date} S&P 500 Nasdaq Composite Dow Jones close market summary",
+                f"{date_value} 台股 加權指數 櫃買 盤中 收盤 官方 {roc_date}",
+                f"{date_value} 台股 成交量 類股 強弱 法人買賣超",
+                f"{us_date} 美股 收盤 原因 科技股 利率 債券 殖利率",
+                f"{us_date} 美股 對 {date_value} 台股 影響 匯率 風險",
+            ]
+        elif us_scope:
+            candidates = [
+                f"{us_date} 美股 道瓊 標普500 那斯達克 收盤 漲跌",
+                f"{us_date} S&P 500 Nasdaq Composite Dow Jones close market summary",
+                f"{us_date} 美股 收盤 原因 科技股 利率 債券 殖利率",
+            ]
+        elif taiwan_scope:
+            candidates = [
+                f"{date_value} 台股 加權指數 櫃買 盤中 收盤 官方 {roc_date}",
+                f"{date_value} 台股 成交量 類股 強弱 法人買賣超",
+                f"{date_value} 台股 盤勢 原因 國際市場 匯率 利率 新聞",
+            ]
+        else:
+            candidates = [
+                f"{base} 查詢日期 {date_value}",
+                f"{date_value} 台灣股市 加權指數 櫃買 盤中 收盤 官方 {roc_date}",
+                f"{date_value} 全球主要股市 指數 盤中 收盤 原始資料",
+            ]
     else:
         candidates = [
             f"{base} {date_value}" if relative_time else base,
@@ -676,7 +836,7 @@ def plan_web_queries(prompt: str, mode: str = "quick") -> list[str]:
             f"{base} {year} 最新資料",
         ]
     if mode == "deep":
-        if finance:
+        if finance and not (_US_MARKET_RE.search(base) and _TW_MARKET_RE.search(base)):
             market_scope = (
                 "台灣股市 台股"
                 if re.search(r"台股|臺股|台灣股市|臺灣股市", base)
@@ -696,6 +856,55 @@ def plan_web_queries(prompt: str, mode: str = "quick") -> list[str]:
             candidates.append(" ".join(exact_terms) + " official documentation report")
     limit = 3 if mode == "quick" else 6
     return list(dict.fromkeys(item.strip() for item in candidates if item.strip()))[:limit]
+
+
+def requested_market_facets(prompt: str) -> set[str]:
+    value = str(prompt or "")
+    facets: set[str] = set()
+    if _US_MARKET_RE.search(value):
+        facets.add("us_market")
+    if _TW_MARKET_RE.search(value):
+        facets.add("tw_market")
+    return facets
+
+
+def market_source_coverage(prompt: str, sources: list[dict]) -> dict:
+    """Audit that mixed-market answers have evidence for every requested leg."""
+    required = requested_market_facets(prompt)
+    covered: set[str] = set()
+    us_hosts = (
+        "nasdaq.com", "nyse.com", "spglobal.com", "dowjones.com", "reuters.com",
+        "bloomberg.com", "finance.yahoo.com", "marketwatch.com",
+    )
+    for source in sources:
+        host = (urlsplit(str(source.get("url") or "")).hostname or "").casefold()
+        evidence = " ".join((
+            str(source.get("title") or ""), str(source.get("snippet") or ""),
+            str(source.get("full_text") or "")[:5000],
+        ))
+        if _TW_MARKET_RE.search(evidence) or host.endswith(("twse.com.tw", "tpex.org.tw")):
+            covered.add("tw_market")
+        if _US_MARKET_RE.search(evidence) or host.endswith(us_hosts):
+            covered.add("us_market")
+    return {
+        "required": sorted(required),
+        "covered": sorted(required & covered),
+        "missing": sorted(required - covered),
+        "complete": not (required - covered),
+    }
+
+
+def market_gap_queries(prompt: str, missing: list[str] | set[str]) -> list[str]:
+    """Build focused retries for requested market legs with no adopted evidence."""
+    wanted = set(missing)
+    candidates = plan_web_queries(prompt, "deep")
+    selected: list[str] = []
+    for query in candidates:
+        if "us_market" in wanted and _US_MARKET_RE.search(query):
+            selected.append(query)
+        if "tw_market" in wanted and _TW_MARKET_RE.search(query):
+            selected.append(query)
+    return list(dict.fromkeys(selected))[:4]
 
 
 def _diverse_sources(sources: list[dict], limit: int) -> list[dict]:
@@ -813,6 +1022,23 @@ def research_web(
     query_plan_generated = len(clean_queries) == 1
     if query_plan_generated:
         clean_queries = plan_web_queries(clean_queries[0], mode)
+    research_cache_key = _research_cache_key(clean_queries, mode)
+    cached_research = _research_cache_get(research_cache_key)
+    if cached_research is not None:
+        cached_sources, cached_plan = cached_research
+        merged = merge_sources(existing or [], cached_sources)
+        conflicts = detect_source_conflicts(merged)
+        plan = {
+            **cached_plan,
+            "queries": clean_queries,
+            "query_plan_generated": query_plan_generated,
+            "cache_hit": True,
+            "source_conflicts": conflicts,
+        }
+        original_prompt = queries[0] if len(queries) == 1 else " ".join(queries)
+        plan["market_coverage"] = market_source_coverage(original_prompt, merged)
+        emit_progress(report, "重用研究快取", 31, f"已載入 {len(cached_sources)} 個經驗證來源")
+        return merged, plan
     discovered = _official_market_sources(clean_queries)
     errors = []
     emit_progress(
@@ -902,6 +1128,10 @@ def research_web(
         "note": "搜尋候選數不設來源目錄上限；只有通過全文、日期、相關性與品質門檻的證據會取得永久引用編號並送入模型。",
         "errors": errors,
     }
+    original_prompt = queries[0] if len(queries) == 1 else " ".join(queries)
+    plan["market_coverage"] = market_source_coverage(original_prompt, merged)
+    plan["cache_hit"] = False
+    _research_cache_put(research_cache_key, adopted, plan)
     return merged, plan
 
 
@@ -1113,6 +1343,7 @@ def inherit_scoped_citations(text: str) -> tuple[str, int]:
     """
     lines = str(text or "").splitlines()
     heading_scopes: dict[int, str] = {}
+    list_scopes: dict[int, str] = {}
     inherited = 0
     result: list[str] = []
     for index, line in enumerate(lines):
@@ -1120,6 +1351,7 @@ def inherit_scoped_citations(text: str) -> tuple[str, int]:
         heading = re.match(r"^\s*(#{1,6})\s+", line)
         groups = _WEB_CITATION_GROUP.findall(line)
         if heading:
+            list_scopes.clear()
             level = len(heading.group(1))
             heading_scopes = {
                 current_level: group
@@ -1130,6 +1362,29 @@ def inherit_scoped_citations(text: str) -> tuple[str, int]:
                 heading_scopes[level] = groups[-1]
             result.append(line)
             continue
+
+        list_item = re.match(r"^(\s*)(?:[-*+]\s+|\d+[.)、]\s*)", line)
+        indent = len(list_item.group(1).expandtabs(4)) if list_item else len(line) - len(line.lstrip())
+        if list_item:
+            # A citation-bearing list label ending in a colon scopes only its
+            # more deeply indented descendants. This covers the common local-
+            # model form ``* **指數表現** [S2]：`` followed by child
+            # bullets without allowing a source to leak into sibling topics.
+            list_scopes = {
+                current_indent: group
+                for current_indent, group in list_scopes.items()
+                if current_indent < indent
+            }
+            label_without_citation = _WEB_CITATION_GROUP.sub("", stripped)
+            label_without_citation = re.sub(r"[*_`]", "", label_without_citation).strip()
+            if groups and re.search(r"[:：]\s*$", label_without_citation):
+                list_scopes[indent] = groups[-1]
+        elif (
+            stripped
+            and not (stripped.startswith("|") and stripped.endswith("|"))
+            and not _TABLE_SEPARATOR_RE.fullmatch(stripped)
+        ):
+            list_scopes.clear()
 
         # A model may put one citation after the final sentence of a paragraph
         # while intending it to cover the whole line. Expand that scope before
@@ -1163,7 +1418,16 @@ def inherit_scoped_citations(text: str) -> tuple[str, int]:
                 line = "".join(updated_fragments)
                 groups = _WEB_CITATION_GROUP.findall(line)
 
-        scope = heading_scopes[max(heading_scopes)] if heading_scopes else ""
+        descendant_scopes = {
+            current_indent: group
+            for current_indent, group in list_scopes.items()
+            if current_indent < indent
+        }
+        scope = (
+            descendant_scopes[max(descendant_scopes)]
+            if descendant_scopes
+            else heading_scopes[max(heading_scopes)] if heading_scopes else ""
+        )
         following = index + 1
         while following < len(lines) and not lines[following].strip():
             following += 1
@@ -1283,7 +1547,8 @@ def validate_citations(
         if not re.search(
             r"^(?:目前取得的公開資料不足以對|為避免把不同日期或市場|"
             r"為避免加入未經來源支持的內容|請補充更精確的市場|"
-            r"請指定要查詢的市場|現有公開來源不足以支持)",
+            r"請指定要查詢的市場|現有公開來源不足以支持|"
+            r"本次(?:檢索|已採用的來源).{0,30}(?:未取得|未涵蓋))",
             sentence,
         )
     ]

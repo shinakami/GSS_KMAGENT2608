@@ -10,6 +10,45 @@ import re
 import sqlite3
 
 
+def test_local_citation_repair_cannot_rewrite_unlisted_content():
+    original = "已驗證句子 [S1]。\n待修正句子。"
+    output = '''{"repairs":[
+      {"original":"待修正句子。","replacement":"待修正句子 [S2]。"},
+      {"original":"已驗證句子 [S1]。","replacement":"被篡改。"}
+    ]}'''
+
+    repaired, count = chat_response._apply_local_citation_repairs(
+        original, output, ["待修正句子。"]
+    )
+
+    assert count == 1
+    assert repaired == "已驗證句子 [S1]。\n待修正句子 [S2]。"
+
+
+def test_large_citation_prune_is_disclosed_without_restoring_contradiction():
+    delivered = "### 已驗證結論\n台股盤中上漲 [S1]。"
+    original = delivered + "\n" + ("原始分析內容" * 80)
+    citation_audit = {
+        "supported_sentences": 1,
+        "repair": {
+            "removed_claims": ["資金正在擴散。", "今日上漲 9999 點。"],
+            "post_citation_removed_claims": ["後續需觀察成交量。"],
+            "contradicted_claims": ["今日上漲 9999 點。[S1]"],
+        },
+    }
+
+    result, audit = chat_response._preserve_large_citation_prune(
+        delivered, original, citation_audit, minimum_retention=0.8
+    )
+
+    assert "### 待驗證的初稿內容" in result
+    assert "資金正在擴散" in result
+    assert "後續需觀察成交量" in result
+    assert "9999" not in result
+    assert audit["status"] == "partially_verified_with_disclosure"
+    assert audit["unverified_claims_preserved"] == 2
+
+
 def test_chapter_output_filters_nested_files_and_unrequested_sections():
     polluted = """<<<FILE:wrong.pdf>>>
 [[SECTION:other]]
@@ -288,6 +327,104 @@ def test_complete_web_answer_expands_when_depth_contract_is_missing(monkeypatch)
     assert len(calls) == 2
 
 
+def test_complete_web_answer_repairs_depth_again_after_citation_pruning(monkeypatch):
+    initial = """### 結論
+市場短線整體表現偏強 [S1]。
+### 關鍵證據
+發行量加權指數明顯上漲 [S1]。全市場成交量較前期增加 [S1]。主要電子類股同步走強 [S1]。外資出現明顯買超 [S1]。
+### 分析與推論
+上述資料顯示市場買盤增強 [S1]。因此第二推論待刪 [S1]。
+### 限制與後續觀察
+仍需觀察收盤結果 [S1]。"""
+    citation_repair = """### 結論
+市場短線整體表現偏強 [S1]。
+### 關鍵證據
+發行量加權指數明顯上漲 [S1]。全市場成交量較前期增加 [S1]。主要電子類股同步走強 [S1]。外資出現明顯買超 [S1]。
+### 分析與推論
+上述資料顯示市場買盤增強 [S1]。
+### 限制與後續觀察
+仍需觀察收盤結果 [S1]。"""
+    final_repair = """### 結論
+市場短線整體表現偏強 [S1]。
+### 關鍵證據
+發行量加權指數明顯上漲 [S1]。全市場成交量較前期增加 [S1]。主要電子類股同步走強 [S1]。外資出現明顯買超 [S1]。
+### 分析與推論
+上述資料顯示市場買盤增強 [S1]。這反映出短線風險偏好上升 [S1]。
+### 限制與後續觀察
+仍需觀察收盤結果 [S1]。"""
+    streams = iter([
+        iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=initial), finish_reason="stop",
+        )])]),
+        iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=citation_repair), finish_reason="stop",
+        )])]),
+        iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=final_repair), finish_reason="stop",
+        )])]),
+    ])
+    calls = []
+
+    def fake_completion(_client, _reasoning, **kwargs):
+        calls.append(kwargs["messages"])
+        return next(streams)
+
+    def fake_validate(text, _sources, **_kwargs):
+        invalid_sentence = "因此第二推論待刪 [S1]。"
+        invalid = int(invalid_sentence in text)
+        count = text.count("[S1]")
+        return {
+            "checked_sentences": count,
+            "supported_sentences": max(0, count - invalid),
+            "uncited_sentences": 0,
+            "invalid_sentences": invalid,
+            "quality_rejected_citations": 0,
+            "contradicted_sentences": 0,
+            "semantic_entailment_status": "disabled",
+            "semantic_entailment_error": "",
+            "details": ([{
+                "sentence": invalid_sentence,
+                "status": "invalid",
+                "citations": [1],
+            }] if invalid else []),
+        }
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(
+        chat_response,
+        "research_web",
+        lambda *_args, **_kwargs: ([{
+            "citation_id": 1,
+            "title": "市場資料",
+            "url": "https://example.com/market",
+            "full_text": "市場資料",
+            "adoption_status": "adopted",
+        }], {"mode": "deep", "queries": ["市場"]}),
+    )
+    monkeypatch.setattr(chat_response, "validate_citations", fake_validate)
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="高",
+        request_messages=[{"role": "user", "content": "請完整分析市場"}],
+        temperature=0.2, prompt="請完整分析市場",
+        should_build_file=False, format_choice="自動判斷", sources=[],
+        docx_templates=[], report=lambda *_args, **_kwargs: None,
+        cancelled=lambda: False, register_cancel_handler=lambda _handler: None,
+        web_tool_enabled=True, response_speed="完整",
+        task_route={
+            "task_type": "deep_research", "web_mode": "deep",
+            "depth_contract": True,
+        },
+    )
+
+    assert result["content"] == final_repair
+    assert result["response_depth_audit"]["complete"] is True
+    assert result["citation_audit"]["repair"]["post_citation_depth_repair"] is True
+    assert len(calls) == 3
+
+
 def test_web_repair_never_returns_an_empty_outline(monkeypatch):
     outputs = iter([
         "### 市場表現\n台股今日上漲 500 點。[S1]",
@@ -473,6 +610,66 @@ def test_chapter_messages_drop_all_template_contract_and_keep_active_template_se
     assert "reference facts" in compact_text
 
 
+def test_chapter_messages_tell_model_that_output_template_is_loaded_without_reference_text():
+    chapter = [{
+        "section_id": "functional",
+        "title": "功能規格",
+        "tables": [],
+        "template_content": "範本原有章節",
+    }]
+    compact = chat_response._compact_chapter_messages(
+        [{"role": "user", "content": "請依輸出範本產生 Word"}],
+        "請依輸出範本產生 Word",
+        [],
+        chapter,
+        evidence_by_section={"functional": []},
+    )
+    compact_text = chat_response._message_text(compact[-1]["content"])
+
+    assert "<loaded_output_template>" in compact_text
+    assert '"section_id": "functional"' in compact_text
+    assert "輸出範本已成功載入" in compact_text
+    assert "（沒有附件文字）" not in compact_text
+
+
+def test_artifact_subtask_failure_does_not_discard_successful_sibling(monkeypatch):
+    def fake_completion(_client, _reasoning, **_kwargs):
+        content = (
+            "<<<FILE:first.pdf>>>\n第一份\n<<<END_FILE>>>\n"
+            "<<<FILE:second.pdf>>>\n第二份\n<<<END_FILE>>>"
+        )
+        return iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=content), finish_reason="stop"
+        )])])
+
+    class PartiallyFailingArtifactService:
+        def __init__(self, **_kwargs):
+            pass
+
+        def create(self, request):
+            if request.name == "first.pdf":
+                raise ValueError("render QA failed")
+            return {"data": b"%PDF-ok", "name": request.name, "mime": "application/pdf"}
+
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(chat_response, "ArtifactService", PartiallyFailingArtifactService)
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="中",
+        request_messages=[{"role": "user", "content": "產生兩份 PDF"}],
+        temperature=0.2, prompt="產生兩份 PDF",
+        should_build_file=True, format_choice="PDF 文件 (.pdf)", sources=[],
+        docx_templates=[], report=lambda *_args, **_kwargs: None,
+        cancelled=lambda: False, register_cancel_handler=lambda _handler: None,
+    )
+
+    assert [item["name"] for item in result["artifacts"]] == ["second.pdf"]
+    assert result["warnings"][-1]["code"] == "artifact_subtask_failed"
+    assert result["warnings"][-1]["artifact"] == "first.pdf"
+
+
 def test_template_document_uses_one_model_call_and_local_word_fill(monkeypatch, tmp_path):
     template = Document()
     template.add_heading("Original heading", level=1)
@@ -615,6 +812,77 @@ def test_long_document_chapters_are_validated_and_checkpointed_as_document_ir(mo
         "JSON Schema: {" not in call["messages"][0]["content"]
         for call in model_calls
     )
+
+
+def test_gpt_oss_document_uses_content_draft_then_small_section_ir_conversion(
+    monkeypatch, tmp_path
+):
+    template = Document()
+    template.add_heading("Requirements", level=1)
+    template.add_paragraph("old body")
+    stream = BytesIO()
+    template.save(stream)
+    calls = []
+
+    def fake_completion(_client, reasoning, **kwargs):
+        calls.append({"reasoning": reasoning, **kwargs})
+        if kwargs["model"] == "gemma-4-31b":
+            content = "Requirements 完整內容草稿。"
+        else:
+            contracts = json.loads(
+                re.search(r"Contracts: ([^\n]+)", kwargs["messages"][0]["content"]).group(1)
+            )
+            content = json.dumps({
+                "schema_version": 2,
+                "sections": [{
+                    "section_id": item["section_id"],
+                    "title": item["title"],
+                    "blocks": [{"type": "paragraph", "text": "完整需求內容。"}],
+                } for item in contracts],
+            }, ensure_ascii=False)
+        return iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=content), finish_reason="stop"
+        )])])
+
+    class FakeArtifactService:
+        def __init__(self, **_kwargs):
+            pass
+
+        def create(self, request):
+            return {
+                "data": b"two-stage", "name": request.name,
+                "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "template_audit": {},
+            }
+
+    monkeypatch.setenv("BDBU_DOCUMENT_TWO_STAGE", "true")
+    monkeypatch.setenv("BDBU_DOCUMENT_CONTENT_MODEL", "gemma-4-31b")
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(chat_response, "ArtifactService", FakeArtifactService)
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="gpt-oss-20b", reasoning_level="高",
+        request_messages=[{"role": "user", "content": "依範本產生 Word"}],
+        temperature=0.2, prompt="依範本產生 Word",
+        should_build_file=True, format_choice="Word 文件 (.docx)", sources=[],
+        docx_templates=[{"name": "template.docx", "data": stream.getvalue()}],
+        report=lambda *_args, **_kwargs: None, cancelled=lambda: False,
+        register_cancel_handler=lambda _handler: None,
+        checkpoint_database=tmp_path / "two-stage.sqlite3",
+    )
+
+    assert [(call["model"], call["reasoning"]) for call in calls] == [
+        ("gemma-4-31b", "中"), ("gpt-oss-20b", "低")
+    ]
+    structure_messages = str(calls[1]["messages"])
+    assert "<content_draft>" in structure_messages
+    assert "完整內容草稿" in structure_messages
+    assert calls[1]["response_format"]["json_schema"]["schema"]["title"] == (
+        "BDBU SectionIR transport"
+    )
+    assert result["artifacts"][0]["data"] == b"two-stage"
 
 
 def test_document_schema_is_added_to_prompt_only_after_response_format_rejection(

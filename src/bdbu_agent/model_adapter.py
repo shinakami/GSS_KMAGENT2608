@@ -30,9 +30,13 @@ class AgentTurn:
 
 
 def capabilities_for_model(model: str, base_url: str = "") -> ModelCapabilities:
-    """Return conservative defaults; deployments can explicitly override tools."""
+    """Combine benchmark evidence, passive live probes and safe defaults."""
+    from .model_capabilities import benchmark_capabilities, observed_capabilities
+
     name = str(model).casefold()
     local = bool(base_url and "api.openai.com" not in base_url.casefold())
+    benchmark = benchmark_capabilities(model, base_url)
+    observed = observed_capabilities(base_url, model)
     tool_override = os.getenv("LOCAL_LLM_NATIVE_TOOLS", "auto").strip().casefold()
     if tool_override in {"1", "true", "yes", "on"}:
         native_tools = True
@@ -40,13 +44,21 @@ def capabilities_for_model(model: str, base_url: str = "") -> ModelCapabilities:
         native_tools = False
     else:
         native_tools = "gpt-oss" in name or not local
+    if "native_tool_calling" in observed:
+        native_tools = bool(observed["native_tool_calling"].get("value"))
     image_input = "gpt-oss" not in name
+    structured_outputs = bool(benchmark.get("structured_outputs", native_tools))
+    if "structured_outputs" in observed:
+        structured_outputs = bool(observed["structured_outputs"].get("value"))
+    reasoning_effort = bool(benchmark.get("reasoning_effort", True))
+    if "reasoning_effort" in observed:
+        reasoning_effort = bool(observed["reasoning_effort"].get("value"))
     return ModelCapabilities(
         provider="openai" if not local else "gss",
         native_tool_calling=native_tools,
-        structured_outputs=native_tools,
+        structured_outputs=structured_outputs,
         image_input=image_input,
-        reasoning_effort=True,
+        reasoning_effort=reasoning_effort,
         responses_api=not local,
     )
 

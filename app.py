@@ -68,6 +68,7 @@ from src.bdbu_agent.source_registry import (
 )
 from src.bdbu_agent.request_preparation import prepare_request_in_background
 from src.bdbu_agent.model_router import AUTO_MODEL, select_model_for_task
+from src.bdbu_agent.response_integrity import audit_response_depth
 
 
 load_dotenv()
@@ -734,12 +735,25 @@ with st.sidebar:
         options=["快速", "平衡", "完整"],
         key=f"response_speed_{settings_scope}",
         help=(
-            "完整模式會在網路任務中使用深度多查詢檢索，並檢查結論、關鍵證據、"
-            "分析與推論、限制與後續觀察是否齊全；所需時間會高於快速或平衡模式。"
+            "只控制回答篇幅與說明完整度，不再自動改變網路研究深度。"
         ),
     )
+    web_enabled = st.toggle(
+        "🌐 自動搜尋網路",
+        key=f"web_enabled_{settings_scope}",
+        help="搜尋公開網頁並在回答下方提供可點擊來源。",
+    )
+    research_mode = st.selectbox(
+        "網路研究模式",
+        ["自動判斷", "快速查詢", "深度研究"],
+        key=f"research_mode_{settings_scope}",
+        help=(
+            "自動判斷只在題目明確要求深入研究、交叉驗證或趨勢分析時使用深度研究；"
+            "快速查詢限制研究流程；深度研究會執行多查詢、全文證據與引用驗證。"
+        ),
+        disabled=not web_enabled,
+    )
     reasoning_level = st.select_slider("推理程度", options=["低", "中", "高"], key=f"reasoning_level_{settings_scope}")
-    web_enabled = st.toggle("🌐 自動搜尋網路", key=f"web_enabled_{settings_scope}", help="搜尋公開網頁並在回答下方提供可點擊來源。")
     web_result_count = None
     if web_enabled:
         st.caption("自動收集搜尋引擎可取得的來源，不設定人工筆數上限。")
@@ -791,6 +805,7 @@ with st.sidebar:
             "system_prompt": system_prompt,
             "temperature": temperature,
             "response_speed": response_speed,
+            "research_mode": research_mode,
             "reasoning_level": reasoning_level,
             "web_enabled": web_enabled,
             "agent_tools_enabled": agent_tools_enabled,
@@ -865,14 +880,45 @@ for message_index, message in enumerate(messages):
         if message.get("generation_audit"):
             generation = message["generation_audit"]
             continuations = int(generation.get("continuations", 0) or 0)
-            finish_reasons = " → ".join(generation.get("finish_reasons", []) or ["未回報"])
-            status = "完整" if generation.get("complete", True) else "可能截斷"
+            raw_finish_reasons = generation.get("finish_reasons", []) or ["未回報"]
+            finish_labels = {
+                "stop": "stop（正常結束）",
+                "length": "length（達到長度上限）",
+                "max_tokens": "max_tokens（達到長度上限）",
+                "max_completion_tokens": "max_completion_tokens（達到長度上限）",
+                "not_reported": "未回報",
+            }
+            finish_reasons = " → ".join(
+                finish_labels.get(str(reason).casefold(), str(reason))
+                for reason in raw_finish_reasons
+            )
+            status = "正常結束" if generation.get("complete", True) else "可能中斷"
             st.caption(
-                f"輸出完整性：{status}｜服務端結束原因：{finish_reasons}"
+                f"模型傳輸：{status}｜服務端訊號：{finish_reasons}"
                 + (f"｜已自動接續 {continuations} 次" if continuations else "")
             )
+        if message.get("content_postprocess_audit"):
+            postprocess = message["content_postprocess_audit"]
+            retention = float(postprocess.get("verified_retention_ratio", 1.0) or 0.0)
+            preserved = int(postprocess.get("unverified_claims_preserved", 0) or 0)
+            removed = int(postprocess.get("contradicted_claims", 0) or 0)
+            st.caption(
+                f"交付後處理：{postprocess.get('status', '未記錄')}"
+                f"｜引用 QA 後已驗證內容保留 {retention:.0%}"
+                + (f"｜另保留 {preserved} 項待驗證初稿" if preserved else "")
+                + (f"｜移除 {removed} 項矛盾主張" if removed else "")
+            )
+            if preserved:
+                st.warning(
+                    "回答曾被引用 QA 大幅縮減；系統已將證據不足但未矛盾的"
+                    "初稿移至「待驗證的初稿內容」，不會當成已證實結論。"
+                )
         if message.get("response_depth_audit", {}).get("required"):
-            depth = message["response_depth_audit"]
+            stored_depth = message["response_depth_audit"]
+            # Re-evaluate saved answers with the current detector so a refined
+            # rule also fixes historical false warnings after page refresh.
+            depth = audit_response_depth(message.get("content", ""), required=True)
+            depth["attempts"] = stored_depth.get("attempts", [])
             depth_status = "完整" if depth.get("complete") else "仍需補強"
             expansions = sum(
                 1 for item in depth.get("attempts", []) if item.get("phase") == "expanded"
@@ -930,6 +976,24 @@ for message_index, message in enumerate(messages):
                         f"{quality}｜{fetch}{integrity}｜採用：{adoption}｜矛盾：{conflict}  \n"
                         f"{source.get('snippet', '')}"
                     )
+        if message.get("preparation_timing") or message.get("workflow_timing"):
+            preparation = message.get("preparation_timing") or {}
+            workflow_timing = message.get("workflow_timing") or {}
+            total = float(preparation.get("total_seconds", 0) or 0) + float(
+                workflow_timing.get("total_seconds", 0) or 0
+            )
+            with st.expander(f"⏱️ 階段延遲監控｜總計 {total:.1f} 秒"):
+                rows = []
+                for item in preparation.get("stages", []):
+                    rows.append({"階段": f"前處理／{item.get('stage', '')}", "秒數": item.get("seconds", 0)})
+                for item in workflow_timing.get("stages", []):
+                    rows.append({"階段": item.get("stage", ""), "秒數": item.get("seconds", 0)})
+                for index, item in enumerate(workflow_timing.get("model_calls", []), 1):
+                    rows.append({"階段": f"模型呼叫 {index}／佇列等待", "秒數": item.get("queue_wait_seconds", 0)})
+                    rows.append({"階段": f"模型呼叫 {index}／首字", "秒數": item.get("first_text_seconds", 0)})
+                    rows.append({"階段": f"模型呼叫 {index}／完成", "秒數": item.get("total_seconds", 0)})
+                if rows:
+                    st.dataframe(rows, use_container_width=True, hide_index=True)
                     if source.get("quality_dimensions"):
                         st.caption("五維品質：" + "｜".join(
                             f"{key} {value}" for key, value in source["quality_dimensions"].items()
@@ -1170,6 +1234,7 @@ if prompt:
         attachment_names=attachment_names,
         knowledge_available=bool(kb_files),
         response_speed=response_speed,
+        research_mode=research_mode,
         reasoning_level=reasoning_level,
     )
     if is_chat:
@@ -1431,6 +1496,16 @@ if prompt:
         result["model_routing"] = {
             **model_routing,
             "actual_model": result.get("actual_model") or resolved_model,
+        }
+        result["preparation_timing"] = prepared.get("preparation_timing", {})
+        capabilities = capabilities_for_model(resolved_model, BASE_URL)
+        result["model_capabilities"] = {
+            "provider": capabilities.provider,
+            "native_tool_calling": capabilities.native_tool_calling,
+            "structured_outputs": capabilities.structured_outputs,
+            "image_input": capabilities.image_input,
+            "reasoning_effort": capabilities.reasoning_effort,
+            "responses_api": capabilities.responses_api,
         }
         if prepared["template_previews"]:
             result["template_previews"] = prepared["template_previews"]

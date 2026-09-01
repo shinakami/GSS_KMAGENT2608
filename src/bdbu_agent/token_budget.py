@@ -35,6 +35,7 @@ def _model_env_key(model: str) -> str:
 def budget_for_model(
     model: str,
     *,
+    base_url: object = "",
     requested_output_tokens: int | None = None,
     structured: bool = False,
     document: bool = False,
@@ -45,9 +46,19 @@ def budget_for_model(
     ``max_tokens`` cap unless the caller explicitly supplied one.
     """
     model_key = _model_env_key(model)
-    context_window = _bounded_int(
+    configured_context = (
         os.getenv(f"LOCAL_LLM_CONTEXT_{model_key}")
-        or os.getenv("LOCAL_LLM_CONTEXT_TOKENS"),
+        or os.getenv("LOCAL_LLM_CONTEXT_TOKENS")
+    )
+    observed_context = None
+    if not configured_context:
+        try:
+            from .model_capabilities import capability_value
+            observed_context = capability_value(base_url, model, "context_window")
+        except Exception:
+            observed_context = None
+    context_window = _bounded_int(
+        configured_context or observed_context,
         65_536,
         8_192,
         2_000_000,

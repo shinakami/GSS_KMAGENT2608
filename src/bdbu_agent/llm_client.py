@@ -345,6 +345,7 @@ class _CrossProcessModelLease:
 
 _service_gates: dict[str, _ModelServiceQueue] = {}
 _service_gates_lock = threading.Lock()
+_service_slot_counters: dict[str, int] = {}
 
 
 def service_key_for_base_url(base_url: object) -> str:
@@ -378,6 +379,38 @@ def _service_gate(client) -> _ModelServiceQueue:
     return _service_gate_for_key(_service_key(client))
 
 
+def _bounded_concurrency(name: str, default: int = 1) -> int:
+    try:
+        return max(1, min(8, int(os.getenv(name, str(default)))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _workload_service_gate(
+    base_url: object,
+    *,
+    workload: str,
+    slots: int,
+) -> _ModelServiceQueue:
+    """Select one durable capacity slot for a workload.
+
+    The defaults remain conservative (one LLM slot and one embedding slot),
+    while administrators can raise each independently after observing server
+    VRAM and batching behavior. Slot names contain no credentials.
+    """
+    base = service_key_for_base_url(base_url)
+    channel = re.sub(r"[^a-z0-9_.-]+", "-", str(workload).casefold()).strip("-") or "llm"
+    slot_count = max(1, min(8, int(slots)))
+    if channel == "llm" and slot_count == 1:
+        return _service_gate_for_key(base)
+    counter_key = f"{base}::{channel}"
+    with _service_gates_lock:
+        slot = _service_slot_counters.get(counter_key, 0) % slot_count
+        _service_slot_counters[counter_key] = slot + 1
+        key = f"{counter_key}::slot-{slot}"
+        return _service_gates.setdefault(key, _ModelServiceQueue(key))
+
+
 @contextmanager
 def model_service_capacity(
     base_url: object,
@@ -385,6 +418,8 @@ def model_service_capacity(
     priority: int,
     cancelled: Callable[[], bool] | None = None,
     queue_update: Callable[[int, float], None] | None = None,
+    workload: str = "embedding",
+    max_concurrency: int | None = None,
 ):
     """Share the durable endpoint capacity with non-chat model workloads.
 
@@ -392,7 +427,10 @@ def model_service_capacity(
     chat endpoint.  Callers must acquire this lease before any private/local
     semaphore so every path has one lock order and cannot form an ABBA cycle.
     """
-    gate = _service_gate_for_key(service_key_for_base_url(base_url))
+    slots = max_concurrency or _bounded_concurrency(
+        "BDBU_EMBEDDING_SERVICE_MAX_CONCURRENCY", 1
+    )
+    gate = _workload_service_gate(base_url, workload=workload, slots=slots)
     lease = gate.acquire(priority, cancelled, queue_update)
     try:
         yield lease
@@ -623,7 +661,15 @@ def create_completion(
         validate_model_context(context_contract, max_tokens=2_000_000_000)
         if context_contract else 0
     )
-    gate = _service_gate(client)
+    queue_workload = str(kwargs.pop("queue_workload", "llm") or "llm")
+    queue_slots = kwargs.pop("queue_slots", None)
+    if queue_slots is None:
+        queue_slots = _bounded_concurrency("BDBU_LLM_MAX_CONCURRENCY", 1)
+    gate = _workload_service_gate(
+        getattr(client, "base_url", "default"),
+        workload=queue_workload,
+        slots=int(queue_slots),
+    )
     endpoint_key = _service_key(client)
     explicit_fallbacks = kwargs.pop("fallback_models", None)
     # Model availability configuration is not a routing policy. Every
@@ -643,6 +689,7 @@ def create_completion(
         try:
             token_budget = budget_for_model(
                 active_model,
+                base_url=getattr(client, "base_url", "default"),
                 requested_output_tokens=requested_output,
                 structured=structured_output,
                 document=priority >= MODEL_PRIORITY_DOCUMENT,
@@ -697,12 +744,28 @@ def create_completion(
                         )
                         with _reasoning_capabilities_lock:
                             _reasoning_capabilities[capability_key] = True
+                        from .model_capabilities import record_capability
+                        record_capability(
+                            getattr(client, "base_url", "default"), active_model,
+                            "reasoning_effort", True, source="runtime_success",
+                        )
                 except (BadRequestError, TypeError) as exc:
                     if not _reasoning_effort_unsupported(exc):
                         raise
                     with _reasoning_capabilities_lock:
                         _reasoning_capabilities[capability_key] = False
+                    from .model_capabilities import record_capability
+                    record_capability(
+                        getattr(client, "base_url", "default"), active_model,
+                        "reasoning_effort", False, source="runtime_rejection",
+                    )
                     result = client.chat.completions.create(model=active_model, **request_kwargs)
+                if structured_output:
+                    from .model_capabilities import record_capability
+                    record_capability(
+                        getattr(client, "base_url", "default"), active_model,
+                        "structured_outputs", True, source="runtime_acceptance",
+                    )
                 if stream_requested:
                     return _GatedStream(result, gate, lease)
                 if cancelled and cancelled():
@@ -713,6 +776,15 @@ def create_completion(
             except Exception as exc:
                 gate.release(lease)
                 last_error = exc
+                from .model_capabilities import learn_context_window, record_capability
+                learn_context_window(
+                    getattr(client, "base_url", "default"), active_model, exc
+                )
+                if structured_output and structured_output_unsupported(exc):
+                    record_capability(
+                        getattr(client, "base_url", "default"), active_model,
+                        "structured_outputs", False, source="runtime_rejection",
+                    )
                 transient = _is_transient_model_error(exc)
                 unavailable = _model_unavailable_error(exc)
                 if transient and attempt < 3:

@@ -201,6 +201,50 @@ def test_taiwan_market_query_seeds_first_party_apis():
     assert all(item["official_api"] for item in sources)
 
 
+def test_mixed_us_and_taiwan_market_query_is_balanced_and_uses_two_dates():
+    queries = web_search.plan_web_queries("請總結昨日美股跟今日台股", "deep")
+
+    assert len(queries) == 6
+    assert sum("美股" in query or "S&P 500" in query for query in queries) >= 3
+    assert sum("台股" in query for query in queries) >= 2
+    dates = {
+        value
+        for query in queries
+        for value in __import__("re").findall(r"20\d{2}-\d{2}-\d{2}", query)
+    }
+    assert len(dates) == 2
+
+
+def test_temporal_filter_uses_each_sources_discovery_query_date():
+    values = web_search._apply_temporal_eligibility([
+        {
+            "title": "US close",
+            "url": "https://example.com/us",
+            "queries": ["2026-08-31 美股 S&P 500 close"],
+            "full_text": "2026-08-31 S&P 500 market close data",
+        },
+        {
+            "title": "Taiwan intraday",
+            "url": "https://example.com/tw",
+            "queries": ["2026-09-01 台股 加權指數"],
+            "full_text": "2026-09-01 台股加權指數盤中資料",
+        },
+    ], ["2026-08-31 美股", "2026-09-01 台股"])
+
+    assert [item["temporal_status"] for item in values] == ["exact_date", "exact_date"]
+
+
+def test_market_coverage_keeps_requested_markets_independent():
+    coverage = web_search.market_source_coverage(
+        "昨日美股跟今日台股",
+        [{"title": "臺灣證券交易所", "url": "https://www.twse.com.tw/", "full_text": "台股加權指數"}],
+    )
+
+    assert coverage["covered"] == ["tw_market"]
+    assert coverage["missing"] == ["us_market"]
+    assert coverage["complete"] is False
+
+
 def test_wrong_date_market_article_is_ineligible_but_official_latest_is_kept():
     queries = ["今天台股走勢 2026-08-31"]
     values = web_search._apply_temporal_eligibility([

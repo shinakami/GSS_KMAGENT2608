@@ -22,7 +22,7 @@ _TRAILING_CONNECTOR_RE = re.compile(
 _PUBLIC_REASONING_RE = re.compile(
     r"(?:這表示|這意味著|因此|所以|由此可見|可推得|可推論|反映出|顯示出|"
     r"綜合(?:上述|以上|來看)|相較之下|儘管.{0,60}但|可能導致|主要原因|"
-    r"影響在於|代表著)",
+    r"影響在於|代表著|顯示(?:出)?)",
     re.IGNORECASE,
 )
 _DEPTH_SECTION_TERMS = {
@@ -50,6 +50,27 @@ def audit_response_completeness(text: str) -> dict:
         issues.append({"code": "unclosed_code_fence", "message": "程式碼區塊未關閉"})
     if value.count("<<<FILE:") > value.count("<<<END_FILE>>>"):
         issues.append({"code": "unclosed_file_block", "message": "檔案區塊未關閉"})
+
+    # Citation pruning can empty an internal section while leaving later
+    # sections intact. Detect this semantic truncation anywhere, not just when
+    # the final line happens to be a heading.
+    raw_lines = value.splitlines()
+    for index, line in enumerate(raw_lines):
+        heading = re.match(r"^\s*(#{1,6})\s+\S", line)
+        if not heading:
+            continue
+        level = len(heading.group(1))
+        body_found = False
+        for following in raw_lines[index + 1:]:
+            next_heading = re.match(r"^\s*(#{1,6})\s+\S", following)
+            if next_heading and len(next_heading.group(1)) <= level:
+                break
+            if following.strip() and not _THEMATIC_BREAK_RE.fullmatch(following.strip()):
+                body_found = True
+                break
+        if not body_found:
+            issues.append({"code": "empty_section", "message": "回答含有未填寫的章節"})
+            break
 
     last = lines[-1].strip()
     if _HEADING_RE.match(last):
@@ -168,6 +189,23 @@ def remove_orphan_markdown(text: str) -> str:
                 remove.add(previous)
 
     cleaned = [line for index, line in enumerate(lines) if index not in remove]
+    empty_headings: set[int] = set()
+    for index, line in enumerate(cleaned):
+        heading = re.match(r"^\s*(#{1,6})\s+\S", line)
+        if not heading:
+            continue
+        level = len(heading.group(1))
+        body_found = False
+        for following in cleaned[index + 1:]:
+            next_heading = re.match(r"^\s*(#{1,6})\s+\S", following)
+            if next_heading and len(next_heading.group(1)) <= level:
+                break
+            if following.strip() and not _THEMATIC_BREAK_RE.fullmatch(following.strip()):
+                body_found = True
+                break
+        if not body_found:
+            empty_headings.add(index)
+    cleaned = [line for index, line in enumerate(cleaned) if index not in empty_headings]
     while True:
         last_index = next(
             (index for index in range(len(cleaned) - 1, -1, -1) if cleaned[index].strip()),

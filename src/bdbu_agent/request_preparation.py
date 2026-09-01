@@ -5,21 +5,17 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import time
 from pathlib import Path
 from typing import Callable
 
 from .chat_jobs import ChatJobCancelled, emit_progress
-from .document_ir import template_id as calculate_template_id
-from .document_loader import extract_text_from_bytes
 from .input_normalizer import IMAGE_EXTENSIONS, has_template_filename_hint
 from .input_preflight import MAX_FILE_BYTES, image_data_url, validate_file_payload
 from .knowledge_grounding import knowledge_context
 from .knowledge_retrieval import build_task_queries
-from .office_toolchain import (
-    extract_docx_position_map,
-    extract_docx_section_map,
-    preflight_docx_template,
-)
+from .preprocessing_cache import compile_docx_cached, extract_text_cached
+from .document_loader import extract_text_from_bytes
 
 
 def _budget_from_env(name: str, default: int, minimum: int) -> int:
@@ -144,7 +140,9 @@ def prepare_agent_attachments_in_background(
                 url, _image_audit = image_data_url(name, data)
                 image_parts.append({"type": "image_url", "image_url": {"url": url}})
             else:
-                extracted = extract_text_from_bytes(name, data)
+                extracted, _cache_hit = extract_text_cached(
+                    name, data, extractor=extract_text_from_bytes
+                )
                 extracted_text_chars = _append_bounded_text(
                     attachment_context,
                     f"### 附件：{name}\n{extracted}",
@@ -193,6 +191,8 @@ def prepare_request_in_background(
 ) -> dict:
     """Perform every costly parse/index/preflight step after the job exists."""
     emit_progress(report, "背景前處理", 3, "正在讀取附件、範本與知識索引")
+    preparation_started = time.perf_counter()
+    preparation_timings: list[dict] = []
     load_errors: list[str] = []
     text_attachments: list[str] = []
     image_parts: list[dict] = []
@@ -238,6 +238,7 @@ def prepare_request_in_background(
     attachment_failures: list[str] = []
     capability_constraints: list[dict] = []
 
+    attachment_stage_started = time.perf_counter()
     for index, item in enumerate(attachments, 1):
         if cancelled():
             raise ChatJobCancelled()
@@ -286,7 +287,24 @@ def prepare_request_in_background(
                 # on every chapter call and can exhaust the model context.  The
                 # formal document path attaches only the active section's
                 # existing content below after the template has been compiled.
-                extracted = extract_text_from_bytes(name, data)
+                try:
+                    extracted, _cache_hit = extract_text_cached(
+                        name, data, extractor=extract_text_from_bytes
+                    )
+                except Exception:
+                    # A PDF used as a conversion/layout source may be an
+                    # image-only scan. Preserve the explicit conversion
+                    # limitation and let the downstream workflow decide
+                    # whether other inputs provide enough content.
+                    if not (
+                        suffix == ".pdf"
+                        and data.startswith(b"%PDF-")
+                        and role in {"template", "source"}
+                        and format_choice == "Word 文件 (.docx)"
+                    ):
+                        raise
+                    extracted = ""
+                    _cache_hit = False
                 label = "本機附件" if item.get("source") == "local_path" else "任務附件"
                 extracted_text_chars = _append_bounded_text(
                     text_attachments,
@@ -294,17 +312,18 @@ def prepare_request_in_background(
                     extracted_text_chars,
                 )
             if suffix == ".docx" and role == "template":
-                preflight = preflight_docx_template(data, name)
-                compiled_data = preflight.pop("compiled_data", data)
+                compiled, template_cache_hit = compile_docx_cached(name, data)
+                preflight = compiled["preflight"]
+                compiled_data = compiled["compiled_data"]
                 if not preflight.get("compatible"):
                     raise ValueError(
                         "Word 範本預檢失敗：" + "；".join(preflight.get("hard_errors") or [])
                     )
-                identity = calculate_template_id(compiled_data)
+                identity = compiled["template_id"]
                 if identity not in seen_templates:
                     emit_progress(report, "範本編譯", 8, f"正在編譯 {name} 的永久章節定位")
-                    sections = extract_docx_section_map(compiled_data)
-                    position_map = extract_docx_position_map(compiled_data)
+                    sections = compiled["sections"]
+                    position_map = compiled["position_map"]
                     section_text = position_map.get("sections", {})
                     table_text = position_map.get("tables", {})
                     for section in sections:
@@ -324,6 +343,7 @@ def prepare_request_in_background(
                         "template_id": identity,
                         "preflight": preflight,
                         "sections": sections,
+                        "cache_hit": template_cache_hit,
                     })
                     seen_templates.add(identity)
         except AttachmentBudgetExceeded:
@@ -344,6 +364,12 @@ def prepare_request_in_background(
             3 + int(7 * index / max(1, len(attachments))),
             f"已處理附件 {index}/{len(attachments)}",
         )
+    preparation_timings.append({
+        "stage": "attachment_parse_and_template_compile",
+        "seconds": round(time.perf_counter() - attachment_stage_started, 3),
+        "attachments": len(attachments),
+        "templates": len(templates),
+    })
 
     if template_failures:
         raise ValueError(
@@ -363,6 +389,7 @@ def prepare_request_in_background(
         emit_progress(report, "知識庫增量索引", 12, "正在檢查新增、變更與刪除的知識文件")
         task_type = str(task_route.get("task_type") or "")
         refresh_audit: dict = {}
+        index_started = time.perf_counter()
         try:
             refresh_audit = knowledge_index.refresh(kb_dir, cancelled=cancelled)
         except ChatJobCancelled:
@@ -384,6 +411,11 @@ def prepare_request_in_background(
             f"{item.get('source', '知識庫檔案')}：{item.get('error', '無法建立索引')}"
             for item in degradable_index_errors
         )
+        preparation_timings.append({
+            "stage": "knowledge_incremental_index",
+            "seconds": round(time.perf_counter() - index_started, 3),
+            "files": int(refresh_audit.get("files") or 0),
+        })
         formal_knowledge_task = (
             task_type in {"knowledge_answer", "knowledge_document"}
             or (
@@ -409,6 +441,7 @@ def prepare_request_in_background(
         if cancelled():
             raise ChatJobCancelled()
         emit_progress(report, "知識候選檢索", 18, "正在執行 FTS5 與語意向量混合搜尋")
+        retrieval_started = time.perf_counter()
         selected = knowledge_index.search_many(
             build_task_queries(prompt),
             top_k=top_k,
@@ -418,6 +451,11 @@ def prepare_request_in_background(
             retrieval_mode=knowledge_retrieval_mode,
             cancelled=cancelled,
         )
+        preparation_timings.append({
+            "stage": "knowledge_retrieval",
+            "seconds": round(time.perf_counter() - retrieval_started, 3),
+            "chunks": len(selected),
+        })
         if formal_knowledge_task and not selected:
             raise ValueError(
                 "知識檢索沒有取得任何可用片段，已停止正式知識回答，"
@@ -513,4 +551,8 @@ def prepare_request_in_background(
         "input_notices": input_notices,
         "capability_constraints": capability_constraints,
         "template_previews": previews,
+        "preparation_timing": {
+            "total_seconds": round(time.perf_counter() - preparation_started, 3),
+            "stages": preparation_timings,
+        },
     }
