@@ -54,6 +54,23 @@ def test_docx_preflight_compiles_sections_and_tables():
     assert audit["compiled_data"] == source.getvalue()
 
 
+def test_format_instruction_table_is_inventory_only_and_never_writable():
+    document = Document()
+    document.add_heading("需求說明表格式說明", level=1)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "欄位"
+    table.cell(0, 1).text = "說明"
+    stream = BytesIO()
+    document.save(stream)
+
+    schema = extract_docx_template_schema(stream.getvalue())
+    contract = schema["tables"][0]
+
+    assert contract["role"] == "instructional"
+    assert contract["writable"] is False
+    assert contract["required"] is False
+
+
 def test_docx_preflight_repairs_duplicate_zero_nonvisual_ids_before_strict_validation():
     document = Document()
     paragraph = document.add_paragraph("drawing ids")

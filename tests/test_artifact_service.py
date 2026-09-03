@@ -57,7 +57,7 @@ def test_delivery_content_removes_internal_knowledge_ids_only():
     assert "[S3]" in cleaned
 
 
-def test_knowledge_coverage_classification_distinguishes_review_from_blocking():
+def test_knowledge_coverage_classification_keeps_noncritical_gaps_reviewable():
     review = knowledge_coverage_finding({
         "status": "needs_review",
         "available_chunks": 8,
@@ -80,10 +80,21 @@ def test_knowledge_coverage_classification_distinguishes_review_from_blocking():
     })
 
     assert review["severity"] == "recoverable"
-    assert blocked["severity"] == "blocking"
+    assert blocked["severity"] == "recoverable"
 
 
-def test_generic_pdf_applies_same_blocking_knowledge_gate(monkeypatch):
+def test_knowledge_coverage_strict_mode_can_still_block(monkeypatch):
+    monkeypatch.setenv("BDBU_KNOWLEDGE_QA_STRICT", "1")
+    finding = knowledge_coverage_finding({
+        "status": "needs_review", "available_chunks": 8, "claim_units": 4,
+        "supported_claims": 3, "inferred_support_claims": 0,
+        "invalid_citations": 0, "missing_sections": ["security"], "details": [],
+    })
+
+    assert finding["severity"] == "blocking"
+
+
+def test_generic_pdf_does_not_block_only_for_noncritical_knowledge_gaps(monkeypatch):
     monkeypatch.setattr(
         ArtifactService,
         "_qa",
@@ -108,9 +119,9 @@ def test_generic_pdf_applies_same_blocking_knowledge_gate(monkeypatch):
         content="# 報告\n完整內容",
     ))
 
-    assert artifact["qa_levels"]["status"] == "blocked"
-    assert artifact["candidate_only"] is True
-    assert artifact["name"].endswith("_候選內容.txt")
+    assert artifact["qa_levels"]["status"] == "repairable"
+    assert artifact.get("candidate_only") is not True
+    assert artifact["name"].endswith(".pdf")
     assert artifact["knowledge_coverage"]["missing_sections"] == ["security"]
 
 
@@ -806,3 +817,45 @@ def test_generic_formal_docx_with_placeholder_is_only_a_blocked_candidate(monkey
     assert artifact["quality_gate"]["status"] == "failed"
     assert artifact["candidate_only"] is True
     assert artifact["name"] == "formal_候選.docx"
+
+
+def test_pdf_converter_is_never_called_before_word_gate_passes(monkeypatch):
+    template = Document()
+    template.add_heading("Overview", level=1)
+    template.add_paragraph("old")
+    stream = BytesIO()
+    template.save(stream)
+    data = stream.getvalue()
+    identity = template_id(data)
+    document = parse_document_ir(
+        "[[SECTION:overview]]\nnew content",
+        expected_sections=[{"section_id": "overview", "title": "Overview"}],
+        template_identity=identity,
+    )
+    monkeypatch.setattr(
+        "src.bdbu_agent.artifact_service.render_preview",
+        lambda *_args, **_kwargs: {
+            "status": "rendered", "message": "rendered", "images": [], "warnings": [],
+        },
+    )
+
+    service = ArtifactService(
+        docx_templates=[{"name": "template.docx", "data": data, "template_id": identity}],
+        knowledge_audit={
+            "status": "failed", "available_chunks": 0, "claim_units": 1,
+            "supported_claims": 0, "inferred_support_claims": 0,
+            "missing_sections": ["overview"], "details": [],
+        },
+        pdf_converter=lambda *_args: (_ for _ in ()).throw(
+            AssertionError("PDF conversion must not run")
+        ),
+    )
+
+    artifact = service.create(ArtifactRequest(
+        name="output.pdf", format_label="PDF 文件 (.pdf)", content="",
+        template_id=identity, document_ir=document,
+    ))
+
+    assert artifact["name"].endswith("_候選.docx")
+    assert artifact["template_audit"]["qa_levels"]["status"] == "blocked"
+    assert "pdf_conversion" not in artifact["template_audit"]

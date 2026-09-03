@@ -1149,7 +1149,10 @@ def _table_schema(table: ET._Element, section_id: str, table_index: int) -> dict
     if min_rows > 0:
         required = True
     normalized_section = _normalize_slot_id(section_id)
-    is_instructional = normalized_section in {"撰寫格式說明", "填表原則"}
+    is_instructional = (
+        normalized_section in {"撰寫格式說明", "填表原則"}
+        or "格式說明" in normalized_section
+    )
     role = "decorative" if is_decorative else ("instructional" if is_instructional else "data")
     # Keep every table in the immutable template inventory for fidelity QA, but
     # only expose actual data-entry tables to the model.  Cover chrome and the
@@ -1255,6 +1258,7 @@ def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
         package = validate_docx_package(compiled_data)
         schema = extract_docx_template_schema(compiled_data)
         sections = extract_docx_section_map(compiled_data)
+        font_audit = audit_docx_fonts(compiled_data)
     except Exception as exc:
         return {
             "status": "invalid",
@@ -1281,6 +1285,10 @@ def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
         warnings.append(
             "已將同名章節編譯為永久唯一 ID：" + "、".join(sorted(resolved_collisions))
         )
+    if font_audit.get("missing_fonts"):
+        warnings.append(
+            "本機缺少範本字型：" + "、".join(font_audit.get("missing_fonts", []))
+        )
     return {
         "status": "warning" if warnings else "compatible",
         "compatible": True,
@@ -1291,6 +1299,14 @@ def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
         "sections": len(sections),
         "tables": len(schema.get("tables", [])),
         "fields": sum(len(item.get("fields", [])) for item in schema.get("tables", [])),
+        "writable_tables": sum(
+            1 for item in schema.get("tables", []) if item.get("writable") is True
+        ),
+        "required_tables": sum(
+            1 for item in schema.get("tables", []) if item.get("required") is True
+        ),
+        "requested_fonts": font_audit.get("requested_fonts", []),
+        "missing_fonts": font_audit.get("missing_fonts", []),
         "duplicate_section_ids": duplicates,
         "resolved_section_collisions": resolved_collisions,
         "schema_version": schema.get("version", 1),
@@ -2179,7 +2195,12 @@ def _usable_table_width(root: ET._Element, table: ET._Element) -> int:
     return _usable_page_width(root, table)
 
 
-def _normalize_table_geometry(table: ET._Element, usable_width: int) -> dict:
+def _normalize_table_geometry(
+    table: ET._Element,
+    usable_width: int,
+    *,
+    preserve_template_geometry: bool = False,
+) -> dict:
     grid_columns = table.findall(f"{{{WORD_NS}}}tblGrid/{{{WORD_NS}}}gridCol")
     widths: list[int] = []
     for column in grid_columns:
@@ -2188,6 +2209,14 @@ def _normalize_table_geometry(table: ET._Element, usable_width: int) -> dict:
         except ValueError:
             widths.append(0)
     total = sum(widths)
+    if preserve_template_geometry:
+        return {
+            "changed": False,
+            "before_width": total,
+            "after_width": total,
+            "usable_width": usable_width,
+            "skipped": "preserve_template_geometry",
+        }
     if not widths or total <= usable_width or total <= 0:
         return {"changed": False, "before_width": total, "after_width": total, "usable_width": usable_width}
     minimum = min(240, max(1, usable_width // max(1, len(widths))))
@@ -2380,7 +2409,9 @@ def _apply_generated_tables(
                     "table_id": target["table_id"],
                     "occurrence": occurrence,
                     **(
-                        _normalize_table_geometry(instance, usable_width)
+                        _normalize_table_geometry(
+                            instance, usable_width, preserve_template_geometry=True
+                        )
                         if instance_changed
                         else {"changed": False, "skipped": "table_content_unchanged", "usable_width": usable_width}
                     ),
@@ -2440,7 +2471,9 @@ def _apply_generated_tables(
         audit["geometry"].append({
             "table_id": target["table_id"],
             **(
-                _normalize_table_geometry(table, usable_width)
+                _normalize_table_geometry(
+                    table, usable_width, preserve_template_geometry=True
+                )
                 if after_signature != before_signature
                 else {"changed": False, "skipped": "table_content_unchanged", "usable_width": usable_width}
             ),

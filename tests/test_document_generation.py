@@ -408,7 +408,7 @@ def test_empty_optional_table_is_removed_and_invalid_citation_becomes_grounding_
     )
 
     assert len(document.sections[0].blocks) == 1
-    assert document.sections[0].blocks[0].text == "完整內容 "
+    assert document.sections[0].blocks[0].text == "完整內容"
     assert {item["kind"] for item in document.metadata["protocol_repairs"]} >= {
         "invalid_citations_removed", "empty_optional_table_removed",
     }

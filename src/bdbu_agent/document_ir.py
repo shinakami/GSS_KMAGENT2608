@@ -382,14 +382,112 @@ def ensure_document_ir_ids(ir: DocumentIR) -> DocumentIR:
                     f"{section.section_id}\0{index}\0{block.type}\0{block.table_id}".encode("utf-8")
                 ).hexdigest()[:12].upper()
                 block.block_id = "BLK" + digest
-            values = [block.text, *block.headers, *(cell for row in block.rows for cell in row)]
-            inferred = [
-                match.upper()
-                for value in values
-                for match in re.findall(r"K[0-9A-F]{12}", str(value), re.IGNORECASE)
-            ]
+            values = [block.text, block.caption, *block.headers, *(cell for row in block.rows for cell in row)]
+            inferred = [match.upper() for value in values for match in re.findall(
+                r"K[0-9A-F]{12}", str(value), re.IGNORECASE
+            )]
             block.source_ids = list(dict.fromkeys([*block.source_ids, *inferred]))
+            # Evidence identity belongs to typed metadata.  It must never leak
+            # into Word/PDF body text where it changes layout and confuses users.
+            def detach(value: str) -> str:
+                cleaned = re.sub(
+                    r"\s*\[?\bK[0-9A-F]{12}\b\]?",
+                    "",
+                    str(value or ""),
+                    flags=re.IGNORECASE,
+                )
+                cleaned = re.sub(r"\s*[,，;；]\s*(?=[,，;；]|$)", "", cleaned)
+                return re.sub(r"[ \t]+(?=\r?$)", "", cleaned, flags=re.MULTILINE).strip()
+
+            block.text = detach(block.text)
+            block.caption = detach(block.caption)
+            block.headers = [detach(value) for value in block.headers]
+            block.rows = [[detach(value) for value in row] for row in block.rows]
     return ir
+
+
+def repair_document_ir_contract(
+    ir: DocumentIR,
+    *,
+    allowed_tables: Iterable[dict[str, Any]] = (),
+) -> DocumentIR:
+    """Repair stale/model-authored table locators without losing prose.
+
+    A unique header signature may be rebound to an application-owned table ID.
+    Layout echoes are removed and every other unknown table is downgraded to a
+    paragraph inside its original section, so one locator cannot invalidate the
+    entire document.
+    """
+    contracts = [dict(item) for item in allowed_tables if item.get("table_id")]
+    by_id = {str(item["table_id"]): item for item in contracts}
+
+    def signature(values: Iterable[str]) -> tuple[str, ...]:
+        return tuple(normalize_id(value) for value in values if normalize_id(value))
+
+    by_headers: dict[tuple[str, ...], list[dict]] = {}
+    for contract in contracts:
+        fields = list(contract.get("fields") or [])
+        for values in (
+            [str(item.get("field_id") or "") for item in fields],
+            [str(item.get("title") or "") for item in fields],
+        ):
+            key = signature(values)
+            if key:
+                by_headers.setdefault(key, []).append(contract)
+
+    for section in ir.sections:
+        repaired: list[DocumentBlock] = []
+        for block in section.blocks:
+            if block.type != "table" or block.table_id in by_id:
+                repaired.append(block)
+                continue
+            matches = by_headers.get(signature(block.headers), [])
+            matches = list({str(item["table_id"]): item for item in matches}.values())
+            if len(matches) == 1:
+                old_id = block.table_id
+                block.table_id = str(matches[0]["table_id"])
+                block.metadata["contracted"] = True
+                ir.warnings.append({
+                    "code": "table_contract_rebound",
+                    "severity": "recoverable",
+                    "section_id": section.section_id,
+                    "from": old_id,
+                    "to": block.table_id,
+                })
+                repaired.append(block)
+                continue
+            nonempty_headers = [value for value in block.headers if str(value).strip()]
+            nonempty_rows = [
+                [value for value in row if str(value).strip()]
+                for row in block.rows if any(str(value).strip() for value in row)
+            ]
+            if not nonempty_headers and len(nonempty_rows) <= 1 and all(
+                len(row) <= 1 for row in nonempty_rows
+            ):
+                ir.warnings.append({
+                    "code": "layout_table_echo_removed",
+                    "severity": "info",
+                    "section_id": section.section_id,
+                    "table_id": block.table_id,
+                })
+                continue
+            values = [*nonempty_headers, *(value for row in nonempty_rows for value in row)]
+            if values:
+                repaired.append(DocumentBlock(
+                    type="paragraph",
+                    block_id=block.block_id,
+                    text="；".join(values),
+                    metadata={**block.metadata, "downgraded_from_table_id": block.table_id},
+                    source_ids=list(block.source_ids),
+                ))
+            ir.warnings.append({
+                "code": "unknown_table_downgraded",
+                "severity": "recoverable",
+                "section_id": section.section_id,
+                "table_id": block.table_id,
+            })
+        section.blocks = repaired
+    return ensure_document_ir_ids(ir)
 
 
 def document_ir_manifest(ir: DocumentIR) -> dict[str, Any]:
@@ -419,20 +517,29 @@ def document_ir_manifest(ir: DocumentIR) -> dict[str, Any]:
     }
 
 
-def document_ir_to_writer_text(ir: DocumentIR, allowed_table_ids: Iterable[str] = ()) -> str:
-    """Serialize IR for the legacy OOXML engine without exposing model text."""
+def _document_ir_text(
+    ir: DocumentIR,
+    allowed_table_ids: Iterable[str] = (),
+    *,
+    include_evidence_ids: bool = False,
+) -> str:
+    ensure_document_ir_ids(ir)
     allowed = [str(item).strip() for item in allowed_table_ids if str(item).strip()]
     allowed_exact, allowed_aliases = _build_locator_indexes(allowed, lambda item: item)
     output: list[str] = []
     for section in ir.sections:
         output.append(f"[[SECTION:{section.section_id}]]")
         for block in section.blocks:
+            evidence = (
+                " [" + ", ".join(block.source_ids) + "]"
+                if include_evidence_ids and block.source_ids else ""
+            )
             if block.type == "heading":
-                output.append("#" * max(1, min(6, block.level or 1)) + " " + block.text)
+                output.append("#" * max(1, min(6, block.level or 1)) + " " + block.text + evidence)
             elif block.type in {"paragraph", "list_item"}:
-                output.append(("- " if block.type == "list_item" else "") + block.text)
+                output.append(("- " if block.type == "list_item" else "") + block.text + evidence)
             elif block.type == "image":
-                output.append(f"[[IMAGE:{section.section_id}|{block.asset_name}|{block.caption}]]")
+                output.append(f"[[IMAGE:{section.section_id}|{block.asset_name}|{block.caption}{evidence}]]")
             elif block.type == "table":
                 table_target, _match_status = (
                     _resolve_locator(block.table_id, allowed_exact, allowed_aliases)
@@ -442,7 +549,7 @@ def document_ir_to_writer_text(ir: DocumentIR, allowed_table_ids: Iterable[str] 
                     output.append(f"[[TABLE:{table_target}]]")
                     output.append(" | ".join(block.headers))
                     output.append(" | ".join("---" for _ in block.headers))
-                    output.extend(" | ".join(row) for row in block.rows)
+                    output.extend(" | ".join(row) + evidence for row in block.rows)
                     output.append("[[END_TABLE]]")
                 else:
                     for row in block.rows:
@@ -453,6 +560,16 @@ def document_ir_to_writer_text(ir: DocumentIR, allowed_table_ids: Iterable[str] 
                         if pairs:
                             output.append("；".join(pairs))
     return "\n".join(output)
+
+
+def document_ir_to_writer_text(ir: DocumentIR, allowed_table_ids: Iterable[str] = ()) -> str:
+    """Serialize IR for OOXML writers without exposing internal evidence IDs."""
+    return _document_ir_text(ir, allowed_table_ids, include_evidence_ids=False)
+
+
+def document_ir_to_grounding_text(ir: DocumentIR, allowed_table_ids: Iterable[str] = ()) -> str:
+    """Serialize an audit-only view that rejoins evidence stored in metadata."""
+    return _document_ir_text(ir, allowed_table_ids, include_evidence_ids=True)
 
 
 def document_ir_units(ir: DocumentIR) -> list[dict[str, str]]:

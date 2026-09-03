@@ -939,8 +939,16 @@ for message_index, message in enumerate(messages):
                 for preview in message["template_previews"]:
                     st.markdown(
                         f"**{preview.get('name', '')}**｜{preview.get('template_id', '')}｜"
-                        f"{len(preview.get('sections', []))} 章｜{preview.get('tables', 0)} 表"
+                        f"{len(preview.get('sections', []))} 章｜"
+                        f"{preview.get('writable_tables', preview.get('tables', 0))} 個可寫表格｜"
+                        f"{preview.get('required_tables', 0)} 個必填表格｜"
+                        f"{preview.get('fields', 0)} 個欄位"
                     )
+                    if preview.get("missing_fonts"):
+                        st.warning(
+                            "產製前字型預檢：本機缺少 "
+                            + "、".join(preview.get("missing_fonts", []))
+                        )
                     st.dataframe(preview.get("sections", []), use_container_width=True, hide_index=True)
         if message.get("artifact"):
             artifact = message["artifact"]

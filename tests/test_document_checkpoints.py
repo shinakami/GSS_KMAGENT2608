@@ -175,3 +175,35 @@ def test_unfinished_received_attempt_is_marked_orphaned_on_restart(tmp_path):
         ).fetchone()
     assert status == "orphaned"
     assert "before DocumentIR validation" in error
+
+
+def test_checkpoint_contract_fingerprint_rejects_changed_template_contract(tmp_path):
+    store = DocumentCheckpointStore(tmp_path / "checkpoints.sqlite3")
+    old_contract = [{"section_id": "overview", "title": "概述"}]
+    document = parse_document_ir(
+        "[[SECTION:overview]]\n舊契約內容", expected_sections=old_contract,
+        template_identity="TPL-ONE",
+    )
+    store.save_ir(
+        "run", 0, 0, ["overview"], document,
+        expected_sections=old_contract, template_identity="TPL-ONE",
+        generation_policy="complete|v1",
+    )
+
+    assert store.load_ir(
+        "run", 0, 0,
+        expected_sections=old_contract, template_identity="TPL-ONE",
+        generation_policy="complete|v1",
+    ) is not None
+    assert store.load_ir(
+        "run", 0, 0,
+        expected_sections=[{"section_id": "overview", "title": "新概述"}],
+        template_identity="TPL-TWO", generation_policy="complete|v2",
+    ) is None
+
+    with sqlite3.connect(tmp_path / "checkpoints.sqlite3") as connection:
+        status, validation = connection.execute(
+            "SELECT status,validation_json FROM document_chapters WHERE run_key='run'"
+        ).fetchone()
+    assert status == "needs_repair"
+    assert "checkpoint_contract_fingerprint_mismatch" in validation

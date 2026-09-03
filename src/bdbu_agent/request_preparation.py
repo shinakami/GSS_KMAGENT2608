@@ -319,6 +319,16 @@ def prepare_request_in_background(
                     raise ValueError(
                         "Word 範本預檢失敗：" + "；".join(preflight.get("hard_errors") or [])
                     )
+                if preflight.get("missing_fonts"):
+                    emit_progress(
+                        report,
+                        "產製前字型預檢",
+                        8,
+                        f"{name}：本機缺少 "
+                        + "、".join(preflight.get("missing_fonts", []))
+                        + "；會在開始生成前標示替代風險",
+                        kind="warning",
+                    )
                 identity = compiled["template_id"]
                 if identity not in seen_templates:
                     emit_progress(report, "範本編譯", 8, f"正在編譯 {name} 的永久章節定位")
@@ -531,6 +541,11 @@ def prepare_request_in_background(
                 for section in item.get("sections", [])
             ],
             "tables": item["preflight"].get("tables", 0),
+            "writable_tables": item["preflight"].get("writable_tables", 0),
+            "required_tables": item["preflight"].get("required_tables", 0),
+            "fields": item["preflight"].get("fields", 0),
+            "requested_fonts": item["preflight"].get("requested_fonts", []),
+            "missing_fonts": item["preflight"].get("missing_fonts", []),
             "warnings": item["preflight"].get("warnings", []),
             "hard_errors": item["preflight"].get("hard_errors", []),
         }

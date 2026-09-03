@@ -33,6 +33,7 @@ from .document_ir import (
     DocumentBlock,
     DocumentIR,
     DocumentSection,
+    document_ir_to_grounding_text,
     document_ir_to_writer_text,
     merge_document_irs,
     parse_document_ir,
@@ -1337,7 +1338,7 @@ def generate_response(
             return hashlib.sha256(payload).hexdigest()
 
         immutable_job_spec = {
-            "job_spec_version": 3,
+            "job_spec_version": 4,
             "prompt_sha256": content_digest(prompt),
             "message_contract": [
                 {
@@ -1386,6 +1387,21 @@ def generate_response(
                 "rerank_enabled": bool(knowledge_rerank_enabled),
             },
             "protocol": DOCUMENT_SECTION.wire_id,
+            "template_contracts": [
+                {
+                    "template_id": str(template.get("template_id") or ""),
+                    "manifest_protocol": str(
+                        (template.get("manifest") or {}).get("protocol") or ""
+                    ),
+                    "contract_sha256": content_digest(json.dumps(
+                        template.get("sections") or [],
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        default=str,
+                    )),
+                }
+                for template in docx_templates
+            ],
         }
         run_key = document_run_key(
             prompt,
@@ -1752,6 +1768,9 @@ def generate_response(
                     expected_sections=[section],
                     allowed_tables=_section_tables(section),
                     template_identity=template["template_id"],
+                    generation_policy=(
+                        f"{document_strategy}|{DOCUMENT_SECTION.wire_id}"
+                    ),
                 )
                 if cached is None:
                     pending.append(section)
@@ -1892,7 +1911,10 @@ def generate_response(
                         writer_text = document_ir_to_writer_text(
                             document, [table["table_id"] for table in _section_tables(section)]
                         )
-                        grounding = audit_knowledge_grounding(writer_text, chunks, [section_id])
+                        grounding_text = document_ir_to_grounding_text(
+                            document, [table["table_id"] for table in _section_tables(section)]
+                        )
+                        grounding = audit_knowledge_grounding(grounding_text, chunks, [section_id])
                         document.metadata["knowledge_grounding"] = grounding
                         if grounding.get("status") != "pass":
                             document.warnings.append({
@@ -1918,7 +1940,7 @@ def generate_response(
                                 section_indexes=index_by_id,
                             ).get(section_id)
                             if repaired is not None:
-                                repaired_text = document_ir_to_writer_text(
+                                repaired_text = document_ir_to_grounding_text(
                                     repaired, [table["table_id"] for table in _section_tables(section)]
                                 )
                                 repaired_audit = audit_knowledge_grounding(repaired_text, chunks, [section_id])
@@ -1951,6 +1973,10 @@ def generate_response(
                             ),
                             expected_sections=[section],
                             allowed_tables=_section_tables(section),
+                            template_identity=template["template_id"],
+                            generation_policy=(
+                                f"{document_strategy}|{DOCUMENT_SECTION.wire_id}"
+                            ),
                         )
                         if checkpoint_audit["status"] == "failed":
                             failed_sections.append(section_id)
@@ -2820,11 +2846,18 @@ replacement 只能使用下方證據直接支持的內容；無法支持時不�
             and (audit.get("quality_gate") or {}).get("status") != "failed"
             and (not expected_ext or actual_ext == str(expected_ext).casefold())
         )
+        qa_levels = audit.get("qa_levels") or {}
+        blocking_codes = [
+            str(item.get("code") or "unknown")
+            for item in qa_levels.get("blocking", [])
+            if isinstance(item, dict)
+        ]
         delivery_items.append({
             "requested_name": requested_name,
             "requested_format": requested_format,
             "actual_name": str((artifact or {}).get("name") or ""),
             "status": "delivered" if formal else ("candidate" if artifact else "failed"),
+            "blocking_findings": blocking_codes,
         })
     delivery_complete = bool(delivery_items) and all(
         item["status"] == "delivered" for item in delivery_items
@@ -2857,6 +2890,7 @@ replacement 只能使用下方證據直接支持的內容；無法支持時不�
                 "requested_name": item.get("requested_name", ""),
                 "actual_name": item.get("actual_name", ""),
                 "status": item.get("status", ""),
+                "blocking_findings": item.get("blocking_findings", []),
             }
             for item in delivery_items
         ],

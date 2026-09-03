@@ -7,7 +7,13 @@ import json
 import sqlite3
 from pathlib import Path
 
-from .document_ir import DocumentIR, IR_SCHEMA_VERSION, parse_document_ir, validate_document_ir
+from .document_ir import (
+    DocumentIR,
+    IR_SCHEMA_VERSION,
+    parse_document_ir,
+    repair_document_ir_contract,
+    validate_document_ir,
+)
 from .protocol_registry import DOCUMENT_CHECKPOINT
 from .sqlite_utils import sqlite_connection
 
@@ -61,6 +67,27 @@ def document_run_key(
     ).hexdigest()
 
 
+def checkpoint_contract_fingerprint(
+    *,
+    template_identity: str = "",
+    expected_sections=(),
+    allowed_tables=(),
+    generation_policy: str = "",
+) -> str:
+    """Identify the exact structure that a typed chapter was validated against."""
+    identity = {
+        "checkpoint_version": CHECKPOINT_SCHEMA_VERSION,
+        "document_ir_version": IR_SCHEMA_VERSION,
+        "template_identity": str(template_identity or ""),
+        "generation_policy": str(generation_policy or ""),
+        "expected_sections": _compact_identity(list(expected_sections or ())),
+        "allowed_tables": _compact_identity(list(allowed_tables or ())),
+    }
+    return hashlib.sha256(
+        json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
 class DocumentCheckpointStore:
     def __init__(self, database: Path):
         self.database = Path(database)
@@ -101,6 +128,11 @@ class DocumentCheckpointStore:
             if "validation_json" not in columns:
                 connection.execute(
                     "ALTER TABLE document_chapters ADD COLUMN validation_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if "contract_fingerprint" not in columns:
+                connection.execute(
+                    "ALTER TABLE document_chapters "
+                    "ADD COLUMN contract_fingerprint TEXT NOT NULL DEFAULT ''"
                 )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS document_chapter_attempts(
@@ -215,18 +247,40 @@ class DocumentCheckpointStore:
         expected_sections=(),
         allowed_tables=(),
         template_identity: str = "",
+        generation_policy: str = "",
         allow_legacy_migration: bool = False,
     ) -> DocumentIR | None:
         """Load only contract-valid checkpoints; isolate legacy rows by default."""
         with self._connect() as connection:
             row = connection.execute(
-                """SELECT content,ir_json,status,checkpoint_version FROM document_chapters
+                """SELECT content,ir_json,status,checkpoint_version,contract_fingerprint FROM document_chapters
                    WHERE run_key=? AND template_no=? AND chapter_no=?""",
                 (run_key, template_no, chapter_no),
             ).fetchone()
         if not row:
             return None
-        content, ir_json, status, checkpoint_version = row
+        content, ir_json, status, checkpoint_version, stored_fingerprint = row
+        expected_fingerprint = checkpoint_contract_fingerprint(
+            template_identity=template_identity,
+            expected_sections=expected_sections,
+            allowed_tables=allowed_tables,
+            generation_policy=generation_policy,
+        )
+        legacy_fingerprint_migration = (
+            allow_legacy_migration
+            and int(checkpoint_version or 1) < CHECKPOINT_SCHEMA_VERSION
+        )
+        if stored_fingerprint != expected_fingerprint and not legacy_fingerprint_migration:
+            self._mark_existing_needs_repair(
+                run_key, template_no, chapter_no,
+                {
+                    "status": "failed",
+                    "reason": "checkpoint_contract_fingerprint_mismatch",
+                    "stored": stored_fingerprint,
+                    "expected": expected_fingerprint,
+                },
+            )
+            return None
         legacy_allowed = allow_legacy_migration and int(checkpoint_version or 1) < CHECKPOINT_SCHEMA_VERSION
         if status != "complete" and not legacy_allowed:
             return None
@@ -259,6 +313,10 @@ class DocumentCheckpointStore:
                 {"status": "failed", "reason": "checkpoint_parse_failed", "error": str(exc)},
             )
             return None
+        document = repair_document_ir_contract(
+            document,
+            allowed_tables=allowed_tables,
+        )
         audit = validate_document_ir(
             document,
             expected_sections=expected_sections,
@@ -358,6 +416,8 @@ class DocumentCheckpointStore:
         legacy_content: str = "",
         expected_sections=(),
         allowed_tables=(),
+        template_identity: str = "",
+        generation_policy: str = "",
     ) -> dict:
         audit = validate_document_ir(
             document,
@@ -369,18 +429,26 @@ class DocumentCheckpointStore:
             connection.execute(
                 """INSERT INTO document_chapters(
                     run_key,template_no,chapter_no,section_ids_json,content,status,ir_json,
-                    checkpoint_version,validation_json
-                ) VALUES(?,?,?,?,?,?,?,?,?)
+                    checkpoint_version,validation_json,contract_fingerprint
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(run_key,template_no,chapter_no) DO UPDATE SET
                     section_ids_json=excluded.section_ids_json,content=excluded.content,
                     status=excluded.status,ir_json=excluded.ir_json,
                     checkpoint_version=excluded.checkpoint_version,
-                    validation_json=excluded.validation_json,updated_at=CURRENT_TIMESTAMP""",
+                    validation_json=excluded.validation_json,
+                    contract_fingerprint=excluded.contract_fingerprint,
+                    updated_at=CURRENT_TIMESTAMP""",
                 (
                     run_key, template_no, chapter_no,
                     json.dumps(section_ids, ensure_ascii=False), legacy_content, status,
                     document.to_json(), CHECKPOINT_SCHEMA_VERSION,
                     json.dumps(audit, ensure_ascii=False, sort_keys=True),
+                    checkpoint_contract_fingerprint(
+                        template_identity=template_identity or document.template_id,
+                        expected_sections=expected_sections,
+                        allowed_tables=allowed_tables,
+                        generation_policy=generation_policy,
+                    ),
                 ),
             )
         return audit

@@ -7,6 +7,7 @@ from src.bdbu_agent.document_ir import (
     document_ir_units,
     normalize_document_text,
     parse_document_ir,
+    repair_document_ir_contract,
     validate_document_ir,
 )
 import pytest
@@ -208,3 +209,38 @@ def test_ambiguous_normalized_alias_is_rejected_instead_of_guessing_contract():
                 {"table_id": "risktable", "section_id": "document"},
             ],
         )
+
+
+def test_unknown_table_is_locally_downgraded_without_failing_whole_document():
+    document = DocumentIR(sections=[DocumentSection(
+        "instructions",
+        blocks=[DocumentBlock(
+            "table", table_id="stale-table", headers=["項目", "說明"],
+            rows=[["保留內容", "不能丟失"]],
+        )],
+    )])
+
+    repaired = repair_document_ir_contract(document, allowed_tables=[])
+
+    block = repaired.sections[0].blocks[0]
+    assert block.type == "paragraph"
+    assert "保留內容" in block.text
+    assert repaired.warnings[-1]["code"] == "unknown_table_downgraded"
+    assert validate_document_ir(
+        repaired, expected_sections=[{"section_id": "instructions"}], allowed_tables=[]
+    )["status"] != "failed"
+
+
+def test_internal_knowledge_ids_are_detached_into_block_metadata():
+    document = DocumentIR(sections=[DocumentSection(
+        "overview",
+        blocks=[DocumentBlock(
+            "paragraph", text="需求來自知識庫 [K9DAD128C87FC]。"
+        )],
+    )])
+
+    payload = document.to_dict()
+    block = payload["sections"][0]["blocks"][0]
+
+    assert "K9DAD128C87FC" not in block["text"]
+    assert block["source_ids"] == ["K9DAD128C87FC"]

@@ -98,4 +98,13 @@ def prepare_docx_templates(
             f"{compiled.preflight['tables']} 個表格；狀態 {compiled.preflight['status']}；"
             f"Manifest {'快取命中' if compiled.cache_hit else '已建立'}",
         )
+        if compiled.preflight.get("missing_fonts"):
+            emit_progress(
+                report,
+                "產製前字型預檢",
+                8,
+                f"{item.get('name', '')}：本機缺少 "
+                + "、".join(compiled.preflight.get("missing_fonts", [])),
+                kind="warning",
+            )
     return PreparedTemplates(prepared, manifests, cache_hits)

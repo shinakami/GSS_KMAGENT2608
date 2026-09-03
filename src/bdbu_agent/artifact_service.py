@@ -7,6 +7,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Callable
 import hashlib
+import os
 import re
 
 from openpyxl import load_workbook
@@ -657,20 +658,26 @@ def knowledge_coverage_finding(audit: dict | None) -> dict | None:
     supported = int(audit.get("supported_claims") or 0)
     inferred = int(audit.get("inferred_support_claims") or 0)
     unsupported = max(0, claim_units - supported - inferred)
+    critical_fact_mismatches = list(audit.get("critical_fact_mismatches") or [])
+    strict_grounding = os.getenv("BDBU_KNOWLEDGE_QA_STRICT", "0").strip().casefold() in {
+        "1", "true", "yes", "on",
+    }
     blocking = bool(
         status in {"failed", "blocked"}
-        or missing_sections
-        or invalid_citations
-        or fact_mismatches
+        or critical_fact_mismatches
         or (claim_units > 0 and (available_chunks <= 0 or supported + inferred <= 0))
+        or (
+            strict_grounding
+            and (missing_sections or invalid_citations or fact_mismatches or unsupported)
+        )
     )
     return {
         "code": "knowledge_coverage_needs_review",
         "severity": "blocking" if blocking else "recoverable",
         "message": (
-            "知識依據不完整，正式文件已阻斷交付"
+            "知識依據存在關鍵缺失或矛盾，正式文件已阻斷交付"
             if blocking else
-            "內容已有知識候選支持，但仍有未直接標註來源的主張需要人工抽查"
+            "知識覆蓋或引用仍需人工抽查；已保留內容且不單獨阻斷正式文件"
         ),
         "details": {
             "status": status,
@@ -682,6 +689,8 @@ def knowledge_coverage_finding(audit: dict | None) -> dict | None:
             "invalid_citations": invalid_citations,
             "missing_sections": missing_sections,
             "fact_mismatches": fact_mismatches[:24],
+            "critical_fact_mismatches": critical_fact_mismatches[:24],
+            "strict_grounding": strict_grounding,
         },
         "candidate_preserved": True,
     }
@@ -1208,6 +1217,14 @@ class ArtifactService:
                 audit,
             )
         if request.format_label == "PDF 文件 (.pdf)":
+            audit["pdf_preflight"] = {
+                "word_package": audit["package_validation"].get("status"),
+                "word_render": audit["qa"].get("status"),
+                "word_contract": ir_validation.get("status"),
+                "word_quality_gate": audit["qa_levels"].get("status"),
+                "eligible": True,
+                "message": "Word 核心 QA 通過後才進入 PDF 轉檔",
+            }
             data, conversion = self.pdf_converter(docx_data, template["name"])
             name = request.name if requested_suffix == ".pdf" else f"{Path(template['name']).stem}_產出.pdf"
             audit["pdf_conversion"] = conversion
