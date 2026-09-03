@@ -297,7 +297,12 @@ def run_agent_loop(
         citation_audit = validate_citations(final_text, context.sources, cancelled=context.cancelled)
         citation_audit["inherited_scoped_citations"] = inherited_citations
         issue_count = citation_audit["uncited_sentences"] + citation_audit["invalid_sentences"]
-        if issue_count:
+        qa_content_policy = os.getenv("BDBU_QA_CONTENT_POLICY", "preserve").strip().casefold()
+        qa_may_rewrite_content = qa_content_policy in {"repair", "rewrite", "strict"}
+        citation_audit["content_policy"] = (
+            "rewrite" if qa_may_rewrite_content else "preserve"
+        )
+        if issue_count and qa_may_rewrite_content:
             emit_progress(report, "驗證與修正引用", 82, f"正在修正 {issue_count} 個引用問題")
             issues = [item for item in citation_audit["details"] if item["status"] != "ok"][:40]
             repair_prompt = f"""請修正下列回答的引用。保留原意與格式，但每個由網路支持的可驗證陳述都要在句末加上真正支持它的永久來源 ID（例如 [S1]）。
@@ -340,6 +345,12 @@ def run_agent_loop(
             if not answer_has_substantive_web_content(final_text):
                 final_text = insufficient_evidence_answer(context.task, context.sources)
                 citation_audit["status"] = "insufficient_evidence"
+        elif issue_count:
+            citation_audit["status"] = "completed_with_unverified_claims"
+            citation_audit["warning"] = (
+                f"引用 QA 發現 {issue_count} 個未完全驗證的敘述；"
+                "已保留模型完整原文，未進行刪減或重寫。"
+            )
 
     try:
         report(final_text, kind="output")

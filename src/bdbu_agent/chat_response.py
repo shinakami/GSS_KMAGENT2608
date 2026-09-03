@@ -354,10 +354,21 @@ def _template_section_context(chapter: list[dict], max_chars: int = 24_000) -> s
 
 
 def _section_tables(section: dict) -> list[dict]:
-    return [
-        table for table in section.get("tables", [])
-        if table.get("table_id") and table.get("writable", True)
-    ]
+    tables = []
+    for table in section.get("tables", []):
+        if not table.get("table_id"):
+            continue
+        # Old cached contracts did not have ``writable``.  Only a table with
+        # actual compiled fields is safe in that case; an empty-field cover
+        # table must never be treated as model input by default.
+        writable = table.get("writable")
+        if writable is None:
+            writable = bool(table.get("fields")) and table.get("role") not in {
+                "decorative", "instructional",
+            }
+        if writable:
+            tables.append(table)
+    return tables
 
 
 def _document_section_top_k(section: dict, configured: int, attempt_no: int = 1) -> int:
@@ -724,6 +735,11 @@ def generate_response(
             or (task_route or {}).get("task_type") == "deep_research"
         )
     )
+    # QA is observational by default.  It may flag unsupported or incomplete
+    # claims, but it must never silently shorten the model's answer.  The old
+    # rewriting behaviour remains an explicit compatibility opt-in only.
+    qa_content_policy = os.getenv("BDBU_QA_CONTENT_POLICY", "preserve").strip().casefold()
+    qa_may_rewrite_content = qa_content_policy in {"repair", "rewrite", "strict"}
 
     def track_model_context(audit: dict) -> None:
         nonlocal last_actual_model
@@ -735,6 +751,7 @@ def generate_response(
 
     docx_templates = list(docx_templates)
     long_document_irs: dict[str, object] = {}
+    long_document_template_indexes: dict[str, int] = {}
     document_knowledge_packs: list[dict] = []
     document_grounding_chunks: list[dict] = []
     document_section_audits: list[dict] = []
@@ -1391,6 +1408,7 @@ def generate_response(
         grounding_used = 0
         file_blocks: list[str] = []
         template_failures: list[dict] = []
+        section_failure_reasons: dict[str, str] = {}
 
         def section_document(document: DocumentIR, section_id: str, template_identity: str) -> DocumentIR | None:
             matched = [section for section in document.sections if section.section_id == section_id and section.blocks]
@@ -1656,7 +1674,9 @@ def generate_response(
                     allow_legacy_fallback=False,
                 )
             except Exception as exc:
+                concise_error = str(exc)[:1_500]
                 for section_id in section_ids:
+                    section_failure_reasons[section_id] = concise_error
                     store.record_attempt(
                         run_key, template_no, section_indexes[section_id], attempt_no, [section_id],
                         raw_output=raw, status="failed", error=str(exc),
@@ -1669,6 +1689,7 @@ def generate_response(
             for section_id in section_ids:
                 item = section_document(parsed, section_id, template_identity)
                 if item is None:
+                    section_failure_reasons[section_id] = "模型 JSON 未回傳這個 section_id"
                     store.record_attempt(
                         run_key, template_no, section_indexes[section_id], attempt_no, [section_id],
                         raw_output=raw, status="needs_repair", error="expected section missing from JSON payload",
@@ -1683,6 +1704,9 @@ def generate_response(
                     allowed_tables=_section_tables(contract),
                 )
                 if audit["status"] == "failed":
+                    section_failure_reasons[section_id] = json.dumps(
+                        audit, ensure_ascii=False, sort_keys=True
+                    )[:1_500]
                     store.record_attempt(
                         run_key, template_no, section_indexes[section_id], attempt_no, [section_id],
                         raw_output=raw, status="needs_repair",
@@ -1831,6 +1855,9 @@ def generate_response(
                     document = generated.get(section_id)
                     if document is None:
                         failed_sections.append(section_id)
+                        failure_reason = section_failure_reasons.get(
+                            section_id, "三次局部生成皆未通過 DocumentIR 驗證"
+                        )
                         store.mark_needs_repair(
                             run_key,
                             template_no,
@@ -1842,13 +1869,15 @@ def generate_response(
                                 "reason": "section_generation_incomplete",
                                 "section_id": section_id,
                                 "message": "strict JSON DocumentIR failed after three local attempts",
+                                "details": failure_reason,
                             },
                         )
                         emit_progress(
                             report,
                             "章節需要修復",
                             38 + int(20 * completed_sections / max(1, total_sections)),
-                            f"{section_id} 未通過結構契約；已標記 needs_repair，不會寫入正式文件",
+                            f"{section_id} 未通過結構契約；已標記 needs_repair："
+                            f"{failure_reason[:500]}",
                             kind="warning",
                         )
                         continue
@@ -1958,14 +1987,24 @@ def generate_response(
                 })
                 emit_progress(
                     report, "範本子任務待續跑", 58,
-                    f"{failure['template']} 尚有 {len(failure['sections'])} 章未完成；正在繼續其他範本",
+                    f"{failure['template']} 尚有 {len(failure['sections'])} 章未完成；"
+                    "將保留成功章節為候選文件，並繼續其他範本",
                     kind="warning",
                 )
-                continue
-            ordered_documents = [documents[item["section_id"]] for item in sections]
+                if not documents:
+                    continue
+            failed_section_ids = set(failure["sections"] if failed_sections else [])
+            ordered_documents = [
+                documents[item["section_id"]]
+                for item in sections if item["section_id"] in documents
+            ]
             merged = merge_document_irs(ordered_documents, template_identity=template["template_id"])
             merged.metadata.update({
                 "expected_section_ids": [item["section_id"] for item in sections],
+                "completed_section_ids": [
+                    item["section_id"] for item in sections if item["section_id"] in documents
+                ],
+                "needs_repair_section_ids": sorted(failed_section_ids),
                 "knowledge_map": public_knowledge_map(packs),
                 "knowledge_grounding": [
                     item.metadata.get("knowledge_grounding")
@@ -1985,14 +2024,52 @@ def generate_response(
                 allowed_tables=[table for item in sections for table in _section_tables(item)],
             )
             if merged_audit["status"] == "failed":
-                raise ValueError(
-                    "整份 DocumentIR 契約驗證失敗，已阻止文件產製："
-                    + json.dumps(merged_audit, ensure_ascii=False, sort_keys=True)
+                table_sections = {
+                    str(table.get("table_id") or ""): str(table.get("section_id") or "")
+                    for item in sections for table in _section_tables(item)
+                }
+                expected_partial_tables = all(
+                    table_sections.get(table_id) in failed_section_ids
+                    for table_id in merged_audit.get("missing_required_tables", [])
+                )
+                unexpected_contract_keys = (
+                    "incomplete_sections", "missing_required_fields", "blank_required_fields",
+                    "row_width_errors", "unknown_sections", "unknown_tables",
+                    "misplaced_tables", "duplicate_section_ids", "duplicate_table_ids",
+                    "duplicate_block_ids", "invalid_source_ids",
+                )
+                partial_only = bool(failed_section_ids) and (
+                    set(merged_audit.get("missing_sections", [])) <= failed_section_ids
+                    and expected_partial_tables
+                    and not any(merged_audit.get(key) for key in unexpected_contract_keys)
+                    and not merged_audit.get("invalid_schema_version")
+                )
+                if not partial_only:
+                    raise ValueError(
+                        "整份 DocumentIR 契約驗證失敗，已阻止文件產製："
+                        + json.dumps(merged_audit, ensure_ascii=False, sort_keys=True)
+                    )
+                merged.warnings.append({
+                    "code": "partial_document_needs_repair",
+                    "severity": "blocking",
+                    "message": "部分章節尚未通過結構契約；僅可交付候選文件",
+                    "sections": sorted(failed_section_ids),
+                    "reasons": {
+                        section_id: section_failure_reasons.get(section_id, "")
+                        for section_id in sorted(failed_section_ids)
+                    },
+                })
+                emit_progress(
+                    report, "候選文件組裝", 60,
+                    f"已組裝 {len(ordered_documents)}/{len(sections)} 個成功章節；"
+                    f"待修復：{'、'.join(sorted(failed_section_ids))}",
+                    kind="warning",
                 )
             for desired_format in infer_formats(prompt) if format_choice == "自動判斷" else [format_choice]:
                 output_suffix = FORMAT_INFO[desired_format][0]
                 output_name = f"{Path(template['name']).stem}_產出.{output_suffix}"
                 long_document_irs[output_name] = merged
+                long_document_template_indexes[output_name] = template_no
                 file_blocks.append(
                     f"<<<FILE:{output_name}>>>\n"
                     + document_ir_to_writer_text(merged, allowed_table_ids)
@@ -2082,7 +2159,7 @@ def generate_response(
             kind="warning",
         )
         revision_prompt = f"""上一版回答已正常結束，但尚未符合使用者選擇的「完整」回答深度。
-請重新輸出一份完整修訂版，不要解釋修訂過程，也不要輸出私密思考鏈。
+請只輸出需要補充的公開可檢驗分析，不得重寫、摘要或刪減上一版回答，也不要輸出私密思考鏈。
 
 必須包含以下四個明確區塊：
 ### 結論
@@ -2122,8 +2199,13 @@ def generate_response(
                     int(audit.get("substantive_characters", 0) or 0),
                 )
 
-            if depth_score(revised_depth) > depth_score(initial_depth):
-                raw_answer = revised_answer
+            combined_answer = raw_answer.rstrip() + "\n\n### 補充分析\n" + revised_answer.strip()
+            combined_depth = audit_response_depth(
+                combined_answer, required=depth_contract_required
+            )
+            depth_audits.append({**combined_depth, "phase": "combined"})
+            if depth_score(combined_depth) > depth_score(initial_depth):
+                raw_answer = combined_answer
                 depth_audits[-1]["selected"] = True
             else:
                 depth_audits[0]["selected"] = True
@@ -2225,7 +2307,10 @@ def generate_response(
                     if item.get("combined_support", {}).get("relation") == "contradiction"
                 ],
             }
-            if issue_count and web_tool_enabled and not should_build_file:
+            if (
+                issue_count and web_tool_enabled and not should_build_file
+                and qa_may_rewrite_content
+            ):
                 original_answer = answer
                 original_audit = citation_audit
                 problem_claims = [
@@ -2375,6 +2460,19 @@ replacement 只能使用下方證據直接支持的內容；無法支持時不�
             citation_audit.setdefault(
                 "response_integrity", audit_response_completeness(answer)
             )
+            citation_audit["content_policy"] = (
+                "rewrite" if qa_may_rewrite_content else "preserve"
+            )
+            if issue_count and not qa_may_rewrite_content:
+                citation_audit["status"] = "completed_with_unverified_claims"
+                assistant_message.setdefault("warnings", []).append({
+                    "code": "citation_qa_audit_only",
+                    "severity": "warning",
+                    "message": (
+                        f"引用 QA 發現 {issue_count} 個未完全驗證的敘述；"
+                        "已保留模型完整原文，未進行刪減或重寫。"
+                    ),
+                })
             citation_audit["repair"] = repair_record
             assistant_message["citation_audit"] = citation_audit
         if combined_sources:
@@ -2390,6 +2488,7 @@ replacement 只能使用下方證據直接支持的內容；無法支持時不�
         and web_tool_enabled
         and not agent_result
         and not should_build_file
+        and qa_may_rewrite_content
     ):
         delivered_text = str(assistant_message.get("content") or "")
         delivered_depth = audit_response_depth(delivered_text, required=True)
@@ -2586,6 +2685,7 @@ replacement 只能使用下方證據直接支持的內容；無法支持時不�
 
     def create_artifact(content: str, output_format: str, requested_name: str, artifact_index: int = 0):
         document_ir = long_document_irs.get(requested_name)
+        artifact_index = long_document_template_indexes.get(requested_name, artifact_index)
         service = artifact_service
         section_audits = (
             document_ir.metadata.get("knowledge_grounding", [])

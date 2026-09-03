@@ -17,7 +17,10 @@ from .office_toolchain import (
 from .sqlite_utils import sqlite_connection
 
 
-CACHE_VERSION = "preprocess-v1"
+# Template contracts gained explicit writable/layout roles.  Keeping the old
+# cache version would resurrect section maps compiled before that distinction
+# and expose decorative cover tables to the model again.
+CACHE_VERSION = "preprocess-v2-layout-roles"
 
 
 def _database() -> Path:

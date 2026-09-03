@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -16,6 +17,38 @@ class PreparedTemplates:
     templates: list[dict]
     manifests: list[dict]
     cache_hits: int
+
+
+def _authoritative_section_map(item: dict, compiled) -> list[dict]:
+    """Use the current manifest contract while retaining safe cached context.
+
+    Attachment preprocessing and the durable manifest are independent caches.
+    The manifest is the structural authority; otherwise an older attachment
+    cache can silently re-enable layout-only tables.  Existing extracted text
+    is retained only for current, writable destinations.
+    """
+    incoming = {
+        str(section.get("section_id") or ""): section
+        for section in item.get("sections", [])
+        if section.get("section_id")
+    }
+    authoritative: list[dict] = []
+    for source in compiled.manifest.get("section_map", []):
+        section = deepcopy(source)
+        cached = incoming.get(str(section.get("section_id") or ""), {})
+        section["template_content"] = str(cached.get("template_content") or "")
+        writable_ids = {
+            str(table.get("table_id") or "")
+            for table in section.get("tables", [])
+            if table.get("table_id") and table.get("writable") is True
+        }
+        section["template_tables"] = {
+            str(table_id): str(value)
+            for table_id, value in (cached.get("template_tables") or {}).items()
+            if str(table_id) in writable_ids
+        }
+        authoritative.append(section)
+    return authoritative
 
 
 def prepare_docx_templates(
@@ -50,6 +83,7 @@ def prepare_docx_templates(
             "template_id": compiled.template_id,
             "preflight": dict(compiled.preflight),
             "manifest": dict(compiled.manifest),
+            "sections": _authoritative_section_map(item, compiled),
         }
         prepared.append(prepared_item)
         manifests.append({

@@ -25,7 +25,9 @@ DOCUMENT_IR = ProtocolVersion("document_ir", 2, "document-ir-v1")
 DOCUMENT_SECTION = ProtocolVersion("document_section", 2, "document-section-ir-v4")
 DOCUMENT_CHECKPOINT = ProtocolVersion("document_checkpoint", 3, "document-json-v3-strict")
 LEGACY_CHAPTER_TEXT = ProtocolVersion("legacy_chapter_text", 3, "chapter-generation-v3")
-TEMPLATE_MANIFEST = ProtocolVersion("template_manifest", 1, "template-manifest-v1")
+TEMPLATE_MANIFEST = ProtocolVersion(
+    "template_manifest", 2, "template-manifest-v2-layout-roles"
+)
 RUN_SPEC = ProtocolVersion("run_spec", 1, "run-spec-v1")
 EVIDENCE_PACK = ProtocolVersion("evidence_pack", 1, "evidence-pack-v1")
 DELIVERY_RESULT = ProtocolVersion("delivery_result", 1, "delivery-result-v1")

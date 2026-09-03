@@ -383,8 +383,48 @@ def _extract_json_object(content: str) -> dict:
 
 
 def _format_validation_error(exc: ValidationError) -> str:
+    def leaves(error: ValidationError):
+        if error.context:
+            for child in error.context:
+                yield from leaves(child)
+        else:
+            yield error
+
+    def readable(error: ValidationError) -> str:
+        path = ".".join(str(item) for item in error.absolute_path) or "$"
+        if error.validator == "required":
+            match = re.search(r"'([^']+)' is a required property", error.message)
+            message = f"缺少必填欄位 {match.group(1)}" if match else error.message
+        elif error.validator == "minItems" and isinstance(error.instance, list):
+            message = "陣列不可為空"
+        elif error.validator == "maxItems" and isinstance(error.instance, list):
+            message = f"項目數量不可超過 {error.validator_value}"
+        elif error.validator == "pattern":
+            message = f"值不符合格式 {error.validator_value}"
+        elif error.validator == "additionalProperties":
+            message = "包含契約未定義的欄位"
+        else:
+            message = error.message
+        return f"{path}: {message}"
+
+    leaf_errors = list(leaves(exc))
+    useful = [
+        error for error in leaf_errors
+        if error.validator in {
+            "required", "minItems", "maxItems", "minLength", "maxLength",
+            "pattern", "additionalProperties", "enum",
+        }
+    ] or leaf_errors
+    details: list[str] = []
+    for error in useful:
+        message = readable(error)
+        if message not in details:
+            details.append(message)
+        if len(details) >= 8:
+            break
     path = ".".join(str(item) for item in exc.absolute_path) or "$"
-    return f"DocumentIR JSON Schema validation failed at {path}: {exc.message}"
+    suffix = "；".join(details) if details else exc.message
+    return f"DocumentIR JSON Schema validation failed at {path}: {suffix}"
 
 
 def _contract_alias(value: Any) -> str:
@@ -402,6 +442,65 @@ def _unique_alias_map(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
         for alias, identities in candidates.items()
         if len(identities) == 1
     }
+
+
+def _table_contract_for_headers(headers: Any, tables: list[dict]) -> dict | None:
+    """Resolve a server-owned table ID from one unique header signature."""
+    if not isinstance(headers, list) or not headers:
+        return None
+    incoming = [_contract_alias(value) for value in headers]
+    matches = []
+    for table in tables:
+        fields = [item for item in table.get("fields", []) if item.get("field_id")]
+        identities = [_contract_alias(item.get("field_id")) for item in fields]
+        titles = [_contract_alias(item.get("title")) for item in fields]
+        if incoming and (incoming == identities or incoming == titles):
+            matches.append(table)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _flatten_uncontracted_table(block: dict[str, Any]) -> bool:
+    """Preserve model-authored cell text without inventing a template target."""
+    values = [
+        str(value).strip()
+        for row in block.get("rows") or [] if isinstance(row, (list, tuple))
+        for value in row if str(value).strip()
+    ]
+    if not values:
+        return False
+    preserved = {
+        key: block[key] for key in ("source_ids", "metadata") if key in block
+    }
+    block.clear()
+    block.update({"type": "paragraph", "text": "；".join(values), **preserved})
+    return True
+
+
+def _looks_like_layout_table_echo(block: dict[str, Any]) -> bool:
+    """Identify a one-cell cover/layout table that the template already owns."""
+    rows = block.get("rows") or []
+    return (
+        not any(str(value).strip() for value in (block.get("headers") or []))
+        and len(rows) <= 1
+        and all(isinstance(row, list) and len(row) <= 1 for row in rows)
+    )
+
+
+def _remove_invalid_citations(value: Any) -> tuple[Any, int]:
+    if not isinstance(value, str):
+        return value, 0
+    removed = 0
+
+    def replace(match: re.Match) -> str:
+        nonlocal removed
+        candidates = re.findall(r"\bK[0-9A-Za-z]+\b", match.group(1), re.IGNORECASE)
+        if not candidates:
+            return match.group(0)
+        valid = [item.upper() for item in candidates if re.fullmatch(r"K[0-9A-F]{12}", item, re.I)]
+        removed += len(candidates) - len(valid)
+        return f"[{', '.join(valid)}]" if valid else ""
+
+    return re.sub(r"\[([^\]]*\bK[0-9A-Za-z]+\b[^\]]*)\]", replace, value), removed
 
 
 def _repair_structured_payload(
@@ -463,6 +562,8 @@ def _repair_structured_payload(
         repaired_sections.append(section)
 
         owned_tables = tables_by_section.get(str(section.get("section_id") or ""), [])
+        used_table_ids: set[str] = set()
+        repaired_blocks: list[dict] = []
         for block in section.get("blocks") or []:
             if not isinstance(block, dict):
                 continue
@@ -485,16 +586,55 @@ def _repair_structured_payload(
                 repairs.append({"kind": "source_id", "value": "source_ids"})
             elif "source_id" in block:
                 block.pop("source_id", None)
+            for text_key in ("text", "caption"):
+                cleaned, removed = _remove_invalid_citations(block.get(text_key))
+                if removed:
+                    block[text_key] = cleaned
+                    repairs.append({"kind": "invalid_citations_removed", "value": raw_section_id})
             if block.get("type") != "table":
+                repaired_blocks.append(block)
                 continue
+            if isinstance(block.get("headers"), list):
+                cleaned_headers = []
+                removed_count = 0
+                for value in block["headers"]:
+                    cleaned, removed = _remove_invalid_citations(value)
+                    cleaned_headers.append(cleaned)
+                    removed_count += removed
+                block["headers"] = cleaned_headers
+                if removed_count:
+                    repairs.append({"kind": "invalid_citations_removed", "value": raw_section_id})
+            if isinstance(block.get("rows"), list):
+                cleaned_rows = []
+                removed_count = 0
+                for row in block["rows"]:
+                    if not isinstance(row, list):
+                        cleaned_rows.append(row)
+                        continue
+                    cleaned_row = []
+                    for value in row:
+                        cleaned, removed = _remove_invalid_citations(value)
+                        cleaned_row.append(cleaned)
+                        removed_count += removed
+                    cleaned_rows.append(cleaned_row)
+                block["rows"] = cleaned_rows
+                if removed_count:
+                    repairs.append({"kind": "invalid_citations_removed", "value": raw_section_id})
             if "headers" not in block and isinstance(block.get("fields"), list):
                 block["headers"] = block.pop("fields")
                 repairs.append({"kind": "table_fields", "value": "headers"})
             elif "fields" in block:
                 block.pop("fields", None)
             raw_table_id = str(block.get("table_id") or "")
-            if not raw_table_id and len(owned_tables) == 1:
-                raw_table_id = str(owned_tables[0].get("table_id") or "")
+            if not raw_table_id:
+                matched = _table_contract_for_headers(block.get("headers"), owned_tables)
+                remaining = [
+                    table for table in owned_tables
+                    if str(table.get("table_id") or "") not in used_table_ids
+                ]
+                contract = matched or (remaining[0] if len(remaining) == 1 else None)
+                raw_table_id = str((contract or {}).get("table_id") or "")
+            if raw_table_id and not block.get("table_id"):
                 block["table_id"] = raw_table_id
                 repairs.append({"kind": "table_id", "value": raw_table_id})
             elif raw_table_id not in tables_by_id:
@@ -504,9 +644,29 @@ def _repair_structured_payload(
                     repairs.append({"kind": "table_alias", "from": raw_table_id, "value": repaired})
                     raw_table_id = repaired
             contract = tables_by_id.get(raw_table_id)
+            if contract is None:
+                if _looks_like_layout_table_echo(block):
+                    repairs.append({
+                        "kind": "layout_table_echo_removed",
+                        "value": raw_table_id or raw_section_id,
+                    })
+                elif _flatten_uncontracted_table(block):
+                    repaired_blocks.append(block)
+                    repairs.append({
+                        "kind": "uncontracted_table_flattened",
+                        "value": raw_table_id or raw_section_id,
+                    })
+                else:
+                    repairs.append({
+                        "kind": "empty_uncontracted_table_removed",
+                        "value": raw_table_id or raw_section_id,
+                    })
+                continue
+            used_table_ids.add(raw_table_id)
             fields = list((contract or {}).get("fields") or [])
             field_ids = [str(item.get("field_id") or "") for item in fields if item.get("field_id")]
             if not field_ids:
+                repaired_blocks.append(block)
                 continue
             field_aliases = _unique_alias_map(
                 (alias, str(item.get("field_id") or ""))
@@ -553,6 +713,11 @@ def _repair_structured_payload(
                     if isinstance(row, list) else row
                     for row in block["rows"]
                 ]
+            if not block.get("rows") and not contract.get("required"):
+                repairs.append({"kind": "empty_optional_table_removed", "value": raw_table_id})
+                continue
+            repaired_blocks.append(block)
+        section["blocks"] = repaired_blocks
     payload["sections"] = repaired_sections
     return payload, repairs
 

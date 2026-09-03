@@ -340,15 +340,18 @@ def test_complete_web_answer_expands_when_depth_contract_is_missing(monkeypatch)
         },
     )
 
-    assert result["content"] == expanded_answer
+    assert result["content"].startswith(short_answer)
+    assert "### 補充分析" in result["content"]
+    assert expanded_answer in result["content"]
     assert result["response_depth_audit"]["complete"] is True
     assert [item["phase"] for item in result["response_depth_audit"]["attempts"]] == [
-        "initial", "expanded",
+        "initial", "expanded", "combined",
     ]
     assert len(calls) == 2
 
 
 def test_complete_web_answer_repairs_depth_again_after_citation_pruning(monkeypatch):
+    monkeypatch.setenv("BDBU_QA_CONTENT_POLICY", "repair")
     initial = """### 結論
 市場短線整體表現偏強 [S1]。
 ### 關鍵證據
@@ -447,6 +450,7 @@ def test_complete_web_answer_repairs_depth_again_after_citation_pruning(monkeypa
 
 
 def test_web_repair_never_returns_an_empty_outline(monkeypatch):
+    monkeypatch.setenv("BDBU_QA_CONTENT_POLICY", "repair")
     outputs = iter([
         "### 市場表現\n台股今日上漲 500 點。[S1]",
         "### 市場表現\n### 核心原因\n### 後續觀察",
@@ -528,9 +532,13 @@ def test_web_answer_with_zero_adopted_sources_cannot_bypass_citation_audit(monke
         task_route={"task_type": "quick_web_lookup", "label": "快速網路查詢", "use_web": True, "web_mode": "quick"},
     )
 
-    assert "公開資料不足" in result["content"]
-    assert "9999" not in result["content"]
-    assert result["citation_audit"]["status"] == "insufficient_evidence"
+    assert result["content"] == "今天台股大漲 9999 點。"
+    assert result["citation_audit"]["status"] == "completed_with_unverified_claims"
+    assert result["citation_audit"]["content_policy"] == "preserve"
+    assert any(
+        warning["code"] == "citation_qa_audit_only"
+        for warning in result.get("warnings", [])
+    )
 
 
 def test_chapter_messages_keep_section_owned_evidence_and_drop_history():
@@ -1041,6 +1049,83 @@ def test_formal_document_fails_closed_and_marks_needs_repair_after_invalid_json(
         }
     assert status == "needs_repair"
     assert attempt_statuses == {"failed"}
+
+
+def test_partial_document_delivers_candidate_and_keeps_failed_section_checkpoint(
+    monkeypatch, tmp_path
+):
+    template = Document()
+    template.add_heading("Section One", level=1)
+    template.add_paragraph("old one")
+    template.add_heading("Section Two", level=1)
+    template.add_paragraph("old two")
+    stream = BytesIO()
+    template.save(stream)
+    artifact_requests = []
+
+    def fake_completion(_client, _reasoning, **kwargs):
+        instruction = kwargs["messages"][0]["content"]
+        contracts = json.loads(re.search(r"Contracts: ([^\n]+)", instruction).group(1))
+        if len(contracts) > 1:
+            contract = contracts[0]
+            content = json.dumps({
+                "schema_version": 2,
+                "sections": [{
+                    "section_id": contract["section_id"],
+                    "blocks": [{"type": "paragraph", "text": "completed section"}],
+                }],
+            })
+        else:
+            content = "not-json"
+        return iter([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=content), finish_reason="stop"
+        )])])
+
+    class FakeArtifactService:
+        def __init__(self, **_kwargs):
+            pass
+
+        def create(self, request):
+            artifact_requests.append(request)
+            return {
+                "data": b"partial-candidate",
+                "name": "partial_候選.docx",
+                "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "template_audit": {"candidate_only": True},
+            }
+
+    monkeypatch.setenv("BDBU_DOCUMENT_TWO_STAGE", "false")
+    monkeypatch.setattr(chat_response, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(chat_response, "create_completion", fake_completion)
+    monkeypatch.setattr(chat_response, "ArtifactService", FakeArtifactService)
+    checkpoint = tmp_path / "partial.sqlite3"
+
+    result = chat_response.generate_response(
+        base_url="http://model.invalid/v1", api_key="test", request_timeout=30,
+        model="test-model", reasoning_level="中",
+        request_messages=[{"role": "user", "content": "依範本產生 Word"}],
+        temperature=0.2, prompt="依範本產生 Word",
+        should_build_file=True, format_choice="Word 文件 (.docx)", sources=[],
+        docx_templates=[{"name": "template.docx", "data": stream.getvalue()}],
+        report=lambda *_args, **_kwargs: None, cancelled=lambda: False,
+        register_cancel_handler=lambda _handler: None,
+        checkpoint_database=checkpoint,
+    )
+
+    assert result["artifacts"][0]["name"] == "partial_候選.docx"
+    assert len(artifact_requests) == 1
+    document_ir = artifact_requests[0].document_ir
+    assert len(document_ir.sections) == 1
+    assert len(document_ir.metadata["needs_repair_section_ids"]) == 1
+    assert any(
+        warning["code"] == "partial_document_needs_repair"
+        for warning in document_ir.warnings
+    )
+    with sqlite3.connect(checkpoint) as connection:
+        statuses = {
+            row[0] for row in connection.execute("SELECT status FROM document_chapters")
+        }
+    assert statuses == {"complete", "needs_repair"}
 
 
 def test_multiple_templates_produce_separate_artifacts_with_strict_json_fixture(monkeypatch, tmp_path):

@@ -292,3 +292,152 @@ def test_section_ir_normalizes_common_local_model_aliases_and_drops_extra_sectio
         "schema_version", "section_alias", "block_type", "block_content",
         "table_alias", "table_fields", "field_aliases", "unrequested_section_removed",
     } <= repair_kinds
+
+
+def test_layout_table_not_in_writable_contract_is_removed_from_model_payload():
+    sections = [{"section_id": "document", "title": "文件前置內容"}]
+    tables = [{
+        "table_id": "product-metadata",
+        "section_id": "document",
+        "required": True,
+        "fields": [
+            {"field_id": "product_code", "title": "產品代號"},
+            {"field_id": "version", "title": "版本"},
+        ],
+    }]
+    payload = {
+        "schema_version": 2,
+        "sections": [{
+            "section_id": "document",
+            "blocks": [
+                {
+                    "type": "table", "table_id": "cover-layout",
+                    "headers": [], "rows": [["專案名稱需求規格書"]],
+                },
+                {
+                    "type": "table", "table_id": "product-metadata",
+                    "headers": ["product_code", "version"],
+                    "rows": [["BDBU", "1.0"]],
+                },
+            ],
+        }],
+    }
+
+    document = parse_structured_document_ir(
+        json.dumps(payload, ensure_ascii=False),
+        expected_sections=sections,
+        allowed_tables=tables,
+    )
+
+    assert len(document.sections[0].blocks) == 1
+    assert document.sections[0].blocks[0].table_id == "product-metadata"
+    assert any(
+        item["kind"] == "layout_table_echo_removed"
+        for item in document.metadata["protocol_repairs"]
+    )
+
+
+def test_application_injects_missing_table_id_from_unique_header_contract():
+    sections = [{"section_id": "document", "title": "文件前置內容"}]
+    tables = [
+        {
+            "table_id": "product-metadata", "section_id": "document", "required": True,
+            "fields": [
+                {"field_id": "product_code", "title": "產品代號"},
+                {"field_id": "version", "title": "版本"},
+            ],
+        },
+        {
+            "table_id": "revision-history", "section_id": "document", "required": False,
+            "fields": [
+                {"field_id": "revision", "title": "版次"},
+                {"field_id": "date", "title": "發行日期"},
+            ],
+        },
+    ]
+    payload = {
+        "schema_version": 2,
+        "sections": [{
+            "section_id": "document",
+            "blocks": [{
+                "type": "table",
+                "headers": ["產品代號", "版本"],
+                "rows": [["BDBU", "1.0"]],
+            }],
+        }],
+    }
+
+    document = parse_structured_document_ir(
+        json.dumps(payload, ensure_ascii=False),
+        expected_sections=sections,
+        allowed_tables=tables,
+    )
+
+    table = document.sections[0].blocks[0]
+    assert table.table_id == "product-metadata"
+    assert table.headers == ["product_code", "version"]
+    assert {item["kind"] for item in document.metadata["protocol_repairs"]} >= {
+        "table_id", "field_aliases",
+    }
+
+
+def test_empty_optional_table_is_removed_and_invalid_citation_becomes_grounding_work():
+    sections = [{"section_id": "overview", "title": "概述"}]
+    tables = [{
+        "table_id": "optional-table", "section_id": "overview", "required": False,
+        "fields": [{"field_id": "note", "title": "備註"}],
+    }]
+    payload = {
+        "schema_version": 2,
+        "sections": [{
+            "section_id": "overview",
+            "blocks": [
+                {"type": "paragraph", "text": "完整內容 [K123]"},
+                {
+                    "type": "table", "table_id": "optional-table",
+                    "headers": ["note"], "rows": [],
+                },
+            ],
+        }],
+    }
+
+    document = parse_structured_document_ir(
+        json.dumps(payload, ensure_ascii=False),
+        expected_sections=sections,
+        allowed_tables=tables,
+    )
+
+    assert len(document.sections[0].blocks) == 1
+    assert document.sections[0].blocks[0].text == "完整內容 "
+    assert {item["kind"] for item in document.metadata["protocol_repairs"]} >= {
+        "invalid_citations_removed", "empty_optional_table_removed",
+    }
+
+
+def test_schema_error_reports_exact_missing_field_without_dumping_payload():
+    sections = [{"section_id": "requirements", "title": "需求"}]
+    tables = [{
+        "table_id": "requirements-table", "section_id": "requirements", "required": True,
+        "fields": [{"field_id": "requirement_id", "title": "需求編號"}],
+    }]
+    payload = {
+        "schema_version": 2,
+        "sections": [{
+            "section_id": "requirements",
+            "blocks": [{
+                "type": "table", "table_id": "requirements-table",
+                "headers": ["requirement_id"],
+            }],
+        }],
+    }
+
+    with pytest.raises(ValueError) as raised:
+        parse_structured_document_ir(
+            json.dumps(payload, ensure_ascii=False),
+            expected_sections=sections,
+            allowed_tables=tables,
+        )
+
+    message = str(raised.value)
+    assert "缺少必填欄位 rows" in message
+    assert "requirements-table', 'headers'" not in message
