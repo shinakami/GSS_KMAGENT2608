@@ -1,6 +1,7 @@
 from io import BytesIO
 from types import SimpleNamespace
 
+import pytest
 from docx import Document
 from pypdf import PdfReader
 
@@ -8,6 +9,7 @@ from src.bdbu_agent import chat_response
 from src.bdbu_agent.office_toolchain import convert_docx_to_pdf
 
 
+@pytest.mark.office
 def test_template_pdf_is_built_from_docx_then_converted(monkeypatch, tmp_path):
     template = Document()
     template.add_heading("Reference section", level=1)

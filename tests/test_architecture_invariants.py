@@ -42,6 +42,7 @@ def test_all_configured_models_use_the_same_resilient_completion_contract(model)
     assert result["messages"][-1]["content"] == "BDBU contract"
 
 
+@pytest.mark.integration
 def test_real_reference_template_pipeline_when_fixture_is_available(monkeypatch, cp4111_template_path):
     path = cp4111_template_path
     data = path.read_bytes()

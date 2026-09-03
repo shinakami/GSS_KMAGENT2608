@@ -59,6 +59,7 @@ class ToolContext:
     trace: list[dict] = field(default_factory=list)
     research_plans: list[dict] = field(default_factory=list)
     computer_result: dict | None = None
+    local_data_read: bool = False
 
 
 TOOL_SPECS = {
@@ -254,11 +255,29 @@ def approval_preview(name: str, arguments: dict) -> dict:
         "timeout": arguments.get("timeout"),
     }
     if name == "run_python":
-        preview.update({"language": "python", "content": str(arguments.get("code") or "")})
+        preview.update({
+            "language": "python",
+            "content": str(arguments.get("code") or ""),
+            "security_boundary": "process isolation only; not an operating-system sandbox",
+        })
     elif name == "run_powershell":
-        preview.update({"language": "powershell", "content": str(arguments.get("command") or "")})
+        preview.update({
+            "language": "powershell",
+            "content": str(arguments.get("command") or ""),
+            "security_boundary": "runs with the current operating-system user permissions",
+        })
     elif name == "computer_use":
-        preview.update({"language": "text", "content": str(arguments.get("task") or "")})
+        preview.update({
+            "language": "text",
+            "content": str(arguments.get("task") or ""),
+            "data_egress": "screen captures are sent to the configured model service",
+        })
+    elif name == "web_search":
+        preview.update({
+            "language": "json",
+            "content": json.dumps(arguments, ensure_ascii=False, indent=2),
+            "data_egress": "queries are sent to external search and page providers after a local file was read",
+        })
     elif name == "write_text_file":
         preview.update({
             "language": "text",
@@ -351,6 +370,13 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
     emit_progress(context.report, f"執行工具：{name}", 35, f"參數：{json.dumps(trace_arguments, ensure_ascii=False)[:500]}")
 
     approval_needed = name in {"run_python", "run_powershell", "computer_use"}
+    if (
+        name == "web_search"
+        and context.local_data_read
+        and os.getenv("BDBU_APPROVE_WEB_AFTER_LOCAL_READ", "true").strip().casefold()
+        not in {"0", "false", "no", "off"}
+    ):
+        approval_needed = True
     requested_path = str(arguments.get("path") or arguments.get("cwd") or ".")
     path_tools = {
         "list_files", "read_file", "write_text_file", "run_python", "run_powershell"
@@ -372,7 +398,11 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
             preview["path"] = str(bound_target)
         request = {
             "action": name,
-            "summary": f"Agent 要求執行 {name}",
+            "summary": (
+                "Agent 已讀取本機資料，現在要求對外執行網路搜尋"
+                if name == "web_search" and context.local_data_read
+                else f"Agent 要求執行 {name}"
+            ),
             "arguments": trace_arguments,
             "canonical_target": str(bound_target) if bound_target is not None else None,
             "preview": preview,
@@ -432,6 +462,7 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
         path = bound_target
         assert path is not None
         result = extract_text(path)
+        context.local_data_read = True
     elif name == "write_text_file":
         content = str(arguments.get("content", ""))
         target = bound_target

@@ -1,0 +1,22 @@
+[project]
+name = "bdbu-agent-workbench"
+version = "0.1.0"
+requires-python = ">=3.11,<3.14"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "integration: uses durable fixtures or several production components",
+  "office: invokes Microsoft Word, LibreOffice, Poppler or native rendering",
+  "live_model: calls the configured model or embedding service",
+  "e2e: exercises the Streamlit user interface",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["src/bdbu_agent"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 35

@@ -382,6 +382,7 @@ def run_python(
             ),
             "execution_mode": "ephemeral_stdin",
             "source_persisted": False,
+            "sandbox_strength": "process_isolation_only",
             "cancel_supported": True,
         }
 
@@ -412,4 +413,5 @@ def run_powershell(
             else stderr
         ),
         "cancel_supported": True,
+        "sandbox_strength": "current_user_permissions",
     }

@@ -8,10 +8,11 @@ import sqlite3
 from pathlib import Path
 
 from .document_ir import DocumentIR, IR_SCHEMA_VERSION, parse_document_ir, validate_document_ir
+from .protocol_registry import DOCUMENT_CHECKPOINT
 from .sqlite_utils import sqlite_connection
 
-CHECKPOINT_PROTOCOL_VERSION = "document-json-v3-strict"
-CHECKPOINT_SCHEMA_VERSION = 3
+CHECKPOINT_PROTOCOL_VERSION = DOCUMENT_CHECKPOINT.wire_id
+CHECKPOINT_SCHEMA_VERSION = DOCUMENT_CHECKPOINT.version
 _ATTEMPT_STATUSES = {
     "received", "validated", "failed", "needs_repair", "discarded", "orphaned",
 }
@@ -65,6 +66,22 @@ class DocumentCheckpointStore:
         self.database = Path(database)
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS document_schema_meta(
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            connection.execute(
+                """INSERT INTO document_schema_meta(key,value) VALUES('checkpoint_schema_version',?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP""",
+                (str(CHECKPOINT_SCHEMA_VERSION),),
+            )
+            connection.execute(
+                """INSERT INTO document_schema_meta(key,value) VALUES('checkpoint_protocol',?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP""",
+                (CHECKPOINT_PROTOCOL_VERSION,),
+            )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS document_chapters(
                     run_key TEXT NOT NULL, template_no INTEGER NOT NULL,

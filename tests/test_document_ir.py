@@ -61,6 +61,24 @@ def test_shared_normalizer_preserves_windows_paths_and_empty_citation_columns_ar
     assert "參考來源" not in units
 
 
+def test_contracted_table_field_ids_are_not_treated_as_delivered_word_text():
+    document = DocumentIR(sections=[DocumentSection(
+        "requirements", "需求", [DocumentBlock(
+            "table", table_id="requirements_table",
+            headers=["requirement_id", "description", "notes"],
+            rows=[["REQ-001", "登入功能", "需記錄稽核軌跡"]],
+        )],
+    )])
+
+    units = [item["text"] for item in document_ir_units(document)]
+
+    assert "REQ-001" in units
+    assert "登入功能" in units
+    assert "requirement_id" not in units
+    assert "description" not in units
+    assert "notes" not in units
+
+
 def test_document_ir_blocks_checkpoint_placeholders_and_missing_required_tables():
     ir = parse_document_ir(
         "[[SECTION:design]]\n本章內容產製未完成；已保留其他成功章節，可從本章檢查點重試。",

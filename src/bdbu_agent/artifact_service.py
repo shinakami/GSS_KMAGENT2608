@@ -1087,9 +1087,14 @@ class ArtifactService:
             else "within_template_tolerance",
         }
         if reference_pages and page_drift > allowed_drift:
+            pagination_severity = (
+                "blocking" if self.document_strategy == "嚴格版面" else
+                "recoverable" if self.document_strategy == "完整內容優先" else
+                "warning"
+            )
             audit.setdefault("warnings", []).append({
                 "code": "pagination_drift_exceeded",
-                "severity": "blocking",
+                "severity": pagination_severity,
                 "message": f"輸出頁數與範本相差 {page_drift} 頁，超過允許值 {allowed_drift} 頁",
                 "details": audit["pagination_fidelity"],
             })

@@ -13,8 +13,10 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable
 
+from .protocol_registry import DOCUMENT_IR
 
-IR_SCHEMA_VERSION = 2
+
+IR_SCHEMA_VERSION = DOCUMENT_IR.version
 _SECTION_RE = re.compile(r"\[\[SECTION:([^\]]+)\]\]", re.IGNORECASE)
 _TABLE_RE = re.compile(r"\[\[TABLE:([^\]]+)\]\]", re.IGNORECASE)
 _IMAGE_RE = re.compile(r"\[\[IMAGE:([^|\]]+)\|([^|\]]+)\|([^\]]*)\]\]", re.IGNORECASE)
@@ -467,7 +469,10 @@ def document_ir_units(ir: DocumentIR) -> list[dict[str, str]]:
                     if any(index < len(row) and row[index].strip() for row in block.rows)
                 ]
                 values = [
-                    *([] if block.metadata.get("contracted") else active_headers),
+                    # A table_id means the header is an immutable template
+                    # contract (often an internal field_id), not generated
+                    # prose that must literally appear in the Word file.
+                    *([] if block.table_id or block.metadata.get("contracted") else active_headers),
                     *(cell for row in block.rows for cell in row),
                 ]
             elif block.type == "image" and block.caption:

@@ -428,6 +428,7 @@ def test_xlsx_and_pptx_use_format_specific_structural_qa():
     assert presentation["qa"]["slides"] == 1
 
 
+@pytest.mark.office
 def test_template_pipeline_uses_document_ir_and_shared_latex_normalization():
     template = Document()
     template.add_heading("風險警示", level=1)
@@ -497,6 +498,8 @@ def test_template_pipeline_blocks_docx_when_required_table_is_missing(monkeypatc
     assert audit["qa_levels"]["candidate_downloadable"] is False
 
 
+@pytest.mark.office
+@pytest.mark.integration
 def test_real_cp4111f03_full_contract_round_trip_when_fixture_is_available(cp4111_template_path):
     path = cp4111_template_path
     data = path.read_bytes()
@@ -558,6 +561,8 @@ def test_real_cp4111f03_full_contract_round_trip_when_fixture_is_available(cp411
     assert audit["cell_round_trip"]["missing_cells"] == 0
 
 
+@pytest.mark.office
+@pytest.mark.integration
 def test_verified_cp4111f03_pdf_uses_rendered_lineage_when_text_order_is_non_contiguous(
     cp4111_template_path, cp4111_verified_output_path,
 ):

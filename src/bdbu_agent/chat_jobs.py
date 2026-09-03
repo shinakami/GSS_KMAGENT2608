@@ -807,9 +807,17 @@ def _finalize_job(
         job.terminal_monotonic = time.monotonic()
         job.approval_expires_at = None
         if status == "complete":
-            job.stage = "已完成"
+            delivery = result.get("delivery_contract") if isinstance(result, dict) else None
+            partial_delivery = isinstance(delivery, dict) and delivery.get("status") != "pass"
+            job.stage = "部分完成" if partial_delivery else "已完成"
             job.progress = 100
-            job.detail = "回答與交付物已完成"
+            if partial_delivery:
+                job.detail = (
+                    f"正式交付 {int(delivery.get('delivered_count', 0) or 0)} / "
+                    f"{int(delivery.get('expected_count', 0) or 0)} 份；請修復未完成項目"
+                )
+            else:
+                job.detail = "回答與交付物已完成"
         _persist_job(job_id, job, job.queue_key, force=True)
 
     # The jobs table is authoritative.  A secondary ledger failure must never

@@ -82,6 +82,7 @@ def test_docx_preflight_repairs_duplicate_zero_nonvisual_ids_before_strict_valid
     assert validate_docx_package(audit["compiled_data"])["status"] == "valid"
 
 
+@pytest.mark.integration
 def test_real_cp4111_template_is_repaired_without_mocking_preflight(cp4111_template_path):
     path = cp4111_template_path
 
@@ -142,6 +143,7 @@ def test_xlsx_replacement_preserves_formula_and_format():
     assert "BDBU" in extract_template_text(output, "template.xlsx")
 
 
+@pytest.mark.office
 def test_docx_render_pipeline():
     document = Document()
     document.add_heading("BDBU 文件工具鏈", level=1)
@@ -470,6 +472,7 @@ def test_table_width_uses_its_own_section_and_unchanged_table_grid_is_not_rewrit
     assert after_grids[1] == before_grids[1]
 
 
+@pytest.mark.office
 def test_docx_to_pdf_conversion_uses_office_layout_engine():
     document = Document()
     document.add_heading("Template-preserving PDF", level=1)

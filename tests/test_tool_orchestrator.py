@@ -180,3 +180,20 @@ def test_path_change_after_approval_is_rejected(tmp_path, monkeypatch):
     with pytest.raises(PermissionError, match="目標路徑已改變"):
         execute_tool(context, "read_file", {"path": str(approved)})
     assert requests[0]["canonical_target"] == str(approved.resolve())
+
+
+def test_web_search_requires_new_approval_after_local_file_read(tmp_path):
+    context = make_context(tmp_path)
+    local_file = context.workspace / "private.txt"
+    local_file.write_text("internal data", encoding="utf-8")
+    assert "internal data" in execute_tool(
+        context, "read_file", {"path": "private.txt"}
+    )
+    approvals = []
+    context.request_approval = lambda request: approvals.append(request) or False
+
+    with pytest.raises(PermissionError):
+        execute_tool(context, "web_search", {"queries": ["public facts"]})
+
+    assert approvals[0]["action"] == "web_search"
+    assert "local" in approvals[0]["preview"]["data_egress"].casefold()

@@ -20,6 +20,7 @@ from docx.shared import Inches
 from pypdf import PdfReader, PdfWriter
 
 from .document_ir import DocumentIR, document_ir_to_writer_text, normalize_document_text
+from .office_worker import OfficeWorkerTimeout, office_capacity, run_office_process
 
 
 SUPPORTED_TEMPLATE_EXTENSIONS = {".docx", ".pptx", ".xlsx", ".pdf"}
@@ -1147,6 +1148,16 @@ def _table_schema(table: ET._Element, section_id: str, table_index: int) -> dict
     min_rows = max(0, int(caption_contract.get("min_rows", 1 if required else 0) or 0))
     if min_rows > 0:
         required = True
+    normalized_section = _normalize_slot_id(section_id)
+    is_instructional = normalized_section in {"撰寫格式說明", "填表原則"}
+    role = "decorative" if is_decorative else ("instructional" if is_instructional else "data")
+    # Keep every table in the immutable template inventory for fidelity QA, but
+    # only expose actual data-entry tables to the model.  Cover chrome and the
+    # template's own writing instructions must remain unchanged.
+    writable = bool(fields) and not is_decorative and not is_instructional
+    if not writable:
+        required = False
+        min_rows = 0
     return {
         "table_id": stable,
         "section_id": section_id,
@@ -1154,6 +1165,8 @@ def _table_schema(table: ET._Element, section_id: str, table_index: int) -> dict
         "headers": headers,
         "fields": fields,
         "layout": "decorative" if is_decorative else ("form" if is_form else "records"),
+        "role": role,
+        "writable": writable,
         "required": required,
         "min_rows": min_rows,
         "columns": logical_widths[0] if logical_widths else len(header_cells),
@@ -3232,7 +3245,14 @@ def render_preview(data: bytes, filename: str) -> dict:
             result.update(status="pdf_only", message="已產生 QA PDF，但找不到 Poppler，無法產生逐頁 PNG。")
             return result
         prefix = temp / "page"
-        completed = subprocess.run(_tool_command(pdftoppm, ["-png", "-r", "120", str(pdf_path), str(prefix)]), capture_output=True, text=True, timeout=180)
+        try:
+            completed = run_office_process(
+                _tool_command(pdftoppm, ["-png", "-r", "120", str(pdf_path), str(prefix)]),
+                timeout=180,
+            )
+        except OfficeWorkerTimeout as exc:
+            result.update(status="pdf_only", message=f"PDF 已產生，但頁面 PNG 渲染逾時：{exc}")
+            return result
         images = [path.read_bytes() for path in sorted(temp.glob("page-*.png"))]
         if completed.returncode == 0 and images:
             if qa_issues:
@@ -3293,16 +3313,19 @@ def convert_docx_to_pdf(data: bytes, filename: str, prefer_word: bool = True) ->
                     encoding="utf-8-sig",
                 )
                 try:
-                    completed = subprocess.run(
-                        [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script), str(source), str(target)],
-                        capture_output=True,
-                        text=True,
-                        timeout=180,
-                    )
-                    attempts.append({"engine": "microsoft_word", "returncode": completed.returncode})
+                    with office_capacity(timeout=300) as capacity:
+                        completed = run_office_process(
+                            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script), str(source), str(target)],
+                            timeout=180,
+                        )
+                    attempts.append({
+                        "engine": "microsoft_word",
+                        "returncode": completed.returncode,
+                        **capacity,
+                    })
                     if completed.returncode == 0 and target.is_file() and target.stat().st_size:
                         return target.read_bytes(), {"engine": "microsoft_word", "attempts": attempts}
-                except (OSError, subprocess.TimeoutExpired) as exc:
+                except (OSError, OfficeWorkerTimeout) as exc:
                     attempts.append({"engine": "microsoft_word", "error": str(exc)})
 
         soffice = _find_tool("soffice", [
@@ -3313,16 +3336,15 @@ def convert_docx_to_pdf(data: bytes, filename: str, prefer_word: bool = True) ->
         if not soffice:
             raise RuntimeError(f"No DOCX-to-PDF engine is available: {attempts}")
         profile = temp / f"lo_profile_{uuid.uuid4().hex}"
-        completed = subprocess.run(
-            _tool_command(
-                soffice,
-                ["--headless", f"-env:UserInstallation={profile.as_uri()}", "--convert-to", "pdf", "--outdir", str(temp), str(source)],
-            ),
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        attempts.append({"engine": "libreoffice", "returncode": completed.returncode})
+        with office_capacity(timeout=300) as capacity:
+            completed = run_office_process(
+                _tool_command(
+                    soffice,
+                    ["--headless", f"-env:UserInstallation={profile.as_uri()}", "--convert-to", "pdf", "--outdir", str(temp), str(source)],
+                ),
+                timeout=180,
+            )
+        attempts.append({"engine": "libreoffice", "returncode": completed.returncode, **capacity})
         if completed.returncode != 0 or not target.is_file() or not target.stat().st_size:
             raise RuntimeError("DOCX-to-PDF conversion failed: " + (completed.stderr or completed.stdout or str(attempts)))
         return target.read_bytes(), {"engine": "libreoffice", "attempts": attempts}

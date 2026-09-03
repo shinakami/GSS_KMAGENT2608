@@ -11,6 +11,7 @@ from src.bdbu_agent.artifact_builder import build_artifact, infer_format, infer_
 from src.bdbu_agent.office_toolchain import _render_text_diagnostics, render_preview
 
 
+@pytest.mark.office
 def test_generated_word_converts_markdown_and_latex_before_render_qa():
     content = (
         "# PDF 轉 Word\n"

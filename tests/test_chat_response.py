@@ -10,6 +10,27 @@ import re
 import sqlite3
 
 
+def test_knowledge_ids_are_immutable_across_structure_model_placeholders():
+    protected, mapping = chat_response._protect_knowledge_ids(
+        "第一項 [K31BDB2C0C123]，第二項 K2C6F6220C5A9。"
+    )
+
+    assert "K31BDB2C0C123" not in protected
+    assert "[[BDBU_REF_0001]]" in protected
+    assert chat_response._restore_knowledge_ids(
+        protected.replace("[[BDBU_REF_0002]]", "BDBU-REF-0002"), mapping
+    ) == "第一項 [K31BDB2C0C123]，第二項 [K2C6F6220C5A9]。"
+
+
+def test_section_tables_excludes_compiled_non_writable_template_chrome():
+    section = {"tables": [
+        {"table_id": "cover", "writable": False, "fields": []},
+        {"table_id": "requirements", "writable": True, "fields": [{"field_id": "id"}]},
+    ]}
+
+    assert [item["table_id"] for item in chat_response._section_tables(section)] == ["requirements"]
+
+
 def test_local_citation_repair_cannot_rewrite_unlisted_content():
     original = "已驗證句子 [S1]。\n待修正句子。"
     output = '''{"repairs":[
@@ -670,6 +691,7 @@ def test_artifact_subtask_failure_does_not_discard_successful_sibling(monkeypatc
     assert result["warnings"][-1]["artifact"] == "first.pdf"
 
 
+@pytest.mark.office
 def test_template_document_uses_one_model_call_and_local_word_fill(monkeypatch, tmp_path):
     template = Document()
     template.add_heading("Original heading", level=1)
@@ -787,7 +809,8 @@ def test_long_document_chapters_are_validated_and_checkpointed_as_document_ir(mo
         knowledge_search_many_batch=fake_search_many_batch,
     )
 
-    assert len(model_calls) == 2
+    # One single-section pilot proves the contract before the two bulk batches.
+    assert len(model_calls) == 3
     assert [len(items) for items in batch_search_calls] == [7, 7]
     assert len(requests) == 1
     assert requests[0].document_ir is not None
@@ -1238,8 +1261,9 @@ def test_grounding_model_repair_is_capped_for_large_documents(monkeypatch, tmp_p
         knowledge_search_many=fake_search_many,
     )
 
-    # Twelve sections become three adaptive batches plus at most two local hard repairs.
-    assert len(model_calls) == 5
+    # Twelve sections become one pilot plus three adaptive batches and at most
+    # two local hard repairs.
+    assert len(model_calls) == 6
     assert result["artifacts"][0]["data"] == b"bounded-repairs"
 
 

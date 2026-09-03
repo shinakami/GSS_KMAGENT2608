@@ -22,8 +22,8 @@ if [ ! -x ".venv/bin/python" ]; then
     }
 fi
 
-echo "[2/2] Installing required packages..."
-".venv/bin/python" -m pip install -q -r requirements.txt || {
+echo "[2/2] Checking required packages..."
+".venv/bin/python" scripts/bootstrap.py || {
     echo "Failed to install required packages. Check your network connection."
     read -r -p "Press Enter to close..."
     exit 1

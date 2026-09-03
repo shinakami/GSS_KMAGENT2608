@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import re
 import textwrap
 import zipfile
@@ -427,13 +428,33 @@ def _rows(text: str) -> list[list[str]]:
     return [[line] for line in lines]
 
 
+def _safe_spreadsheet_cell(value: object) -> str:
+    """Neutralize formula injection unless an administrator explicitly opts in."""
+    text = normalize_document_text(str(value))
+    allow_formulas = os.getenv("BDBU_ALLOW_GENERATED_FORMULAS", "false").strip().casefold() in {
+        "1", "true", "yes", "on",
+    }
+    if allow_formulas:
+        return text
+    stripped = text.lstrip()
+    # Signed numeric data is not executable and should remain numeric-looking
+    # in exported CSV/XLSX cells.  Everything else beginning with a spreadsheet
+    # formula trigger is emitted as literal text.
+    if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?%?", stripped):
+        return text
+    if stripped.startswith(("=", "+", "-", "@")):
+        leading = text[:len(text) - len(stripped)]
+        return leading + "'" + stripped
+    return text
+
+
 def _xlsx(text: str) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "產出資料"
     rows = _rows(text)
     for row in rows:
-        ws.append([normalize_document_text(str(cell)) for cell in row])
+        ws.append([_safe_spreadsheet_cell(cell) for cell in row])
     table_lines = {line.strip() for line in text.splitlines() if "|" in line}
     narrative = [line.strip() for line in text.splitlines() if line.strip() and line.strip() not in table_lines]
     if table_lines and narrative:
@@ -518,7 +539,9 @@ def build_artifact(text: str, format_label: str, base_name: str = "knowledge_out
         data = f"<!doctype html><html lang='zh-Hant'><meta charset='utf-8'><title>知識庫產出</title><body>{body}</body></html>".encode("utf-8")
     elif ext == "csv":
         stream = StringIO()
-        csv.writer(stream).writerows(_rows(text))
+        csv.writer(stream).writerows(
+            [[_safe_spreadsheet_cell(cell) for cell in row] for row in _rows(text)]
+        )
         data = stream.getvalue().encode("utf-8-sig")
     elif ext == "json":
         try:

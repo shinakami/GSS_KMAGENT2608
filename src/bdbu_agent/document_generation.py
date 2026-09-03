@@ -13,9 +13,10 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 
 from .document_ir import DocumentIR, validate_document_ir
+from .protocol_registry import DOCUMENT_IR
 
 
-DOCUMENT_OUTPUT_SCHEMA_VERSION = 2
+DOCUMENT_OUTPUT_SCHEMA_VERSION = DOCUMENT_IR.version
 
 
 _SOURCE_ID_SCHEMA = {

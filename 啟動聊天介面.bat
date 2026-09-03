@@ -9,8 +9,8 @@ if not exist ".venv\Scripts\python.exe" (
     if errorlevel 1 goto error
 )
 
-echo [2/2] Installing required packages...
-".venv\Scripts\python.exe" -m pip install -q -r requirements.txt
+echo [2/2] Checking required packages...
+".venv\Scripts\python.exe" scripts\bootstrap.py
 if errorlevel 1 goto error
 
 echo Starting chat interface. Close this window to stop the server.

@@ -3,6 +3,27 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolated_model_queue_database(tmp_path: Path, monkeypatch):
+    """Prevent one interrupted test run from delaying later tests via stale leases."""
+    monkeypatch.setenv("BDBU_MODEL_QUEUE_DB", str(tmp_path / "model_queue.sqlite3"))
+    monkeypatch.setenv("BDBU_TELEMETRY_DATABASE", str(tmp_path / "telemetry.sqlite3"))
+    monkeypatch.setenv(
+        "BDBU_TEMPLATE_MANIFEST_DIRECTORY", str(tmp_path / "template_manifests")
+    )
+    monkeypatch.setenv("BDBU_WEB_QUERY_CACHE_DB", str(tmp_path / "web_query_cache.sqlite3"))
+    monkeypatch.setenv("BDBU_WEB_INDEX_DATABASE", str(tmp_path / "web_evidence.sqlite3"))
+    monkeypatch.setenv(
+        "BDBU_PREPROCESSING_CACHE_DB", str(tmp_path / "preprocessing_cache.sqlite3")
+    )
+    monkeypatch.setenv(
+        "BDBU_MODEL_CAPABILITY_DB", str(tmp_path / "model_capabilities.sqlite3")
+    )
+    # Unit tests must never discover a developer's real .env and call the live
+    # embedding endpoint while validating citation or retrieval fallbacks.
+    monkeypatch.delenv("LOCAL_EMBEDDING_MODEL", raising=False)
+
+
 def _production_template_candidates() -> list[Path]:
     root = Path(__file__).parents[1]
     candidates = [

@@ -45,8 +45,13 @@ class _ModelServiceQueue:
         priority: int,
         cancelled: Callable[[], bool] | None,
         queue_update: Callable[[int, float], None] | None,
+        *,
+        capacity: int = 1,
     ) -> "_CrossProcessModelLease":
-        lease = _CrossProcessModelLease(service_key=self.service_key)
+        lease = _CrossProcessModelLease(
+            service_key=self.service_key,
+            capacity=capacity,
+        )
         lease.acquire(
             priority=priority, cancelled=cancelled, queue_update=queue_update
         )
@@ -71,13 +76,20 @@ class _CrossProcessModelLease:
     AGING_INTERVAL_SECONDS = 30.0
     AGING_STEP = 5
 
-    def __init__(self, database: Path | None = None, *, service_key: str = "default"):
+    def __init__(
+        self,
+        database: Path | None = None,
+        *,
+        service_key: str = "default",
+        capacity: int = 1,
+    ):
         configured = os.getenv("BDBU_MODEL_QUEUE_DB", "").strip()
         self.database = Path(database or configured or (
             Path(__file__).resolve().parents[2] / ".bdbu_data" / "model_queue.sqlite3"
         ))
         self.database.parent.mkdir(parents=True, exist_ok=True)
         self.owner = f"{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex}"
+        self.capacity = max(1, min(8, int(capacity)))
         self.service_key = ""
         self.configured_service_key = service_key
         self._stop: threading.Event | None = None
@@ -117,9 +129,18 @@ class _CrossProcessModelLease:
                                 "PRAGMA table_info(model_queue_tickets)"
                             )
                         }
+                        lease_primary_key = {
+                            row[1]: int(row[5])
+                            for row in connection.execute(
+                                "PRAGMA table_info(model_service_leases)"
+                            )
+                        }
                     if {
                         "model_queue_tickets", "model_service_leases"
-                    }.issubset(tables) and "created_at" in columns:
+                    }.issubset(tables) and "created_at" in columns and (
+                        lease_primary_key.get("service_key") == 1
+                        and lease_primary_key.get("owner") == 2
+                    ):
                         return
                 except sqlite3.Error:
                     pass
@@ -147,12 +168,37 @@ class _CrossProcessModelLease:
                         """CREATE INDEX IF NOT EXISTS idx_model_queue_order
                            ON model_queue_tickets(service_key,priority,sequence_ns)"""
                     )
+                    lease_info = list(
+                        connection.execute("PRAGMA table_info(model_service_leases)")
+                    )
+                    lease_primary_key = {row[1]: int(row[5]) for row in lease_info}
+                    if lease_info and not (
+                        lease_primary_key.get("service_key") == 1
+                        and lease_primary_key.get("owner") == 2
+                    ):
+                        # v1 allowed one owner per endpoint.  Preserve an active
+                        # lease while migrating to the capacity-aware v2 shape.
+                        connection.execute(
+                            "ALTER TABLE model_service_leases RENAME TO model_service_leases_v1"
+                        )
                     connection.execute(
                         """CREATE TABLE IF NOT EXISTS model_service_leases(
-                            service_key TEXT PRIMARY KEY, owner TEXT NOT NULL,
-                            expires_at REAL NOT NULL
+                            service_key TEXT NOT NULL, owner TEXT NOT NULL,
+                            expires_at REAL NOT NULL,
+                            PRIMARY KEY(service_key, owner)
                         )"""
                     )
+                    if lease_info and not (
+                        lease_primary_key.get("service_key") == 1
+                        and lease_primary_key.get("owner") == 2
+                    ):
+                        connection.execute(
+                            """INSERT OR IGNORE INTO model_service_leases
+                               (service_key,owner,expires_at)
+                               SELECT service_key,owner,expires_at
+                               FROM model_service_leases_v1"""
+                        )
+                        connection.execute("DROP TABLE model_service_leases_v1")
                     connection.commit()
                 except Exception:
                     connection.rollback()
@@ -234,13 +280,15 @@ class _CrossProcessModelLease:
                         (index + 1 for index, row in enumerate(ordered) if row[0] == ticket_id),
                         max(1, len(ordered)),
                     )
-                    active = connection.execute(
-                        "SELECT owner FROM model_service_leases WHERE service_key=?",
+                    active_count = int(connection.execute(
+                        "SELECT COUNT(*) FROM model_service_leases WHERE service_key=?",
                         (self.service_key,),
-                    ).fetchone()
-                    if ordered and ordered[0][0] == ticket_id and active is None:
+                    ).fetchone()[0])
+                    available = max(0, self.capacity - active_count)
+                    if ordered and position <= available:
                         connection.execute(
-                            "INSERT INTO model_service_leases VALUES(?,?,?)",
+                            """INSERT INTO model_service_leases
+                               (service_key,owner,expires_at) VALUES(?,?,?)""",
                             (self.service_key, self.owner, now_wall + self.LEASE_SECONDS),
                         )
                         connection.execute(
@@ -310,8 +358,9 @@ class _CrossProcessModelLease:
             raise RuntimeError("模型服務租約已遺失，已丟棄這次回應")
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT owner,expires_at FROM model_service_leases WHERE service_key=?",
-                (self.service_key,),
+                """SELECT owner,expires_at FROM model_service_leases
+                   WHERE service_key=? AND owner=?""",
+                (self.service_key, self.owner),
             ).fetchone()
         if row is None or row[0] != self.owner or float(row[1]) < time.time():
             self._lost.set()
@@ -345,7 +394,6 @@ class _CrossProcessModelLease:
 
 _service_gates: dict[str, _ModelServiceQueue] = {}
 _service_gates_lock = threading.Lock()
-_service_slot_counters: dict[str, int] = {}
 
 
 def service_key_for_base_url(base_url: object) -> str:
@@ -392,23 +440,27 @@ def _workload_service_gate(
     workload: str,
     slots: int,
 ) -> _ModelServiceQueue:
-    """Select one durable capacity slot for a workload.
+    """Return the one global scheduler for a physical model endpoint.
 
-    The defaults remain conservative (one LLM slot and one embedding slot),
-    while administrators can raise each independently after observing server
-    VRAM and batching behavior. Slot names contain no credentials.
+    ``workload`` and ``slots`` remain in the signature for caller compatibility,
+    but they must never split a physical endpoint into unrelated queues.  The
+    capacity is enforced atomically by the durable lease table instead.
     """
     base = service_key_for_base_url(base_url)
-    channel = re.sub(r"[^a-z0-9_.-]+", "-", str(workload).casefold()).strip("-") or "llm"
-    slot_count = max(1, min(8, int(slots)))
-    if channel == "llm" and slot_count == 1:
-        return _service_gate_for_key(base)
-    counter_key = f"{base}::{channel}"
-    with _service_gates_lock:
-        slot = _service_slot_counters.get(counter_key, 0) % slot_count
-        _service_slot_counters[counter_key] = slot + 1
-        key = f"{counter_key}::slot-{slot}"
-        return _service_gates.setdefault(key, _ModelServiceQueue(key))
+    return _service_gate_for_key(base)
+
+
+def _endpoint_capacity(requested: int | None = None) -> int:
+    configured = os.getenv("BDBU_MODEL_SERVICE_MAX_CONCURRENCY", "").strip()
+    if configured:
+        try:
+            return max(1, min(8, int(configured)))
+        except ValueError:
+            return 1
+    try:
+        return max(1, min(8, int(requested or 1)))
+    except (TypeError, ValueError):
+        return 1
 
 
 @contextmanager
@@ -427,11 +479,17 @@ def model_service_capacity(
     chat endpoint.  Callers must acquire this lease before any private/local
     semaphore so every path has one lock order and cannot form an ABBA cycle.
     """
-    slots = max_concurrency or _bounded_concurrency(
+    requested_slots = max_concurrency or _bounded_concurrency(
         "BDBU_EMBEDDING_SERVICE_MAX_CONCURRENCY", 1
     )
+    slots = _endpoint_capacity(requested_slots)
     gate = _workload_service_gate(base_url, workload=workload, slots=slots)
-    lease = gate.acquire(priority, cancelled, queue_update)
+    lease = gate.acquire(
+        priority,
+        cancelled,
+        queue_update,
+        capacity=slots,
+    )
     try:
         yield lease
     finally:
@@ -726,7 +784,12 @@ def create_completion(
         request_kwargs = {**kwargs, "messages": prepared_messages}
         capability_key = (endpoint_key, active_model)
         for attempt in range(1, 4):
-            lease = gate.acquire(priority, cancelled, queue_update)
+            lease = gate.acquire(
+                priority,
+                cancelled,
+                queue_update,
+                capacity=_endpoint_capacity(int(queue_slots)),
+            )
             if cancelled and cancelled():
                 gate.release(lease)
                 raise ChatJobCancelled()

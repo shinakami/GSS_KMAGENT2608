@@ -381,6 +381,38 @@ def test_global_queue_does_not_hide_interactive_request_behind_local_document(tm
     assert acquired == ["interactive", "document"]
 
 
+def test_global_queue_enforces_shared_multi_slot_capacity(tmp_path, monkeypatch):
+    database = tmp_path / "capacity.sqlite3"
+    monkeypatch.setenv("BDBU_MODEL_QUEUE_DB", str(database))
+    gate = _ModelServiceQueue("endpoint")
+    first = gate.acquire(MODEL_PRIORITY_STANDARD, None, None, capacity=2)
+    second = gate.acquire(MODEL_PRIORITY_STANDARD, None, None, capacity=2)
+    third_acquired = threading.Event()
+    third_holder = []
+
+    def acquire_third():
+        lease = gate.acquire(MODEL_PRIORITY_INTERACTIVE, None, None, capacity=2)
+        third_holder.append(lease)
+        third_acquired.set()
+
+    thread = threading.Thread(target=acquire_third)
+    thread.start()
+    _wait_for_ticket_count(database, 1)
+    assert not third_acquired.wait(timeout=0.2)
+
+    gate.release(first)
+    assert third_acquired.wait(timeout=3)
+    with sqlite3.connect(database) as connection:
+        active = connection.execute(
+            "SELECT COUNT(*) FROM model_service_leases WHERE service_key='endpoint'"
+        ).fetchone()[0]
+    assert active == 2
+
+    gate.release(second)
+    gate.release(third_holder[0])
+    thread.join(timeout=2)
+
+
 def test_deleted_model_ticket_is_recreated_instead_of_waiting_forever(tmp_path, monkeypatch):
     database = tmp_path / "ticket-rebuild.sqlite3"
     monkeypatch.setenv("BDBU_MODEL_QUEUE_DB", str(database))
@@ -502,6 +534,44 @@ def test_concurrent_legacy_model_queue_migration_is_safe(tmp_path, monkeypatch):
             "PRAGMA table_info(model_queue_tickets)"
         )}
     assert "created_at" in columns
+
+
+def test_legacy_single_slot_lease_table_migrates_to_composite_key(tmp_path):
+    from src.bdbu_agent import llm_client
+
+    database = tmp_path / "legacy-lease.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """CREATE TABLE model_queue_tickets(
+                ticket_id TEXT PRIMARY KEY,service_key TEXT NOT NULL,
+                priority INTEGER NOT NULL,sequence_ns INTEGER NOT NULL,
+                touched_at REAL NOT NULL,created_at REAL
+            )"""
+        )
+        connection.execute(
+            """CREATE TABLE model_service_leases(
+                service_key TEXT PRIMARY KEY,owner TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            )"""
+        )
+        connection.execute(
+            "INSERT INTO model_service_leases VALUES('endpoint','legacy-owner',?)",
+            (time.time() + 60,),
+        )
+    llm_client._initialized_queue_databases.discard(database.resolve())
+
+    _CrossProcessModelLease(database=database, service_key="endpoint", capacity=2)
+
+    with sqlite3.connect(database) as connection:
+        primary_key = {
+            row[1]: int(row[5])
+            for row in connection.execute("PRAGMA table_info(model_service_leases)")
+        }
+        preserved = connection.execute(
+            "SELECT owner FROM model_service_leases WHERE service_key='endpoint'"
+        ).fetchone()
+    assert primary_key == {"service_key": 1, "owner": 2, "expires_at": 0}
+    assert preserved == ("legacy-owner",)
 
 
 def test_model_queue_initialization_releases_database_file(tmp_path):
