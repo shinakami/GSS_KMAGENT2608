@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from .protocol_registry import DOCUMENT_IR
 
@@ -27,6 +27,45 @@ _INCOMPLETE_CONTENT_RE = re.compile(
     r"(?:本章)?內容產製未完成|已保留其他成功章節|從(?:本章)?檢查點重試",
     re.IGNORECASE,
 )
+
+_STRUCTURAL_VALIDATION_FIELDS = (
+    "missing_sections",
+    "incomplete_sections",
+    "missing_required_tables",
+    "missing_required_fields",
+    "blank_required_fields",
+    "row_width_errors",
+    "unknown_sections",
+    "unknown_tables",
+    "misplaced_tables",
+    "duplicate_section_ids",
+    "duplicate_table_ids",
+    "duplicate_block_ids",
+    "invalid_source_ids",
+)
+
+
+def document_ir_is_structurally_valid(
+    validation: Mapping[str, Any] | None,
+) -> bool:
+    """Return whether a validation result is safe for deterministic writing.
+
+    ``status == warning`` is intentionally allowed here. DocumentIR warnings
+    include recoverable knowledge-grounding and optional-table diagnostics;
+    they must not invalidate an otherwise complete DOCX/PDF conversion chain.
+    Persisted validation records created before ``structurally_valid`` was
+    added are inferred from the same explicit structural failure fields.
+    """
+    if not isinstance(validation, Mapping):
+        return False
+    explicit = validation.get("structurally_valid")
+    if isinstance(explicit, bool):
+        return explicit
+    if validation.get("status") == "failed":
+        return False
+    if validation.get("invalid_schema_version"):
+        return False
+    return not any(validation.get(field) for field in _STRUCTURAL_VALIDATION_FIELDS)
 
 
 def normalize_id(value: str) -> str:
@@ -849,6 +888,7 @@ def validate_document_ir(
     return {
         "status": "failed" if failed else ("warning" if empty_tables or ir.warnings else "pass"),
         "severity": "blocking" if failed else ("warning" if empty_tables or ir.warnings else "none"),
+        "structurally_valid": not failed,
         "invalid_schema_version": invalid_schema_version,
         "missing_sections": missing,
         "empty_tables": empty_tables,

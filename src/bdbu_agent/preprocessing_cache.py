@@ -17,10 +17,10 @@ from .office_toolchain import (
 from .sqlite_utils import sqlite_connection
 
 
-# Template contracts gained explicit writable/layout roles.  Keeping the old
-# cache version would resurrect section maps compiled before that distinction
-# and expose decorative cover tables to the model again.
-CACHE_VERSION = "preprocess-v2-layout-roles"
+# Template compilation now includes deterministic known-font substitution.
+# Keeping the old cache version would resurrect binaries compiled before the
+# font pass and make DOCX/PDF rendering differ across hosts.
+CACHE_VERSION = "preprocess-v3-font-fallback"
 
 
 def _database() -> Path:

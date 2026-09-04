@@ -13,6 +13,7 @@ from functools import lru_cache
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
+from typing import Iterable
 from lxml import etree as ET
 from docx import Document
 from docx.shared import Inches
@@ -1259,6 +1260,18 @@ def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
         schema = extract_docx_template_schema(compiled_data)
         sections = extract_docx_section_map(compiled_data)
         font_audit = audit_docx_fonts(compiled_data)
+        font_substitution = {
+            "status": "not_needed",
+            "substitutions": {},
+            "changed_nodes": 0,
+        }
+        if font_audit.get("missing_fonts"):
+            compiled_data, font_substitution = substitute_unavailable_docx_fonts(
+                compiled_data,
+                missing_fonts=font_audit.get("missing_fonts", []),
+            )
+            package = validate_docx_package(compiled_data)
+            font_audit = audit_docx_fonts(compiled_data)
     except Exception as exc:
         return {
             "status": "invalid",
@@ -1284,6 +1297,14 @@ def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
     if resolved_collisions:
         warnings.append(
             "已將同名章節編譯為永久唯一 ID：" + "、".join(sorted(resolved_collisions))
+        )
+    if font_substitution.get("substitutions"):
+        warnings.append(
+            "範本缺少的字型已套用確定性替代："
+            + "、".join(
+                f"{source}→{target}"
+                for source, target in font_substitution["substitutions"].items()
+            )
         )
     if font_audit.get("missing_fonts"):
         warnings.append(
@@ -1311,6 +1332,7 @@ def preflight_docx_template(data: bytes, name: str = "template.docx") -> dict:
         "resolved_section_collisions": resolved_collisions,
         "schema_version": schema.get("version", 1),
         "template_repairs": id_repair,
+        "font_substitution": font_substitution,
         # Internal hand-off for request preparation. UI previews deliberately
         # omit this binary field.
         "compiled_data": compiled_data,
@@ -3024,6 +3046,92 @@ def audit_docx_fonts(data: bytes) -> dict:
         "requested_fonts": sorted(requested),
         "missing_fonts": missing,
         "message": "所有明確指定字型均可用" if not missing else "部分 DOCX 字型在本機不存在",
+    }
+
+
+def substitute_unavailable_docx_fonts(
+    data: bytes,
+    *,
+    missing_fonts: Iterable[str] | None = None,
+) -> tuple[bytes, dict]:
+    """Replace unavailable explicit Word fonts in the compiled template copy.
+
+    The source upload is never modified. Applying the mapping during template
+    compilation makes DOCX preview and PDF conversion use the same installed
+    typeface instead of relying on platform-specific implicit substitution.
+    """
+    audit = audit_docx_fonts(data)
+    missing = list(dict.fromkeys(
+        str(item).strip()
+        for item in (missing_fonts if missing_fonts is not None else audit.get("missing_fonts", []))
+        if str(item).strip()
+    ))
+    installed = _installed_font_names()
+
+    def installed_name(candidates: Iterable[str]) -> str:
+        return next(
+            (candidate for candidate in candidates if candidate.casefold() in installed),
+            "",
+        )
+
+    substitutions: dict[str, str] = {}
+    for font in missing:
+        folded = font.casefold()
+        # Keep unknown fonts as an explicit preflight warning. Blindly changing
+        # every unavailable family silently mutates customer templates. These
+        # are verified Traditional-Chinese aliases used by the BDBU templates.
+        if ("華康" in font and "隸" in font) or folded in {"dflishu", "dflishu-sb"}:
+            candidates = ["DFKai-SB", "Microsoft JhengHei", "Noto Sans CJK TC"]
+        elif ("華康" in font and "楷" in font) or folded in {"dfkai", "dfkai-sb"}:
+            candidates = ["DFKai-SB", "Microsoft JhengHei", "Noto Sans CJK TC"]
+        else:
+            continue
+        replacement = installed_name(candidates)
+        if replacement:
+            substitutions[font] = replacement
+    if not substitutions:
+        return data, {
+            "status": "unavailable",
+            "substitutions": {},
+            "unresolved_fonts": missing,
+            "changed_nodes": 0,
+        }
+
+    lookup = {source.casefold(): target for source, target in substitutions.items()}
+    source = BytesIO(data)
+    output = BytesIO()
+    changed_nodes = 0
+    changed_parts: list[str] = []
+    with zipfile.ZipFile(source, "r") as zin, zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            payload = zin.read(item.filename)
+            if item.filename.startswith("word/") and item.filename.endswith(".xml"):
+                try:
+                    root = ET.fromstring(payload)
+                    part_changes = 0
+                    for fonts in root.iter(f"{{{WORD_NS}}}rFonts"):
+                        for attribute in ("ascii", "hAnsi", "eastAsia", "cs"):
+                            key = f"{{{WORD_NS}}}{attribute}"
+                            current = str(fonts.get(key) or "")
+                            replacement = lookup.get(current.casefold())
+                            if replacement and replacement != current:
+                                fonts.set(key, replacement)
+                                part_changes += 1
+                    if part_changes:
+                        payload = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                        changed_nodes += part_changes
+                        changed_parts.append(item.filename)
+                except ET.XMLSyntaxError:
+                    pass
+            zout.writestr(item, payload)
+    result = output.getvalue()
+    unresolved = audit_docx_fonts(result).get("missing_fonts", [])
+    return result, {
+        "status": "pass" if not unresolved else "warning",
+        "substitutions": substitutions,
+        "unresolved_fonts": unresolved,
+        "changed_nodes": changed_nodes,
+        "changed_parts": changed_parts,
     }
 
 

@@ -6,6 +6,8 @@ import re
 from collections import Counter
 from typing import Iterable
 
+from .document_ir import DocumentIR
+
 
 KNOWLEDGE_CITATION_RE = re.compile(r"\bK([0-9A-F]{12})\b", re.IGNORECASE)
 KNOWLEDGE_CITATION_GROUP_RE = re.compile(
@@ -57,6 +59,88 @@ def extract_facts(text: str) -> set[str]:
         str(text),
     )
     return {item.casefold() for item in FACT_RE.findall(normalized)}
+
+
+def reconcile_document_ir_sources(
+    document: DocumentIR,
+    chunks: list[dict],
+    *,
+    allowed_ids: Iterable[str] | None = None,
+) -> dict:
+    """Scope citations to supplied evidence and add only unambiguous matches.
+
+    Local models occasionally invent syntactically valid K IDs or omit an ID
+    after correctly paraphrasing one supplied chunk. Out-of-scope IDs are
+    removed. A missing paragraph citation is restored only when one available
+    chunk has strong lexical overlap, supports every concrete fact, and wins by
+    a clear margin. This reduces model repair calls without manufacturing
+    evidence or weakening the subsequent grounding audit.
+    """
+    chunk_map = {
+        str(item.get("knowledge_id") or "").upper(): item
+        for item in chunks
+        if re.fullmatch(r"K[0-9A-F]{12}", str(item.get("knowledge_id") or ""), re.I)
+    }
+    allowed = (
+        {str(item).upper() for item in allowed_ids}
+        if allowed_ids is not None
+        else set(chunk_map)
+    ) & set(chunk_map)
+    removed: list[dict[str, str]] = []
+    inferred: list[dict[str, str | float]] = []
+    for section in document.sections:
+        for block in section.blocks:
+            scoped: list[str] = []
+            for source_id in block.source_ids:
+                normalized = str(source_id).upper()
+                if normalized in allowed:
+                    if normalized not in scoped:
+                        scoped.append(normalized)
+                else:
+                    removed.append({
+                        "section_id": section.section_id,
+                        "block_id": block.block_id,
+                        "source_id": normalized,
+                    })
+            block.source_ids = scoped
+            if block.source_ids or block.type not in {"paragraph", "list_item"}:
+                continue
+            claim = str(block.text or "").strip()
+            claim_terms = _terms(claim)
+            if len(claim_terms) < 3:
+                continue
+            claim_facts = extract_facts(claim)
+            ranked: list[tuple[float, str]] = []
+            for knowledge_id in sorted(allowed):
+                source_text = str(chunk_map[knowledge_id].get("text") or "")
+                if claim_facts - extract_facts(source_text):
+                    continue
+                source_terms = _terms(source_text)
+                overlap = len(claim_terms & source_terms) / max(1, min(len(claim_terms), 12))
+                ranked.append((overlap, knowledge_id))
+            ranked.sort(reverse=True)
+            if not ranked:
+                continue
+            best_score, best_id = ranked[0]
+            second_score = ranked[1][0] if len(ranked) > 1 else 0.0
+            if best_score < 0.55 or (len(ranked) > 1 and best_score - second_score < 0.15):
+                continue
+            block.source_ids = [best_id]
+            inferred.append({
+                "section_id": section.section_id,
+                "block_id": block.block_id,
+                "source_id": best_id,
+                "term_overlap": round(best_score, 3),
+            })
+    result = {
+        "allowed_sources": len(allowed),
+        "removed_out_of_scope": len(removed),
+        "inferred_unambiguous": len(inferred),
+        "removed": removed,
+        "inferred": inferred,
+    }
+    document.metadata["evidence_reconciliation"] = result
+    return result
 
 
 def _claim_units(content: str) -> list[dict]:

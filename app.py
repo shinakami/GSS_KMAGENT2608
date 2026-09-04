@@ -69,6 +69,7 @@ from src.bdbu_agent.source_registry import (
 from src.bdbu_agent.request_preparation import prepare_request_in_background
 from src.bdbu_agent.model_router import AUTO_MODEL, select_model_for_task
 from src.bdbu_agent.response_integrity import audit_response_depth
+from src.bdbu_agent.ui_rendering import render_timing_monitor, render_web_sources
 
 
 load_dotenv()
@@ -962,50 +963,12 @@ for message_index, message in enumerate(messages):
             )
             if artifact.get("qa"):
                 st.caption(f"文件 QA：{artifact['qa'].get('status')}｜{artifact['qa'].get('message', '')}")
-        if message.get("sources"):
-            with st.expander(f"🌐 網路來源（{len(message['sources'])}）"):
-                for index, source in enumerate(message["sources"], 1):
-                    citation_id = source.get("citation_id", index)
-                    quality = f"品質：{source.get('quality_label', '未評分')} {source.get('quality_score', '')}"
-                    fetch = "已讀取全文" if source.get("fetch_status") == "ok" else "僅搜尋摘要"
-                    version = source.get("source_version")
-                    version_label = f" v{version}" if version else ""
-                    snapshot_label = ""
-                    if "source_snapshot_complete" in source:
-                        snapshot_label = (
-                            "完整快照" if source.get("source_snapshot_complete")
-                            else f"截斷快照（{int(source.get('source_snapshot_chars') or 0):,} 字）"
-                        )
-                    integrity = f"｜{snapshot_label}" if snapshot_label else ""
-                    adoption = source.get("adoption_status", "legacy")
-                    conflict = source.get("conflict_status", "clear")
-                    st.markdown(
-                        f"**[S{citation_id}{version_label}] [{source['title']}]({source['url']})**  \n"
-                        f"{quality}｜{fetch}{integrity}｜採用：{adoption}｜矛盾：{conflict}  \n"
-                        f"{source.get('snippet', '')}"
-                    )
-        if message.get("preparation_timing") or message.get("workflow_timing"):
-            preparation = message.get("preparation_timing") or {}
-            workflow_timing = message.get("workflow_timing") or {}
-            total = float(preparation.get("total_seconds", 0) or 0) + float(
-                workflow_timing.get("total_seconds", 0) or 0
-            )
-            with st.expander(f"⏱️ 階段延遲監控｜總計 {total:.1f} 秒"):
-                rows = []
-                for item in preparation.get("stages", []):
-                    rows.append({"階段": f"前處理／{item.get('stage', '')}", "秒數": item.get("seconds", 0)})
-                for item in workflow_timing.get("stages", []):
-                    rows.append({"階段": item.get("stage", ""), "秒數": item.get("seconds", 0)})
-                for index, item in enumerate(workflow_timing.get("model_calls", []), 1):
-                    rows.append({"階段": f"模型呼叫 {index}／佇列等待", "秒數": item.get("queue_wait_seconds", 0)})
-                    rows.append({"階段": f"模型呼叫 {index}／首字", "秒數": item.get("first_text_seconds", 0)})
-                    rows.append({"階段": f"模型呼叫 {index}／完成", "秒數": item.get("total_seconds", 0)})
-                if rows:
-                    st.dataframe(rows, use_container_width=True, hide_index=True)
-                    if source.get("quality_dimensions"):
-                        st.caption("五維品質：" + "｜".join(
-                            f"{key} {value}" for key, value in source["quality_dimensions"].items()
-                        ))
+        render_web_sources(st, message.get("sources"))
+        render_timing_monitor(
+            st,
+            message.get("preparation_timing"),
+            message.get("workflow_timing"),
+        )
         if message.get("research_plans"):
             with st.expander(f"🧭 多查詢研究計畫（{len(message['research_plans'])}）"):
                 for plan_index, plan in enumerate(message["research_plans"], 1):

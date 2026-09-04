@@ -2,7 +2,9 @@ from src.bdbu_agent.knowledge_grounding import (
     audit_knowledge_grounding,
     knowledge_context,
     merge_knowledge_audits,
+    reconcile_document_ir_sources,
 )
+from src.bdbu_agent.document_ir import DocumentBlock, DocumentIR, DocumentSection
 
 
 def test_knowledge_context_and_paragraph_grounding_report():
@@ -37,6 +39,53 @@ def test_invalid_knowledge_citation_is_reported():
     audit = audit_knowledge_grounding("虛構內容與錯誤來源。[KFFFFFFFFFFFF]", chunks)
     assert audit["invalid_citations"] == 1
     assert audit["status"] == "needs_review"
+
+
+def test_document_ir_evidence_reconciliation_removes_hallucinated_ids_and_infers_clear_match():
+    chunks = [
+        {
+            "knowledge_id": "KAAAAAAAAAAAA", "source": "inventory.docx",
+            "text": "系統必須每日監測藥品庫存並提供低庫存預警。",
+        },
+        {
+            "knowledge_id": "KBBBBBBBBBBBB", "source": "security.docx",
+            "text": "系統必須記錄登入稽核軌跡。",
+        },
+    ]
+    document = DocumentIR(sections=[DocumentSection("inventory", blocks=[
+        DocumentBlock(
+            "paragraph", block_id="BLK-INVALID", text="一般說明",
+            source_ids=["KFFFFFFFFFFFF"],
+        ),
+        DocumentBlock(
+            "paragraph", block_id="BLK-INFER",
+            text="系統必須每日監測藥品庫存並提供低庫存預警。",
+        ),
+    ])])
+
+    result = reconcile_document_ir_sources(
+        document, chunks, allowed_ids=["KAAAAAAAAAAAA", "KBBBBBBBBBBBB"]
+    )
+
+    assert document.sections[0].blocks[0].source_ids == []
+    assert document.sections[0].blocks[1].source_ids == ["KAAAAAAAAAAAA"]
+    assert result["removed_out_of_scope"] == 1
+    assert result["inferred_unambiguous"] == 1
+
+
+def test_document_ir_evidence_reconciliation_does_not_guess_ambiguous_sources():
+    chunks = [
+        {"knowledge_id": "KAAAAAAAAAAAA", "source": "a", "text": "藥品庫存每日監測與預警"},
+        {"knowledge_id": "KBBBBBBBBBBBB", "source": "b", "text": "藥品庫存每日監測與通知"},
+    ]
+    document = DocumentIR(sections=[DocumentSection("inventory", blocks=[
+        DocumentBlock("paragraph", text="藥品庫存每日監測並進行預警通知。"),
+    ])])
+
+    result = reconcile_document_ir_sources(document, chunks)
+
+    assert document.sections[0].blocks[0].source_ids == []
+    assert result["inferred_unambiguous"] == 0
 
 
 def test_chapter_grounding_audits_merge_after_file_citations_are_removed():

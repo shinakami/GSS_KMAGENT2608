@@ -30,6 +30,7 @@ from src.bdbu_agent.office_toolchain import (
     extract_template_text,
     render_preview,
     preflight_docx_template,
+    substitute_unavailable_docx_fonts,
     validate_docx_package,
 )
 
@@ -709,6 +710,32 @@ def test_docx_font_audit_reports_explicit_fonts():
 
     assert "Arial" in audit["requested_fonts"]
     assert audit["status"] in {"pass", "warning", "not_available"}
+
+
+def test_missing_docx_font_is_deterministically_substituted_in_compiled_copy(monkeypatch):
+    source = Document()
+    run = source.add_paragraph().add_run("字型替代")
+    run.font.name = "華康隸書體"
+    run._element.get_or_add_rPr().rFonts.set(qn("w:eastAsia"), "華康隸書體")
+    stream = BytesIO()
+    source.save(stream)
+    monkeypatch.setattr(
+        "src.bdbu_agent.office_toolchain._installed_font_names",
+        lambda: {"dfkai-sb", "microsoft jhenghei", "arial", "courier"},
+    )
+
+    output, substitution = substitute_unavailable_docx_fonts(stream.getvalue())
+    preflight = preflight_docx_template(stream.getvalue(), "missing-font.docx")
+
+    assert substitution["status"] == "pass"
+    assert substitution["substitutions"] == {"華康隸書體": "DFKai-SB"}
+    assert substitution["changed_nodes"] > 0
+    assert audit_docx_fonts(output)["missing_fonts"] == []
+    assert preflight["missing_fonts"] == []
+    assert preflight["font_substitution"]["substitutions"] == {
+        "華康隸書體": "DFKai-SB"
+    }
+    assert validate_docx_package(preflight["compiled_data"])["status"] == "valid"
 
 
 def test_strict_layout_reports_overflow_without_inserting_or_condensing_paragraphs():

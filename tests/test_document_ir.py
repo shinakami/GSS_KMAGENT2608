@@ -3,6 +3,7 @@ from src.bdbu_agent.document_ir import (
     DocumentIR,
     DocumentSection,
     canonical_document_text,
+    document_ir_is_structurally_valid,
     document_ir_to_writer_text,
     document_ir_units,
     normalize_document_text,
@@ -49,6 +50,43 @@ REQ-1 | 完整需求
     serialized = document_ir_to_writer_text(ir, ["req_table"])
     assert "[[TABLE:req_table]]" in serialized
     assert "REQ-1 | 完整需求" in serialized
+
+
+def test_document_ir_separates_structural_validity_from_recoverable_warnings():
+    document = parse_document_ir(
+        "[[SECTION:requirements]]\n需求內容",
+        expected_sections=[{"section_id": "requirements", "title": "需求"}],
+    )
+    document.warnings.append({
+        "code": "knowledge_grounding_needs_review",
+        "severity": "warning",
+    })
+
+    audit = validate_document_ir(
+        document,
+        expected_sections=[{"section_id": "requirements", "title": "需求"}],
+    )
+
+    assert audit["status"] == "warning"
+    assert audit["structurally_valid"] is True
+    assert document_ir_is_structurally_valid(audit) is True
+
+
+def test_document_ir_structural_helper_rejects_current_and_legacy_failures():
+    assert document_ir_is_structurally_valid({
+        "status": "failed",
+        "structurally_valid": False,
+        "missing_sections": ["requirements"],
+    }) is False
+    assert document_ir_is_structurally_valid({
+        "status": "failed",
+        "missing_sections": ["requirements"],
+    }) is False
+    assert document_ir_is_structurally_valid({"status": "failed"}) is False
+    assert document_ir_is_structurally_valid({
+        "status": "warning",
+        "warnings": [{"code": "knowledge_grounding_needs_review"}],
+    }) is True
 
 
 def test_shared_normalizer_preserves_windows_paths_and_empty_citation_columns_are_not_required():

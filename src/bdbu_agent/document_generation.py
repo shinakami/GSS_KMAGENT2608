@@ -503,6 +503,46 @@ def _remove_invalid_citations(value: Any) -> tuple[Any, int]:
     return re.sub(r"\[([^\]]*\bK[0-9A-Za-z]+\b[^\]]*)\]", replace, value), removed
 
 
+def _strip_assistant_meta_prefix(value: Any) -> tuple[Any, int]:
+    """Remove model-to-user delivery chatter from a formal document block.
+
+    Only leading sentences that contain both an assistant/action cue and a
+    document-delivery cue are removed. Statements such as「根據資料，系統應…」
+    remain untouched because they are document content rather than chat prose.
+    """
+    if not isinstance(value, str):
+        return value, 0
+    text = value.strip()
+    removed = 0
+    action_cues = (
+        "我將", "我會", "我已", "將為您", "為您整理", "為您撰寫",
+        "以下為", "以下提供", "可以直接", "您可以",
+    )
+    delivery_cues = (
+        "pdf", "word", "docx", "文件", "檔案", "內容草稿", "版本",
+        "輸出", "產製", "生成", "提供", "下載",
+    )
+    for _ in range(4):
+        match = re.match(r"^\s*(.{1,420}?[。！？!?：:]|.{1,420}?\n)", text, re.DOTALL)
+        if not match:
+            break
+        sentence = match.group(1).strip()
+        folded = sentence.casefold()
+        addressed = any(
+            cue in sentence
+            for cue in ("您要求", "您希望", "您提供", "根據您提供", "因應您的")
+        )
+        if not (
+            any(cue in sentence for cue in action_cues)
+            and any(cue in folded for cue in delivery_cues)
+            and (addressed or sentence.startswith(("我", "以下", "為您")))
+        ):
+            break
+        text = text[match.end():].lstrip()
+        removed += 1
+    return text, removed
+
+
 def _repair_structured_payload(
     payload: dict[str, Any],
     expected_sections: list[dict],
@@ -587,6 +627,14 @@ def _repair_structured_payload(
             elif "source_id" in block:
                 block.pop("source_id", None)
             for text_key in ("text", "caption"):
+                cleaned_meta, meta_removed = _strip_assistant_meta_prefix(block.get(text_key))
+                if meta_removed:
+                    block[text_key] = cleaned_meta
+                    repairs.append({
+                        "kind": "assistant_meta_removed",
+                        "value": raw_section_id,
+                        "count": str(meta_removed),
+                    })
                 cleaned, removed = _remove_invalid_citations(block.get(text_key))
                 if removed:
                     block[text_key] = cleaned

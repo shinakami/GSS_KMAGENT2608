@@ -20,6 +20,7 @@ from .document_loader import extract_text_from_bytes
 from .document_ir import (
     DocumentIR,
     canonical_document_text,
+    document_ir_is_structurally_valid,
     document_ir_to_writer_text,
     document_ir_manifest,
     document_ir_units,
@@ -284,7 +285,9 @@ def audit_pdf_conversion_lineage(
         "source_docx_package": str(
             (source_audit.get("package_validation") or {}).get("status") or ""
         ) in {"valid", "validated", "pass"},
-        "source_document_ir": (source_audit.get("document_ir_validation") or {}).get("status") == "pass",
+        "source_document_ir": document_ir_is_structurally_valid(
+            source_audit.get("document_ir_validation")
+        ),
         "source_content": (source_audit.get("delivery_completeness") or {}).get("status") == "pass",
         "source_round_trip": (source_audit.get("round_trip") or {}).get("status") == "pass",
         "source_cell_round_trip": (source_audit.get("cell_round_trip") or {}).get("status")
@@ -1280,7 +1283,10 @@ class ArtifactService:
             audit["quality_gate"]["recoverable_checks"]["pdf_content"] = pdf_content_audit["status"]
             audit["qa_categories"]["writing"]["pdf_missing_units"] = pdf_content_audit.get("missing_units", 0)
             audit["qa_categories"]["writing"]["pdf_extractor_diagnostic_missing_units"] = (
-                (pdf_content_audit.get("extractor_diagnostic") or {}).get("missing_units", 0)
+                (
+                    pdf_content_audit.get("extractor_diagnostic")
+                    or pdf_content_audit
+                ).get("missing_units", 0)
             )
             audit["qa_categories"]["rendering"] = {
                 "status": "warning" if audit["pdf_qa"].get("warnings") else audit["pdf_qa"].get("status"),

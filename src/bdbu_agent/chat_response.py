@@ -47,7 +47,12 @@ from .document_generation import (
     section_ir_transport_schema,
 )
 from .input_preflight import fit_model_context, validate_model_context
-from .knowledge_grounding import audit_knowledge_grounding, knowledge_context, merge_knowledge_audits
+from .knowledge_grounding import (
+    audit_knowledge_grounding,
+    knowledge_context,
+    merge_knowledge_audits,
+    reconcile_document_ir_sources,
+)
 from .knowledge_retrieval import (
     public_knowledge_map,
     retrieve_chapter_knowledge,
@@ -1741,6 +1746,11 @@ def generate_response(
                 item.metadata["prompt_evidence_ids"] = prompt_evidence_ids
                 item.metadata["prompt_evidence_omitted"] = max(
                     0, len(supplied_ids) - len(prompt_evidence_ids)
+                )
+                reconcile_document_ir_sources(
+                    item,
+                    list(evidence_by_section.get(section_id, [])),
+                    allowed_ids=prompt_evidence_ids,
                 )
                 for generated_section in item.sections:
                     generated_section.metadata["prompt_evidence_ids"] = list(prompt_evidence_ids)

@@ -332,6 +332,45 @@ def test_pdf_conversion_lineage_requires_full_page_pixel_parity():
     assert rejected["status"] == "needs_repair"
 
 
+def test_pdf_conversion_lineage_accepts_structurally_valid_ir_with_knowledge_warning():
+    document = parse_document_ir(
+        "[[SECTION:verified]]\n有來源待複核但已完整寫入的內容",
+        expected_sections=["verified"],
+    )
+    document.warnings.append({
+        "code": "knowledge_grounding_needs_review",
+        "severity": "warning",
+    })
+    source_audit = {
+        "package_validation": {"status": "valid"},
+        "document_ir_validation": validate_document_ir(
+            document, expected_sections=["verified"]
+        ),
+        "delivery_completeness": {"status": "pass"},
+        "round_trip": {"status": "pass"},
+        "cell_round_trip": {"status": "not_applicable"},
+    }
+    preview = {"status": "rendered", "images": [_solid_png("white")]}
+    lineage = audit_pdf_conversion_lineage(
+        source_docx=b"verified-docx",
+        pdf_data=b"%PDF-1.7\nverified",
+        source_audit=source_audit,
+        docx_preview=preview,
+        pdf_preview=preview,
+        conversion={
+            "engine": "microsoft_word",
+            "attempts": [{"engine": "microsoft_word", "returncode": 0}],
+        },
+    )
+
+    resolved = audit_pdf_delivery_completeness(document, "", lineage)
+
+    assert source_audit["document_ir_validation"]["status"] == "warning"
+    assert lineage["status"] == "pass"
+    assert resolved["status"] == "pass_by_rendered_lineage"
+    assert resolved["extractor_diagnostic"]["missing_units"] == 1
+
+
 @pytest.mark.parametrize(
     ("pdf_matches", "expected_suffix", "expected_status"),
     [(True, ".pdf", "pass_by_rendered_lineage"), (False, "_候選.docx", "needs_repair")],
@@ -389,10 +428,13 @@ def test_template_pdf_lineage_downgrades_only_verified_extractor_gaps(
         assert artifact["mime"] == "application/pdf"
         assert audit["qa_levels"]["status"] in {"warning", "repairable"}
         assert not audit["qa_levels"]["blocking"]
+        assert audit["qa_categories"]["writing"]["pdf_missing_units"] == 0
+        assert audit["qa_categories"]["writing"]["pdf_extractor_diagnostic_missing_units"] > 0
         assert any(item["code"] == "pdf_text_extraction_order_diagnostic" for item in audit["warnings"])
     else:
         assert artifact["mime"].endswith("wordprocessingml.document")
         assert audit["qa_levels"]["status"] == "blocked"
+        assert audit["qa_categories"]["writing"]["pdf_extractor_diagnostic_missing_units"] > 0
         assert any(item["code"] == "pdf_content_needs_repair" for item in audit["warnings"])
 
 

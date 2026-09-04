@@ -414,6 +414,54 @@ def test_empty_optional_table_is_removed_and_invalid_citation_becomes_grounding_
     }
 
 
+def test_formal_document_removes_only_leading_assistant_delivery_chatter():
+    sections = [{"section_id": "overview", "title": "概述"}]
+    payload = {
+        "schema_version": 2,
+        "sections": [{
+            "section_id": "overview",
+            "blocks": [{
+                "type": "paragraph",
+                "text": (
+                    "根據您提供的知識庫資料，我已為本章撰寫完整的 PDF 內容草稿。"
+                    "由於您要求生成兩份 PDF，我將提供兩個版本："
+                    "系統應整合藥品供應資料並提供風險預警。"
+                ),
+            }],
+        }],
+    }
+
+    document = parse_structured_document_ir(
+        json.dumps(payload, ensure_ascii=False), expected_sections=sections
+    )
+
+    assert document.sections[0].blocks[0].text == "系統應整合藥品供應資料並提供風險預警。"
+    assert any(
+        item["kind"] == "assistant_meta_removed"
+        for item in document.metadata["protocol_repairs"]
+    )
+
+
+def test_formal_document_keeps_source_based_substantive_statement():
+    sections = [{"section_id": "overview", "title": "概述"}]
+    payload = {
+        "schema_version": 2,
+        "sections": [{
+            "section_id": "overview",
+            "blocks": [{
+                "type": "paragraph",
+                "text": "根據您提供的資料，系統應每日監測藥品庫存。",
+            }],
+        }],
+    }
+
+    document = parse_structured_document_ir(
+        json.dumps(payload, ensure_ascii=False), expected_sections=sections
+    )
+
+    assert document.sections[0].blocks[0].text == "根據您提供的資料，系統應每日監測藥品庫存。"
+
+
 def test_schema_error_reports_exact_missing_field_without_dumping_payload():
     sections = [{"section_id": "requirements", "title": "需求"}]
     tables = [{
