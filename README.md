@@ -37,6 +37,8 @@
 - 多範本與多檔案各自是獨立子任務；單一範本章節或單一產物 QA 失敗時，其他已驗證交付物仍會保留，失敗對象會列入可修復警告與斷點續跑
 - 進度顯示實際完成章節數、模型批次數、必要修復次數及以近期中位數估算的剩餘時間
 - 文件 QA 同時分為知識檢索、內容生成、文件寫入及渲染排版四階段，以及「阻斷／可修復／警告」三級；DocumentIR 結構有效性與知識引用警告分開判斷，未完成章節、必填空表、錯章、缺漏、永久定位失效及新增跑版才會阻斷正式 DOCX／PDF 下載，任務檢查點仍會保留供局部續跑
+- 多章模型回覆會逐章驗證；有效章節立即保留，只有不合約的章節進入定點修復。系統也會先重新解析舊的原始回覆，若新版契約修復器已可安全復原，就不再呼叫模型
+- 表格中的 `TBD`、`TODO`、`未定義`、`待填入` 等內容不視為完成資料；選填欄位會清空，必填但來源未提供時會明確標示資料缺口，不會捏造內容，也不會讓佔位字樣進入正式文件
 - 有無 Word 範本都使用同一套知識涵蓋閘門：缺章、無證據、無效知識 ID 或事實矛盾會阻斷正式 DOCX／PDF；只有可由知識候選推定支持但未直接標註的內容會列為可修復抽查
 - Word 完整性採 `DocumentIR → OOXML → section/block manifest` round-trip QA，不再只用模型文字與整份文件做模糊字串比對
 - 知識 QA 以每章 evidence pack 進行對齊；模型產生但未實際送入該章的 `K` 引用會移除。只有單一證據具有高文字重疊、明顯領先其他候選且完整支持數字、日期及系統代碼時，才會在內部補上可稽核來源；模糊或弱支持仍進入待審或局部修復
@@ -106,9 +108,12 @@ LOCAL_LLM_BASE_URL=https://模型伺服器位址/v1
 LOCAL_LLM_MODEL=gemma-4-31b
 LOCAL_LLM_MODELS=gemma-4-31b,gemma-4-26b-a4b,gpt-oss-20b
 LOCAL_LLM_API_KEY=請填入自己的金鑰
+BDBU_DOCUMENT_STRUCTURE_REPAIR_ATTEMPTS=2
 ```
 
 `LOCAL_EMBEDDING_MODEL`、`LOCAL_EMBEDDING_BASE_URL` 與 `LOCAL_EMBEDDING_API_KEY` 為選填。未設定時，一般聊天不受影響，知識庫仍可使用 FTS5 與離線向量搜尋；設定後可使用真正的語意 Embedding 檢索。請勿把 `.env` 或 API Key 傳給他人或提交到版本控制。
+
+`BDBU_DOCUMENT_STRUCTURE_REPAIR_ATTEMPTS` 是結構契約的局部修復次數，預設為 `2`。它只重試失敗章節，不會重新生成已通過的整份文件；設為 `0` 可停用額外修復。
 
 網頁全文證據檢索會自動套用，不受 `LOCAL_LLAMA_INDEX_MODE` 影響。未設定 Embedding Model 時會安全降級為 BM25；設定後則使用 BM25＋Embedding RRF。可選調整：
 

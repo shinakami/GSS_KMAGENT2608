@@ -12,7 +12,7 @@ from typing import Any, Iterable
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 
-from .document_ir import DocumentIR, validate_document_ir
+from .document_ir import DocumentIR, repair_document_ir_contract, validate_document_ir
 from .protocol_registry import DOCUMENT_IR
 
 
@@ -403,16 +403,32 @@ def _format_validation_error(exc: ValidationError) -> str:
             message = f"值不符合格式 {error.validator_value}"
         elif error.validator == "additionalProperties":
             message = "包含契約未定義的欄位"
+        elif error.validator == "contains":
+            message = "缺少契約要求的必填表格或區塊"
         else:
             message = error.message
         return f"{path}: {message}"
 
     leaf_errors = list(leaves(exc))
+    # ``oneOf`` emits a const mismatch for every unrelated section variant.
+    # When the correct section branch has a real content error (for example a
+    # missing required table), those unrelated branch messages obscure the
+    # actionable cause and previously blamed an otherwise correct section ID.
+    content_errors = [
+        error for error in leaf_errors
+        if not (
+            error.validator == "const"
+            and error.absolute_path
+            and str(error.absolute_path[-1]) == "section_id"
+        )
+    ]
+    if content_errors:
+        leaf_errors = content_errors
     useful = [
         error for error in leaf_errors
         if error.validator in {
             "required", "minItems", "maxItems", "minLength", "maxLength",
-            "pattern", "additionalProperties", "enum",
+            "pattern", "additionalProperties", "enum", "contains",
         }
     ] or leaf_errors
     details: list[str] = []
@@ -640,6 +656,23 @@ def _repair_structured_payload(
                     block[text_key] = cleaned
                     repairs.append({"kind": "invalid_citations_removed", "value": raw_section_id})
             if block.get("type") != "table":
+                allowed_keys = {"type", "block_id", "metadata", "source_ids", "text"}
+                if block.get("type") == "heading":
+                    allowed_keys.add("level")
+                if block.get("type") == "image":
+                    allowed_keys.update({"asset_name", "caption"})
+                removed_empty_keys = [
+                    key for key in list(block)
+                    if key not in allowed_keys and block.get(key) in (None, "", [], {})
+                ]
+                for key in removed_empty_keys:
+                    block.pop(key, None)
+                if removed_empty_keys:
+                    repairs.append({
+                        "kind": "empty_cross_type_fields_removed",
+                        "value": raw_section_id,
+                        "fields": ",".join(sorted(removed_empty_keys)),
+                    })
                 repaired_blocks.append(block)
                 continue
             if isinstance(block.get("headers"), list):
@@ -812,6 +845,7 @@ def parse_structured_document_ir(
                 "protocol_repairs": protocol_repairs,
             },
         })
+        document = repair_document_ir_contract(document, allowed_tables=allowed)
         returned_ids = {section.section_id for section in document.sections}
         returned_contracts = [
             section for section in expected if str(section.get("section_id") or "") in returned_ids
@@ -831,6 +865,67 @@ def parse_structured_document_ir(
         # Markdown/marker fallback is intentionally forbidden. A malformed
         # payload is retried for this section and never reaches a writer.
         raise
+
+
+def parse_structured_document_ir_sections(
+    content: str,
+    *,
+    expected_sections: Iterable[dict] = (),
+    allowed_tables: Iterable[dict] = (),
+    template_identity: str = "",
+) -> tuple[dict[str, DocumentIR], dict[str, str]]:
+    """Validate each returned section independently and preserve valid siblings.
+
+    Local models often return several sections in one JSON payload.  One bad
+    required table must not force a valid neighbouring section through another
+    expensive draft/structure round trip.  This parser performs only
+    deterministic contract repair, then runs the complete schema separately
+    for each application-owned section.
+    """
+    expected = [dict(item) for item in expected_sections if item.get("section_id")]
+    allowed = [dict(item) for item in allowed_tables if item.get("table_id")]
+    payload = _extract_json_object(content)
+    payload, _repairs = _repair_structured_payload(payload, expected, allowed)
+    raw_sections = payload.get("sections")
+    if not isinstance(raw_sections, list):
+        error = "DocumentIR JSON 缺少 sections 陣列"
+        return {}, {str(item["section_id"]): error for item in expected}
+
+    by_id: dict[str, list[dict]] = {}
+    for raw in raw_sections:
+        if isinstance(raw, dict):
+            by_id.setdefault(str(raw.get("section_id") or ""), []).append(raw)
+
+    documents: dict[str, DocumentIR] = {}
+    errors: dict[str, str] = {}
+    for contract in expected:
+        section_id = str(contract["section_id"])
+        matches = by_id.get(section_id, [])
+        if not matches:
+            errors[section_id] = "模型 JSON 未回傳這個 section_id"
+            continue
+        if len(matches) > 1:
+            errors[section_id] = "模型 JSON 重複回傳這個 section_id"
+            continue
+        owned_tables = [
+            table for table in allowed
+            if str(table.get("section_id") or "") == section_id
+        ]
+        isolated = {
+            "schema_version": payload.get("schema_version", DOCUMENT_OUTPUT_SCHEMA_VERSION),
+            "sections": matches,
+        }
+        try:
+            documents[section_id] = parse_structured_document_ir(
+                json.dumps(isolated, ensure_ascii=False),
+                expected_sections=[contract],
+                allowed_tables=owned_tables,
+                template_identity=template_identity,
+                allow_legacy_fallback=False,
+            )
+        except (ValueError, TypeError, json.JSONDecodeError, SchemaError) as exc:
+            errors[section_id] = str(exc)[:1_500]
+    return documents, errors
 
 
 def section_complexity(section: dict) -> int:

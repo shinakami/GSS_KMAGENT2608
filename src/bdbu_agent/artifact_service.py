@@ -15,6 +15,7 @@ from PIL import Image, ImageChops
 from pptx import Presentation
 
 from .artifact_builder import FORMAT_INFO, build_artifact
+from .document_findings import document_placeholder_locations, unresolved_document_placeholders
 from .chat_jobs import ChatJobCancelled, emit_progress
 from .document_loader import extract_text_from_bytes
 from .document_ir import (
@@ -51,19 +52,6 @@ _KNOWLEDGE_CITATION_RE = re.compile(
     r"\s*\[K[0-9A-F]{12}(?:\s*[,，;；]\s*K[0-9A-F]{12})*\]",
     re.IGNORECASE,
 )
-_UNRESOLVED_PLACEHOLDER_RE = re.compile(
-    r"(?:【\s*(?:待補|待填|請填寫)[^】]*】|"
-    r"\{\{[^{}]{1,120}\}\}|"
-    r"\[\[(?:PLACEHOLDER|TODO|TBD)(?::[^\]]*)?\]\]|"
-    r"\b(?:TODO|TBD)\b)",
-    re.IGNORECASE,
-)
-
-
-def unresolved_document_placeholders(content: str) -> list[str]:
-    return list(dict.fromkeys(match.group(0)[:160] for match in _UNRESOLVED_PLACEHOLDER_RE.finditer(str(content))))
-
-
 def _image_difference_ratio(left: Image.Image, right: Image.Image) -> float:
     if left.size != right.size:
         return 1.0
@@ -951,6 +939,7 @@ class ArtifactService:
                 "severity": "blocking",
                 "message": "DocumentIR 仍包含未填寫的占位內容",
                 "details": unresolved_placeholders[:24],
+                "locations": document_placeholder_locations(writer_text),
             })
         if ir_validation.get("status") == "failed":
             audit.setdefault("warnings", []).append({
@@ -961,6 +950,9 @@ class ArtifactService:
                     "missing_sections": ir_validation.get("missing_sections", []),
                     "incomplete_sections": ir_validation.get("incomplete_sections", []),
                     "missing_required_tables": ir_validation.get("missing_required_tables", []),
+                    "blank_required_fields": ir_validation.get("blank_required_fields", []),
+                    "placeholder_blocks": ir_validation.get("placeholder_blocks", []),
+                    "placeholder_cells": ir_validation.get("placeholder_cells", []),
                 },
                 "candidate_preserved": True,
             })
@@ -1490,6 +1482,7 @@ class ArtifactService:
                         "severity": "blocking",
                         "message": "正式文件仍包含未填寫的占位內容",
                         "details": unresolved_placeholders[:24],
+                        "locations": document_placeholder_locations(prepared_content),
                     })
                 try:
                     extracted_output = extract_text_from_bytes(name, data)

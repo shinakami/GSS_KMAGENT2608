@@ -76,6 +76,26 @@ def test_checkpoint_persists_raw_failed_and_successful_attempts(tmp_path):
     assert row == ("plain model output", "failed", "missing marker")
 
 
+def test_checkpoint_exposes_prior_raw_attempts_for_strict_local_recovery(tmp_path):
+    store = DocumentCheckpointStore(tmp_path / "checkpoints.sqlite3")
+    store.record_attempt(
+        "run", 0, 2, 1, ["security"], raw_output='{"sections":[]}',
+        status="failed", error="old parser rejected it", actual_model="structure-model",
+        context_audit={"kept_evidence_ids": ["K123456789ABC"]},
+    )
+
+    attempts = store.load_attempts("run", 0, 2)
+
+    assert attempts == [{
+        "attempt_no": 1,
+        "raw_output": '{"sections":[]}',
+        "status": "failed",
+        "error": "old parser rejected it",
+        "actual_model": "structure-model",
+        "context_audit": {"kept_evidence_ids": ["K123456789ABC"]},
+    }]
+
+
 def test_single_section_checkpoint_migrates_from_old_multi_section_row(tmp_path):
     store = DocumentCheckpointStore(tmp_path / "checkpoints.sqlite3")
     old = parse_document_ir(

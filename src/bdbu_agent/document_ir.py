@@ -13,6 +13,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable, Mapping
 
+from .document_findings import is_unresolved_document_value, unresolved_document_placeholders
 from .protocol_registry import DOCUMENT_IR
 
 
@@ -42,6 +43,8 @@ _STRUCTURAL_VALIDATION_FIELDS = (
     "duplicate_table_ids",
     "duplicate_block_ids",
     "invalid_source_ids",
+    "placeholder_blocks",
+    "placeholder_cells",
 )
 
 
@@ -460,6 +463,91 @@ def repair_document_ir_contract(
     contracts = [dict(item) for item in allowed_tables if item.get("table_id")]
     by_id = {str(item["table_id"]): item for item in contracts}
 
+    def required_field_ids(contract: dict[str, Any]) -> set[str]:
+        fields = [item for item in contract.get("fields", []) if item.get("field_id")]
+        explicit = {str(item["field_id"]) for item in fields if item.get("required") is True}
+        if explicit:
+            return explicit
+        if contract.get("required"):
+            return {
+                str(item["field_id"])
+                for item in fields
+                if item.get("required") is not False
+            }
+        return set()
+
+    def clear_optional_placeholders(
+        section: DocumentSection,
+        block: DocumentBlock,
+        contract: dict[str, Any],
+    ) -> None:
+        field_ids = [
+            str(item.get("field_id") or "")
+            for item in contract.get("fields", [])
+        ]
+        required = required_field_ids(contract)
+        cleared: list[dict[str, Any]] = []
+        disclosed: list[dict[str, Any]] = []
+        for row_index, row in enumerate(block.rows):
+            for column, value in enumerate(row):
+                field_id = field_ids[column] if column < len(field_ids) else ""
+                if not field_id or not is_unresolved_document_value(value):
+                    continue
+                if field_id in required:
+                    row[column] = "來源文件未提供此欄位資料"
+                    disclosed.append({
+                        "row": row_index,
+                        "column": column,
+                        "field_id": field_id,
+                    })
+                else:
+                    row[column] = ""
+                    cleared.append({
+                        "row": row_index,
+                        "column": column,
+                        "field_id": field_id,
+                    })
+        if cleared:
+            block.metadata["optional_placeholders_cleared"] = cleared
+            ir.warnings.append({
+                "code": "optional_table_placeholders_cleared",
+                "severity": "info",
+                "section_id": section.section_id,
+                "table_id": block.table_id,
+                "count": len(cleared),
+            })
+        if disclosed:
+            block.metadata["required_source_gaps_disclosed"] = disclosed
+            ir.warnings.append({
+                "code": "required_field_source_gap_disclosed",
+                "severity": "recoverable",
+                "section_id": section.section_id,
+                "table_id": block.table_id,
+                "count": len(disclosed),
+                "message": "必填欄位沒有可驗證資料，已以明確的來源缺口說明取代占位值",
+            })
+        if (
+            cleared
+            and contract.get("required")
+            and not required
+            and block.rows
+            and not any(any(normalize_document_text(cell) for cell in row) for row in block.rows)
+            and block.rows[0]
+        ):
+            # A blank-row template is only heuristically required.  When the
+            # model supplied placeholders for every optional field, preserve
+            # the table and disclose the evidence gap instead of inventing a
+            # vulnerability, date, identifier or other business fact.
+            block.rows[0][0] = "來源文件未提供此表格資料"
+            block.metadata["source_gap_disclosed"] = True
+            ir.warnings.append({
+                "code": "required_table_source_gap_disclosed",
+                "severity": "recoverable",
+                "section_id": section.section_id,
+                "table_id": block.table_id,
+                "message": "必要表格沒有可驗證資料，已明確標示來源缺口",
+            })
+
     def signature(values: Iterable[str]) -> tuple[str, ...]:
         return tuple(normalize_id(value) for value in values if normalize_id(value))
 
@@ -477,7 +565,11 @@ def repair_document_ir_contract(
     for section in ir.sections:
         repaired: list[DocumentBlock] = []
         for block in section.blocks:
-            if block.type != "table" or block.table_id in by_id:
+            if block.type != "table":
+                repaired.append(block)
+                continue
+            if block.table_id in by_id:
+                clear_optional_placeholders(section, block, by_id[block.table_id])
                 repaired.append(block)
                 continue
             matches = by_headers.get(signature(block.headers), [])
@@ -486,6 +578,7 @@ def repair_document_ir_contract(
                 old_id = block.table_id
                 block.table_id = str(matches[0]["table_id"])
                 block.metadata["contracted"] = True
+                clear_optional_placeholders(section, block, matches[0])
                 ir.warnings.append({
                     "code": "table_contract_rebound",
                     "severity": "recoverable",
@@ -703,13 +796,24 @@ def validate_document_ir(
 
     def block_has_content(block: DocumentBlock) -> bool:
         if block.type == "table":
-            return any(any(normalize_document_text(cell) for cell in row) for row in block.rows)
+            return any(
+                any(
+                    normalize_document_text(cell)
+                    and not is_unresolved_document_value(cell)
+                    for cell in row
+                )
+                for row in block.rows
+            )
         if block.type == "image":
             return bool(block.asset_name.strip())
         if block.type == "heading":
             return False
         text = normalize_document_text(block.text)
-        return bool(text) and not _INCOMPLETE_CONTENT_RE.search(text)
+        return bool(text) and not (
+            _INCOMPLETE_CONTENT_RE.search(text)
+            or unresolved_document_placeholders(text)
+            or is_unresolved_document_value(text)
+        )
 
     present: set[str] = set()
     for section in ir.sections:
@@ -725,19 +829,34 @@ def validate_document_ir(
         {"section_id": section.section_id, "table_id": block.table_id}
         for section in ir.sections for block in section.blocks
         if block.type == "table"
-        and not any(any(normalize_document_text(cell) for cell in row) for row in block.rows)
+        and not any(
+            any(
+                normalize_document_text(cell)
+                and not is_unresolved_document_value(cell)
+                for cell in row
+            )
+            for row in block.rows
+        )
     ]
     incomplete_sections = [
         {
             "section_id": section.section_id,
             "blocks": [
                 block.block_id for block in section.blocks
-                if block.type != "table" and _INCOMPLETE_CONTENT_RE.search(normalize_document_text(block.text))
+                if block.type != "table" and (
+                    _INCOMPLETE_CONTENT_RE.search(normalize_document_text(block.text))
+                    or unresolved_document_placeholders(normalize_document_text(block.text))
+                    or is_unresolved_document_value(block.text)
+                )
             ],
         }
         for section in ir.sections
         if any(
-            block.type != "table" and _INCOMPLETE_CONTENT_RE.search(normalize_document_text(block.text))
+            block.type != "table" and (
+                _INCOMPLETE_CONTENT_RE.search(normalize_document_text(block.text))
+                or unresolved_document_placeholders(normalize_document_text(block.text))
+                or is_unresolved_document_value(block.text)
+            )
             for block in section.blocks
         )
     ]
@@ -745,7 +864,12 @@ def validate_document_ir(
     for section in ir.sections:
         for block in section.blocks:
             if block.type != "table" or not any(
-                any(normalize_document_text(cell) for cell in row) for row in block.rows
+                any(
+                    normalize_document_text(cell)
+                    and not is_unresolved_document_value(cell)
+                    for cell in row
+                )
+                for row in block.rows
             ):
                 continue
             matched, _match_status = _resolve_locator(
@@ -766,6 +890,8 @@ def validate_document_ir(
     missing_required_fields: list[dict[str, Any]] = []
     blank_required_fields: list[dict[str, Any]] = []
     invalid_source_ids: list[dict[str, str]] = []
+    placeholder_blocks: list[dict[str, str]] = []
+    placeholder_cells: list[dict[str, Any]] = []
 
     for section in ir.sections:
         section_key = str(section.section_id).strip()
@@ -788,6 +914,12 @@ def validate_document_ir(
                         if not re.fullmatch(r"K[0-9A-F]{12}", candidate):
                             invalid_source_ids.append({"block_id": block.block_id, "source_id": candidate})
             if block.type != "table":
+                if unresolved_document_placeholders(block.text) or is_unresolved_document_value(block.text):
+                    placeholder_blocks.append({
+                        "section_id": section.section_id,
+                        "block_id": block.block_id,
+                        "value": str(block.text)[:160],
+                    })
                 continue
             table_key = str(block.table_id).strip()
             table_counts[table_key] = table_counts.get(table_key, 0) + 1
@@ -857,12 +989,29 @@ def validate_document_ir(
                         "actual": len(row),
                     })
                 for field_id, column in required_indexes.items():
-                    if column >= len(row) or not normalize_document_text(row[column]):
+                    if (
+                        column >= len(row)
+                        or not normalize_document_text(row[column])
+                        or is_unresolved_document_value(row[column])
+                        or unresolved_document_placeholders(str(row[column]))
+                    ):
                         blank_required_fields.append({
                             "section_id": section.section_id,
                             "table_id": block.table_id,
                             "row": row_index,
                             "field_id": field_id,
+                        })
+                for column, value in enumerate(row):
+                    if (
+                        is_unresolved_document_value(value)
+                        or unresolved_document_placeholders(str(value))
+                    ):
+                        placeholder_cells.append({
+                            "section_id": section.section_id,
+                            "table_id": block.table_id,
+                            "row": row_index,
+                            "column": column,
+                            "value": str(value)[:160],
                         })
 
     duplicate_sections = [key for key, count in section_counts.items() if key and count > 1]
@@ -880,6 +1029,8 @@ def validate_document_ir(
         or missing_required_fields
         or blank_required_fields
         or invalid_source_ids
+        or placeholder_blocks
+        or placeholder_cells
         or duplicate_sections
         or duplicate_tables
         or duplicate_blocks
@@ -904,6 +1055,8 @@ def validate_document_ir(
         "duplicate_table_ids": duplicate_tables,
         "duplicate_block_ids": duplicate_blocks,
         "invalid_source_ids": invalid_source_ids,
+        "placeholder_blocks": placeholder_blocks,
+        "placeholder_cells": placeholder_cells,
         "warnings": list(ir.warnings),
         "sections": len(ir.sections),
         "blocks": sum(len(section.blocks) for section in ir.sections),

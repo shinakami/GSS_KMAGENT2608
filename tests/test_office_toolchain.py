@@ -394,6 +394,42 @@ def test_overflow_body_does_not_clone_large_centered_display_formatting():
     assert audit_docx_layout(output)["status"] == "pass"
 
 
+def test_existing_display_slot_receiving_long_body_keeps_text_with_readable_format():
+    document = Document()
+    document.add_heading("Overview", level=1)
+    slot = document.add_paragraph("目錄")
+    slot.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    slot.runs[0].font.size = Pt(18)
+    source = BytesIO()
+    document.save(source)
+    text = "壹、概述 貳、工作計畫項目 參、軟硬體運轉平台環境及架構 " * 8
+    output, audit = apply_generated_content_to_docx(
+        source.getvalue(), "[[SECTION:overview]]\n" + text,
+    )
+    result = Document(BytesIO(output))
+    assert result.paragraphs[1].text == text.strip()
+    assert result.paragraphs[1].alignment == WD_ALIGN_PARAGRAPH.LEFT
+    assert result.paragraphs[1].runs[0].font.size.pt == 12
+    assert audit["normalized_body_slots"] == 1
+    assert audit_docx_layout(output)["status"] == "pass"
+    assert result.paragraphs[0].text == "Overview"
+
+
+def test_existing_short_display_slot_retains_template_format():
+    document = Document()
+    document.add_heading("Overview", level=1)
+    slot = document.add_paragraph("封面")
+    slot.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    slot.runs[0].font.size = Pt(18)
+    source = BytesIO()
+    document.save(source)
+    output, audit = apply_generated_content_to_docx(source.getvalue(), "[[SECTION:overview]]\n新封面")
+    result = Document(BytesIO(output))
+    assert result.paragraphs[1].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert result.paragraphs[1].runs[0].font.size.pt == 18
+    assert audit["normalized_body_slots"] == 0
+
+
 def test_blank_generated_table_is_not_counted_as_successful_write():
     document = Document()
     document.add_heading("需求", level=1)

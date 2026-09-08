@@ -150,6 +150,106 @@ def test_document_ir_treats_all_blank_rows_as_empty_table():
     assert audit["empty_tables"] == [{"section_id": "req", "table_id": "req_table"}]
 
 
+def test_optional_table_placeholder_is_cleared_without_discarding_valid_row():
+    contract = {
+        "table_id": "functions",
+        "section_id": "summary",
+        "required": True,
+        "fields": [
+            {"field_id": "function_id", "required": False},
+            {"field_id": "program_code", "required": False},
+        ],
+    }
+    ir = DocumentIR(sections=[DocumentSection(
+        "summary",
+        blocks=[DocumentBlock(
+            "table",
+            table_id="functions",
+            headers=["function_id", "program_code"],
+            rows=[["DSS-01", "TBD"]],
+        )],
+    )])
+
+    repaired = repair_document_ir_contract(ir, allowed_tables=[contract])
+    audit = validate_document_ir(
+        repaired,
+        expected_sections=[{"section_id": "summary"}],
+        allowed_tables=[contract],
+    )
+
+    assert repaired.sections[0].blocks[0].rows == [["DSS-01", ""]]
+    assert audit["status"] != "failed"
+    assert not audit["placeholder_cells"]
+
+
+def test_heuristically_required_table_discloses_source_gap_instead_of_fake_values():
+    contract = {
+        "table_id": "weaknesses",
+        "section_id": "security",
+        "required": True,
+        "fields": [
+            {"field_id": "finding_id", "required": False},
+            {"field_id": "result", "required": False},
+        ],
+    }
+    ir = DocumentIR(sections=[DocumentSection(
+        "security",
+        blocks=[DocumentBlock(
+            "table",
+            table_id="weaknesses",
+            headers=["finding_id", "result"],
+            rows=[["(待填入)", "TBD"]],
+        )],
+    )])
+
+    repaired = repair_document_ir_contract(ir, allowed_tables=[contract])
+    audit = validate_document_ir(
+        repaired,
+        expected_sections=[{"section_id": "security"}],
+        allowed_tables=[contract],
+    )
+
+    assert repaired.sections[0].blocks[0].rows == [["來源文件未提供此表格資料", ""]]
+    assert repaired.sections[0].blocks[0].metadata["source_gap_disclosed"] is True
+    assert audit["status"] == "warning"
+
+
+def test_required_table_placeholder_is_a_structural_failure():
+    contract = {
+        "table_id": "risks",
+        "section_id": "security",
+        "required": True,
+        "fields": [{"field_id": "risk_id", "required": True}],
+    }
+    ir = DocumentIR(sections=[DocumentSection(
+        "security",
+        blocks=[DocumentBlock(
+            "table",
+            table_id="risks",
+            headers=["risk_id"],
+            rows=[["(待填入)"]],
+        )],
+    )])
+
+    before = validate_document_ir(
+        ir,
+        expected_sections=[{"section_id": "security"}],
+        allowed_tables=[contract],
+    )
+    repair_document_ir_contract(ir, allowed_tables=[contract])
+    after = validate_document_ir(
+        ir,
+        expected_sections=[{"section_id": "security"}],
+        allowed_tables=[contract],
+    )
+
+    assert before["status"] == "failed"
+    assert before["blank_required_fields"][0]["field_id"] == "risk_id"
+    assert before["placeholder_cells"][0]["value"] == "(待填入)"
+    assert ir.sections[0].blocks[0].rows == [["來源文件未提供此欄位資料"]]
+    assert after["status"] == "warning"
+
+
 def test_document_ir_contract_rejects_wrong_table_location_width_and_required_field():
     sections = [
         {"section_id": "requirements"},

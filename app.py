@@ -10,6 +10,7 @@ from openai import OpenAI
 
 from src.bdbu_agent.custom_agent_workspace import render_custom_agent_workspace
 from src.bdbu_agent.artifact_builder import FORMAT_INFO, wants_artifact
+from src.bdbu_agent.artifact_delivery import artifact_download_policy
 from src.bdbu_agent.document_loader import SUPPORTED_TYPES, save_uploaded_file
 from src.bdbu_agent.ocr_service import (
     clear_pdf_ocr_status_cache,
@@ -69,6 +70,7 @@ from src.bdbu_agent.source_registry import (
 from src.bdbu_agent.request_preparation import prepare_request_in_background
 from src.bdbu_agent.model_router import AUTO_MODEL, select_model_for_task
 from src.bdbu_agent.response_integrity import audit_response_depth
+from src.bdbu_agent.session_identity import ensure_approval_session_nonce
 from src.bdbu_agent.ui_rendering import render_timing_monitor, render_web_sources
 
 
@@ -97,7 +99,7 @@ KNOWLEDGE_INDEX = shared_knowledge_index(
 
 st.set_page_config(page_title="BDBU AI 助理", page_icon="💬", layout="wide")
 st.markdown("<style>.block-container{max-width:1100px;padding-top:1.5rem}[data-testid=stChatMessage]{border:1px solid rgba(128,128,128,.18);border-radius:14px;padding:.4rem}</style>", unsafe_allow_html=True)
-st.session_state.setdefault("approval_session_nonce", uuid.uuid4().hex)
+ensure_approval_session_nonce(st.session_state)
 
 
 @st.fragment(run_every=1.0)
@@ -178,12 +180,8 @@ def render_artifact_download(artifact: dict, key: str) -> None:
     completeness = audit.get("pdf_delivery_completeness") or audit.get("delivery_completeness")
     qa_categories = audit.get("qa_categories") or artifact.get("qa_categories")
     qa_levels = audit.get("qa_levels") or artifact.get("qa_levels")
-    formal_binary = Path(artifact.get("name", "")).suffix.lower() in {".docx", ".pdf"}
-    blocked = formal_binary and bool(
-        (qa_levels or {}).get("status") == "blocked"
-        or (qa_levels or {}).get("candidate_downloadable") is False
-        or (audit.get("quality_gate") or {}).get("status") == "failed"
-    )
+    download_policy = artifact_download_policy(artifact)
+    blocked = download_policy["blocked"]
     if completeness and completeness.get("status") != "pass":
         st.error(
             f"內容 QA 未通過：{completeness.get('missing_units', 0)} 個內容單位未完成或位置錯誤；"
@@ -205,8 +203,14 @@ def render_artifact_download(artifact: dict, key: str) -> None:
         else:
             st.success("文件 QA：通過")
     if blocked:
-        st.error("正式 DOCX/PDF 已阻斷下載；系統不會交付缺章、空表、錯位或跑版的候選檔。")
-    else:
+        st.error("此檔案尚未通過正式交付檢查。")
+        for reason in download_policy["reasons"]:
+            st.write("• " + reason)
+        if download_policy["draft_allowed"]:
+            st.warning("可下載候選草稿供檢閱與修訂；內容仍有待確認項目，不代表正式交付通過。")
+        else:
+            st.caption("此檔案不符合候選草稿下載條件；請查看文件產製警告。")
+    if not blocked or download_policy["draft_allowed"]:
         data = artifact.get("data")
         if not isinstance(data, bytes):
             data = get_cached_artifact_bytes(
@@ -229,7 +233,8 @@ def render_artifact_download(artifact: dict, key: str) -> None:
                     st.error(f"無法讀取產物：{exc}")
         if isinstance(data, bytes):
             st.download_button(
-                f"⬇️ 下載 {artifact['name']}", data=data, file_name=artifact["name"],
+                f"⬇️ {'下載候選草稿' if blocked else '下載'} {download_policy['download_name']}",
+                data=data, file_name=download_policy["download_name"],
                 mime=artifact.get("mime", "application/octet-stream"), key=f"download_{key}",
                 on_click=lambda cache_key=key: clear_cached_artifact_bytes(
                     st.session_state, cache_key
@@ -524,7 +529,7 @@ if not active_job_id and stored_messages:
         )
         candidate = None if answered else get_chat_job(
             candidate_id,
-            approval_owner=str(st.session_state["approval_session_nonce"]),
+            approval_owner=ensure_approval_session_nonce(st.session_state),
         )
         if candidate and candidate.get("status") in {
             "queued", "running", "awaiting_approval", "cancelling", "committing",
@@ -534,7 +539,7 @@ if not active_job_id and stored_messages:
             active_job_id = candidate_id
 active_job = get_chat_job(
     active_job_id,
-    approval_owner=str(st.session_state["approval_session_nonce"]),
+    approval_owner=ensure_approval_session_nonce(st.session_state),
 )
 if (
     active_job
@@ -1031,7 +1036,7 @@ for message_index, message in enumerate(messages):
 @st.fragment(run_every=1.0)
 def render_active_response() -> None:
     job_id = st.session_state.get(job_state_key)
-    approval_session_nonce = str(st.session_state["approval_session_nonce"])
+    approval_session_nonce = ensure_approval_session_nonce(st.session_state)
     snapshot = get_chat_job(job_id, approval_owner=approval_session_nonce)
     if not snapshot:
         return
@@ -1179,7 +1184,7 @@ submitted_prompt = st.chat_input(
     placeholder,
     disabled=bool(get_chat_job(
         st.session_state.get(job_state_key),
-        approval_owner=str(st.session_state["approval_session_nonce"]),
+        approval_owner=ensure_approval_session_nonce(st.session_state),
     )),
 )
 prompt = pending_edit_prompt if pending_edit_prompt is not None else submitted_prompt
@@ -1384,7 +1389,7 @@ if prompt:
         report,
         cancelled,
         register_cancel_handler,
-        approval_owner_nonce=str(st.session_state["approval_session_nonce"]),
+        approval_owner_nonce=ensure_approval_session_nonce(st.session_state),
     ):
         def job_knowledge_search_many(*args, **kwargs):
             kwargs.setdefault("retrieval_mode", job_retrieval_mode)

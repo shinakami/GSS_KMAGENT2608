@@ -38,6 +38,7 @@ from .conversation_store import (
     save_state,
     truncate_conversation_at_job,
 )
+from .session_identity import ensure_approval_session_nonce
 from .document_loader import SUPPORTED_TYPES
 from .input_normalizer import normalize_input_items
 from .llm_client import behavior_instruction
@@ -130,8 +131,7 @@ def render_custom_agent_workspace(
     full_access: bool,
     request_timeout: float,
 ) -> None:
-    st.session_state.setdefault("approval_session_nonce", uuid.uuid4().hex)
-    approval_owner = str(st.session_state["approval_session_nonce"])
+    approval_owner = ensure_approval_session_nonce(st.session_state)
     store = AgentTaskStore(database)
     default_profile, default_task = store.ensure_default(active_model)
     profiles = store.list_profiles()

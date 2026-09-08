@@ -16,6 +16,7 @@ from openai import OpenAI
 
 from .artifact_builder import FORMAT_INFO, infer_format, infer_formats, parse_file_blocks, without_file_markers
 from .artifact_service import ArtifactRequest, ArtifactService
+from .document_findings import document_placeholder_locations
 from .document_workflow import prepare_docx_templates
 from .llm_client import (
     MODEL_PRIORITY_DOCUMENT,
@@ -43,7 +44,7 @@ from .document_generation import (
     ProgressEstimator,
     adaptive_section_batches,
     format_eta,
-    parse_structured_document_ir,
+    parse_structured_document_ir_sections,
     section_ir_transport_schema,
 )
 from .input_preflight import fit_model_context, validate_model_context
@@ -410,6 +411,7 @@ def _document_generation_instruction(
     schema: dict,
     *,
     include_schema: bool = False,
+    repair_feedback: str = "",
 ) -> dict:
     contracts = [
         {
@@ -418,7 +420,14 @@ def _document_generation_instruction(
             "tables": [
                 {
                     "table_id": table.get("table_id"),
-                    "fields": [field.get("field_id") for field in table.get("fields", [])],
+                    "required": bool(table.get("required")),
+                    "fields": [
+                        {
+                            "field_id": field.get("field_id"),
+                            "required": bool(field.get("required")),
+                        }
+                        for field in table.get("fields", [])
+                    ],
                 }
                 for table in _section_tables(item)
             ],
@@ -436,6 +445,12 @@ def _document_generation_instruction(
         if include_schema
         else "\nThe complete JSON Schema is supplied once through response_format."
     )
+    repair_instruction = (
+        "\nPrevious validation failure for this isolated section: "
+        + str(repair_feedback)[:1_500]
+        + "\nCorrect only that failure and return the complete section again."
+        if repair_feedback else ""
+    )
     return {
         "role": "system",
         "content": (
@@ -447,8 +462,13 @@ def _document_generation_instruction(
             "table must be present exactly once. Use type=paragraph with text (never content), and "
             "type=table with headers (never fields). Table headers must use the field IDs in the exact "
             "contract order, every row must have the same width, and required fields cannot be blank. "
+            "Never output TODO, TBD, PLACEHOLDER, 待填入, 待補 or 待確認. If an optional "
+            "field is not supported by the supplied evidence, use an empty string. If a required field or "
+            "required table has no supporting value, state 來源文件未提供此欄位資料 instead of "
+            "inventing a fact. "
             f"Strategy: {strategy}\nContracts: {json.dumps(contracts, ensure_ascii=False)}\n"
             + schema_instruction
+            + repair_instruction
         ),
     }
 
@@ -1425,22 +1445,22 @@ def generate_response(
         estimator = ProgressEstimator(total_sections)
         completed_sections = 0
         generation_batches = 0
-        grounding_budget = max(2, min(8, round(total_sections * 0.06)))
+        # Keep evidence repair separate from structural retries.  A fixed
+        # budget of eight was exhausted before one quarter of a 134-section
+        # document, so scale conservatively with document size.
+        grounding_budget = max(2, min(24, round(total_sections * 0.12)))
         grounding_used = 0
+        try:
+            structural_repair_attempts = max(
+                0,
+                min(4, int(os.getenv("BDBU_DOCUMENT_STRUCTURE_REPAIR_ATTEMPTS", "2"))),
+            )
+        except (TypeError, ValueError):
+            structural_repair_attempts = 2
+        structural_repairs_used = 0
         file_blocks: list[str] = []
         template_failures: list[dict] = []
         section_failure_reasons: dict[str, str] = {}
-
-        def section_document(document: DocumentIR, section_id: str, template_identity: str) -> DocumentIR | None:
-            matched = [section for section in document.sections if section.section_id == section_id and section.blocks]
-            if not matched:
-                return None
-            return DocumentIR(
-                sections=matched,
-                template_id=template_identity,
-                warnings=list(document.warnings),
-                metadata=dict(document.metadata),
-            )
 
         def generate_batch(
             batch: list[dict],
@@ -1450,6 +1470,7 @@ def generate_response(
             attempt_no: int,
             template_no: int,
             section_indexes: dict[str, int],
+            repair_feedback: str = "",
         ) -> dict[str, DocumentIR]:
             nonlocal generation_batches
             tables = [table for section in batch for table in _section_tables(section)]
@@ -1468,7 +1489,12 @@ def generate_response(
                     batch_chunks[str(chunk.get("knowledge_id", ""))] = chunk
             schema = section_ir_transport_schema(batch, tables)
             content_messages = [
-                _document_generation_instruction(batch, document_strategy, schema),
+                _document_generation_instruction(
+                    batch,
+                    document_strategy,
+                    schema,
+                    repair_feedback=repair_feedback,
+                ),
                 *_compact_chapter_messages(
                     request_messages,
                     prompt,
@@ -1518,6 +1544,12 @@ def generate_response(
                         + json.dumps(draft_contracts, ensure_ascii=False)
                         + "\n"
                         "輸出清楚的純文字草稿；不得聲稱附件或範本未上傳，因為輸出範本已由應用程式載入。"
+                        + (
+                            "\n上一輪驗證錯誤："
+                            + str(repair_feedback)[:1_500]
+                            + "\n只修正該錯誤；不得輸出 TBD、TODO、待填入或待確認。"
+                            if repair_feedback else ""
+                        )
                     ),
                 }
                 try:
@@ -1537,7 +1569,12 @@ def generate_response(
                     )
                     protected_draft, citation_placeholders = _protect_knowledge_ids(draft)
                     messages = [
-                        _document_generation_instruction(batch, document_strategy, schema),
+                        _document_generation_instruction(
+                            batch,
+                            document_strategy,
+                            schema,
+                            repair_feedback=repair_feedback,
+                        ),
                         {
                             "role": "user",
                             "content": (
@@ -1547,6 +1584,12 @@ def generate_response(
                                 f"<loaded_output_template>\n{_template_section_context(batch)}"
                                 "\n</loaded_output_template>\n\n"
                                 f"<content_draft>\n{protected_draft}\n</content_draft>"
+                                + (
+                                    "\n\n<validation_feedback>"
+                                    + str(repair_feedback)[:1_500]
+                                    + "</validation_feedback>"
+                                    if repair_feedback else ""
+                                )
                             ),
                         },
                     ]
@@ -1687,12 +1730,11 @@ def generate_response(
                     )
                 return {}
             try:
-                parsed = parse_structured_document_ir(
+                parsed_by_id, parse_errors = parse_structured_document_ir_sections(
                     raw,
                     expected_sections=batch,
                     allowed_tables=tables,
                     template_identity=template_identity,
-                    allow_legacy_fallback=False,
                 )
             except Exception as exc:
                 concise_error = str(exc)[:1_500]
@@ -1708,12 +1750,15 @@ def generate_response(
             validated: dict[str, DocumentIR] = {}
             contract_by_id = {str(item["section_id"]): item for item in batch}
             for section_id in section_ids:
-                item = section_document(parsed, section_id, template_identity)
+                item = parsed_by_id.get(section_id)
                 if item is None:
-                    section_failure_reasons[section_id] = "模型 JSON 未回傳這個 section_id"
+                    error = parse_errors.get(
+                        section_id, "模型 JSON 未回傳這個 section_id"
+                    )
+                    section_failure_reasons[section_id] = error
                     store.record_attempt(
                         run_key, template_no, section_indexes[section_id], attempt_no, [section_id],
-                        raw_output=raw, status="needs_repair", error="expected section missing from JSON payload",
+                        raw_output=raw, status="needs_repair", error=error,
                         actual_model=str(context_audit.get("active_model") or model),
                         context_audit=context_audit,
                     )
@@ -1754,6 +1799,17 @@ def generate_response(
                 )
                 for generated_section in item.sections:
                     generated_section.metadata["prompt_evidence_ids"] = list(prompt_evidence_ids)
+                placeholders = document_placeholder_locations(document_ir_to_writer_text(
+                    item, [table["table_id"] for table in _section_tables(contract)]
+                ))
+                if placeholders:
+                    item.metadata["unresolved_placeholders"] = placeholders
+                    emit_progress(
+                        report, "章節待補資料", 38,
+                        f"{section_id} 有 {len(placeholders)} 處未填欄位；內容與檢查點照常保留，"
+                        "正式交付前須依來源補齊，不會因占位內容重寫或截斷章節。",
+                        kind="warning",
+                    )
                 store.record_attempt(
                     run_key, template_no, section_indexes[section_id], attempt_no, [section_id],
                     raw_output=raw, status="validated", error="",
@@ -1783,10 +1839,126 @@ def generate_response(
                     ),
                 )
                 if cached is None:
-                    pending.append(section)
+                    recovered = None
+                    for prior_attempt in store.load_attempts(
+                        run_key, template_no, section_index
+                    ):
+                        try:
+                            recovered_items, _recovery_errors = (
+                                parse_structured_document_ir_sections(
+                                    prior_attempt["raw_output"],
+                                    expected_sections=[section],
+                                    allowed_tables=_section_tables(section),
+                                    template_identity=template["template_id"],
+                                )
+                            )
+                        except (ValueError, TypeError, json.JSONDecodeError):
+                            continue
+                        recovered = recovered_items.get(section_id)
+                        if recovered is None:
+                            continue
+                        for generated_section in recovered.sections:
+                            generated_section.locator_type = str(
+                                section.get("source") or "section_id"
+                            )
+                            generated_section.locator_id = str(
+                                section.get("permanent_id")
+                                or section.get("section_id")
+                                or ""
+                            )
+                            generated_section.metadata["template_title"] = str(
+                                section.get("title") or ""
+                            )
+                        chunks = list(pack_by_id[section_id].get("chunks", []))
+                        supplied_ids = [
+                            str(chunk.get("knowledge_id") or "")
+                            for chunk in chunks if chunk.get("knowledge_id")
+                        ]
+                        kept_ids = set(
+                            prior_attempt.get("context_audit", {}).get("kept_evidence_ids")
+                            or supplied_ids
+                        )
+                        prompt_evidence_ids = [
+                            item for item in supplied_ids if item in kept_ids
+                        ]
+                        reconcile_document_ir_sources(
+                            recovered,
+                            chunks,
+                            allowed_ids=prompt_evidence_ids,
+                        )
+                        grounding = audit_knowledge_grounding(
+                            document_ir_to_grounding_text(
+                                recovered,
+                                [table["table_id"] for table in _section_tables(section)],
+                            ),
+                            chunks,
+                            [section_id],
+                        )
+                        recovered.metadata.update({
+                            "knowledge_grounding": grounding,
+                            "recovered_from_attempt": prior_attempt["attempt_no"],
+                        })
+                        if grounding.get("status") != "pass":
+                            recovered.warnings.append({
+                                "code": "knowledge_grounding_needs_review",
+                                "severity": "recoverable",
+                                "section_id": section_id,
+                                "uncited_claims": grounding.get("uncited_claims", 0),
+                                "invalid_citations": grounding.get("invalid_citations", 0),
+                                "model_retry": "recovered_local_attempt",
+                            })
+                        recovery_audit = store.save_ir(
+                            run_key,
+                            template_no,
+                            section_index,
+                            [section_id],
+                            recovered,
+                            legacy_content=document_ir_to_writer_text(
+                                recovered,
+                                [table["table_id"] for table in _section_tables(section)],
+                            ),
+                            expected_sections=[section],
+                            allowed_tables=_section_tables(section),
+                            template_identity=template["template_id"],
+                            generation_policy=(
+                                f"{document_strategy}|{DOCUMENT_SECTION.wire_id}"
+                            ),
+                        )
+                        if recovery_audit["status"] == "failed":
+                            recovered = None
+                            continue
+                        emit_progress(
+                            report,
+                            "檢查點本地修復",
+                            35,
+                            f"{section_id} 已從第 {prior_attempt['attempt_no']} 次原始回應"
+                            "重新驗證成功，無需再次呼叫模型",
+                        )
+                        break
+                    if recovered is None:
+                        pending.append(section)
+                    else:
+                        cached = recovered
+                        documents[section_id] = cached
+                        completed_sections += 1
+                        grounding = cached.metadata.get("knowledge_grounding")
+                        if isinstance(grounding, dict):
+                            document_section_audits.append(grounding)
                 else:
                     documents[section_id] = cached
                     completed_sections += 1
+                    grounding = cached.metadata.get("knowledge_grounding")
+                    if isinstance(grounding, dict):
+                        document_section_audits.append(grounding)
+                    placeholders = document_placeholder_locations(document_ir_to_writer_text(
+                        cached, [table["table_id"] for table in _section_tables(section)]
+                    ))
+                    if placeholders:
+                        emit_progress(
+                            report, "檢查點待補資料", 35,
+                            f"{section_id} 已恢復完整內容，但仍有 {len(placeholders)} 處未填欄位；"
+                            "正式交付前須依來源補齊。", kind="warning",
+                        )
 
             estimator.completed_units = completed_sections
             emit_progress(
@@ -1851,12 +2023,17 @@ def generate_response(
                 missing = [section for section in batch if section["section_id"] not in generated]
                 for section in missing:
                     section_id = section["section_id"]
-                    for retry_no in range(2, 4):
+                    total_attempts = 3 + structural_repair_attempts
+                    for retry_no in range(2, total_attempts + 1):
+                        targeted_repair = retry_no > 3
+                        if targeted_repair:
+                            structural_repairs_used += 1
                         emit_progress(
                             report,
-                            "局部章節重試",
+                            "結構定向修復" if targeted_repair else "局部章節重試",
                             38 + int(20 * completed_sections / max(1, total_sections)),
-                            f"只重試未完成章節 {section_id}（第 {retry_no}/3 次）",
+                            f"只修復未完成章節 {section_id}"
+                            f"（第 {retry_no}/{total_attempts} 次）",
                         )
                         try:
                             repaired = generate_batch(
@@ -1866,6 +2043,10 @@ def generate_response(
                                 attempt_no=retry_no,
                                 template_no=template_no,
                                 section_indexes=index_by_id,
+                                repair_feedback=(
+                                    section_failure_reasons.get(section_id, "")
+                                    if targeted_repair else ""
+                                ),
                             )
                         except ChatJobCancelled:
                             raise
@@ -1873,7 +2054,8 @@ def generate_response(
                             repaired = {}
                             emit_progress(
                                 report, "章節局部失敗", 38,
-                                f"{section_id} 第 {retry_no}/3 次失敗：{exc}", kind="warning",
+                                f"{section_id} 第 {retry_no}/{total_attempts} 次失敗：{exc}",
+                                kind="warning",
                             )
                         if section_id in repaired:
                             generated[section_id] = repaired[section_id]
@@ -1885,7 +2067,8 @@ def generate_response(
                     if document is None:
                         failed_sections.append(section_id)
                         failure_reason = section_failure_reasons.get(
-                            section_id, "三次局部生成皆未通過 DocumentIR 驗證"
+                            section_id,
+                            f"{3 + structural_repair_attempts} 次局部生成皆未通過 DocumentIR 驗證",
                         )
                         store.mark_needs_repair(
                             run_key,
@@ -1897,7 +2080,10 @@ def generate_response(
                                 "severity": "blocking",
                                 "reason": "section_generation_incomplete",
                                 "section_id": section_id,
-                                "message": "strict JSON DocumentIR failed after three local attempts",
+                                "message": (
+                                    "strict JSON DocumentIR failed after "
+                                    f"{3 + structural_repair_attempts} isolated attempts"
+                                ),
                                 "details": failure_reason,
                             },
                         )
@@ -1945,7 +2131,7 @@ def generate_response(
                                 [section],
                                 pack_by_id,
                                 template["template_id"],
-                                attempt_no=4,
+                                attempt_no=100 + grounding_used,
                                 template_no=template_no,
                                 section_indexes=index_by_id,
                             ).get(section_id)
@@ -2003,6 +2189,7 @@ def generate_response(
                         35 + int(25 * completed_sections / max(1, total_sections)),
                         f"已完成 {completed_sections}/{total_sections} 章；"
                         f"模型批次 {generation_batches} 次；預估剩餘 {format_eta(progress_state['eta_seconds'])}；"
+                        f"結構定向修復 {structural_repairs_used} 次；"
                         f"必要模型修復 {grounding_used}/{grounding_budget}",
                     )
 

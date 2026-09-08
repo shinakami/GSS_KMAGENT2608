@@ -516,6 +516,42 @@ class DocumentCheckpointStore:
                 ),
             )
 
+    def load_attempts(
+        self,
+        run_key: str,
+        template_no: int,
+        chapter_no: int,
+    ) -> list[dict]:
+        """Return prior raw responses for deterministic local recovery.
+
+        Callers must still parse every payload against the current immutable
+        section/table contract.  A historical model response is never trusted
+        merely because it was received or was valid under an older parser.
+        """
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT attempt_no,raw_output,status,error,actual_model,context_audit_json
+                   FROM document_chapter_attempts
+                   WHERE run_key=? AND template_no=? AND chapter_no=? AND raw_output<>''
+                   ORDER BY attempt_no DESC""",
+                (run_key, template_no, chapter_no),
+            ).fetchall()
+        attempts = []
+        for attempt_no, raw_output, status, error, actual_model, context_audit_json in rows:
+            try:
+                context_audit = json.loads(context_audit_json or "{}")
+            except json.JSONDecodeError:
+                context_audit = {}
+            attempts.append({
+                "attempt_no": int(attempt_no),
+                "raw_output": str(raw_output or ""),
+                "status": str(status or ""),
+                "error": str(error or ""),
+                "actual_model": str(actual_model or ""),
+                "context_audit": context_audit,
+            })
+        return attempts
+
     def progress(self, run_key: str) -> dict:
         with self._connect() as connection:
             rows = connection.execute(

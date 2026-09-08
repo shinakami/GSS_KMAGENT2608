@@ -1833,6 +1833,30 @@ def _body_prototype_is_safe(paragraph: ET._Element) -> bool:
     )
 
 
+def _normalize_written_body_format(paragraph: ET._Element) -> bool:
+    """Fix display formatting inherited by long body text, preserving all text.
+
+    Only call for generated body slots; headings and untouched template content
+    retain their formatting. Section breaks, bookmarks and run structure stay.
+    """
+    text = _xml_text(paragraph)
+    changed = False
+    if len(text) >= 40 and _direct_font_points(paragraph) > 16:
+        for tag in ("sz", "szCs"):
+            for size in paragraph.findall(f".//{{{WORD_NS}}}rPr/{{{WORD_NS}}}{tag}"):
+                try:
+                    if int(size.get(f"{{{WORD_NS}}}val", "0")) > 32:
+                        size.set(f"{{{WORD_NS}}}val", "24")
+                        changed = True
+                except ValueError:
+                    continue
+    alignment = paragraph.find(f"{{{WORD_NS}}}pPr/{{{WORD_NS}}}jc")
+    if len(text) >= 80 and alignment is not None and alignment.get(f"{{{WORD_NS}}}val") in {"center", "right"}:
+        alignment.set(f"{{{WORD_NS}}}val", "left")
+        changed = True
+    return changed
+
+
 def _sanitize_cloned_paragraph_properties(properties: ET._Element, kind: str) -> None:
     for section_properties in properties.findall(f"{{{WORD_NS}}}sectPr"):
         properties.remove(section_properties)
@@ -2797,10 +2821,13 @@ def apply_generated_content_to_docx(
             })
 
         changed_nodes = 0
+        normalized_body_slots = 0
         for slot in paragraph_slots:
             if id(slot) not in assignments:
                 continue
             changed_nodes += _set_word_text(slot["nodes"], assignments[id(slot)])
+            if slot["kind"] == "body":
+                normalized_body_slots += int(_normalize_written_body_format(slot["paragraph"]))
         changed_nodes += sum(inserted_by_kind.values())
         changed_nodes += int(table_audit.get("written_cells", 0))
 
@@ -2831,6 +2858,7 @@ def apply_generated_content_to_docx(
         "section_mapping": section_mapping,
         "matched_stable_slots": matched_stable_slots,
         "content_blocks": len(structured_blocks),
+        "normalized_body_slots": normalized_body_slots,
         "heading_blocks": len(generated_by_kind["heading"]),
         "body_blocks": len(generated_by_kind["body"]),
         "changed_nodes": changed_nodes,

@@ -5,6 +5,7 @@ from src.bdbu_agent.document_generation import (
     adaptive_section_batches,
     document_ir_json_schema,
     parse_structured_document_ir,
+    parse_structured_document_ir_sections,
     section_ir_transport_schema,
 )
 
@@ -24,6 +25,68 @@ def test_adaptive_batches_group_simple_sections_and_isolate_table_heavy_section(
     assert any([item["section_id"] for item in batch] == ["heavy"] for batch in batches)
     assert sum(len(batch) for batch in batches) == len(sections)
     assert len(batches) < len(sections)
+
+
+def test_batch_parser_preserves_valid_sibling_when_one_section_misses_required_table():
+    sections = [
+        {"section_id": "weakness", "title": "Weakness"},
+        {"section_id": "backup", "title": "Backup"},
+    ]
+    tables = [{
+        "table_id": "weakness_table",
+        "section_id": "weakness",
+        "required": True,
+        "fields": [{"field_id": "finding", "required": True}],
+    }]
+    payload = {
+        "schema_version": 2,
+        "sections": [
+            {
+                "section_id": "weakness",
+                "blocks": [{"type": "paragraph", "text": "Missing the required table."}],
+            },
+            {
+                "section_id": "backup",
+                "blocks": [{"type": "paragraph", "text": "Backup is performed daily."}],
+            },
+        ],
+    }
+
+    documents, errors = parse_structured_document_ir_sections(
+        json.dumps(payload),
+        expected_sections=sections,
+        allowed_tables=tables,
+    )
+
+    assert set(documents) == {"backup"}
+    assert set(errors) == {"weakness"}
+    assert "必填表格" in errors["weakness"]
+    assert "'backup' was expected" not in errors["weakness"]
+
+
+def test_parser_removes_only_empty_fields_from_the_wrong_block_type():
+    sections = [{"section_id": "overview", "title": "Overview"}]
+    payload = {
+        "schema_version": 2,
+        "sections": [{
+            "section_id": "overview",
+            "blocks": [{
+                "type": "paragraph",
+                "text": "Complete paragraph.",
+                "fields": [],
+                "rows": [],
+            }],
+        }],
+    }
+
+    document = parse_structured_document_ir(
+        json.dumps(payload), expected_sections=sections
+    )
+
+    assert document.sections[0].blocks[0].text == "Complete paragraph."
+    repair = document.metadata["protocol_repairs"][-1]
+    assert repair["kind"] == "empty_cross_type_fields_removed"
+    assert repair["fields"] == "fields,rows"
 
 
 def test_json_document_ir_is_validated_and_gets_deterministic_block_ids():
