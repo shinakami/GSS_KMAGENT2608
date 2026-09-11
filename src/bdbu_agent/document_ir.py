@@ -448,6 +448,97 @@ def ensure_document_ir_ids(ir: DocumentIR) -> DocumentIR:
     return ir
 
 
+def apply_document_layout_budget(
+    ir: DocumentIR,
+    *,
+    document_strategy: str = "完整內容優先",
+) -> dict[str, Any]:
+    """Reduce paragraph-spacing drift without deleting generated content.
+
+    Only consecutive text-like blocks are folded together. Tables, images and
+    headings remain at their original positions; all text and source IDs are
+    retained in the surviving block. This is a layout compilation step, not a
+    summarizer or QA content filter.
+    """
+    limits = {
+        "完整內容優先": 2,
+        "版面優先": 2,
+        "嚴格版面": 1,
+        "摘要優先": 1,
+    }
+    limit = limits.get(document_strategy, 2)
+    text_types = {"paragraph", "text", "list_item"}
+    before = sum(len(section.blocks) for section in ir.sections)
+    compacted_runs = 0
+    merged_blocks = 0
+
+    for section in ir.sections:
+        output: list[DocumentBlock] = []
+        run: list[DocumentBlock] = []
+
+        def flush() -> None:
+            nonlocal compacted_runs, merged_blocks
+            if not run:
+                return
+            if len(run) <= limit:
+                output.extend(run)
+                run.clear()
+                return
+            survivors = run[:limit]
+            target = survivors[-1]
+            overflow = run[limit:]
+            pieces = [target.text]
+            for block in overflow:
+                text = block.text
+                if block.type == "list_item" and text:
+                    text = "• " + text
+                if text:
+                    pieces.append(text)
+                target.source_ids = list(dict.fromkeys([
+                    *target.source_ids, *block.source_ids
+                ]))
+                target.metadata.setdefault("merged_block_ids", []).append(block.block_id)
+            target.text = "\n".join(piece for piece in pieces if piece)
+            target.type = "paragraph"
+            output.extend(survivors)
+            compacted_runs += 1
+            merged_blocks += len(overflow)
+            run.clear()
+
+        for block in section.blocks:
+            if block.type in text_types and block.text.strip():
+                run.append(block)
+                continue
+            flush()
+            output.append(block)
+        flush()
+        section.blocks = output
+
+    ensure_document_ir_ids(ir)
+    after = sum(len(section.blocks) for section in ir.sections)
+    audit = {
+        "status": "compacted" if merged_blocks else "unchanged",
+        "strategy": document_strategy,
+        "max_consecutive_text_blocks": limit,
+        "blocks_before": before,
+        "blocks_after": after,
+        "merged_blocks": merged_blocks,
+        "compacted_runs": compacted_runs,
+        "content_removed": False,
+    }
+    if merged_blocks:
+        ir.warnings.append({
+            "code": "layout_block_budget_applied",
+            "severity": "warning",
+            "message": (
+                f"為降低 Word 分頁漂移，已合併 {merged_blocks} 個連續文字區塊；"
+                "原文與來源識別均完整保留"
+            ),
+            "details": dict(audit),
+        })
+    return audit
+
+
 def repair_document_ir_contract(
     ir: DocumentIR,
     *,

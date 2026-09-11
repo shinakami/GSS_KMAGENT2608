@@ -20,6 +20,7 @@ from .chat_jobs import ChatJobCancelled, emit_progress
 from .document_loader import extract_text_from_bytes
 from .document_ir import (
     DocumentIR,
+    apply_document_layout_budget,
     canonical_document_text,
     document_ir_is_structurally_valid,
     document_ir_to_writer_text,
@@ -891,6 +892,13 @@ class ArtifactService:
             allowed_tables=base_schema.get("tables", []),
             template_identity=identity,
         )
+        # Artifact compilation owns a private IR copy. Layout budgeting may
+        # combine paragraphs for Word pagination but never mutates the durable
+        # chapter checkpoints used for resume/retry.
+        document = DocumentIR.from_dict(document.to_dict())
+        layout_budget = apply_document_layout_budget(
+            document, document_strategy=self.document_strategy
+        )
         ir_validation = validate_document_ir(
             document,
             expected_section_ids=[item["section_id"] for item in base_schema.get("sections", [])],
@@ -920,6 +928,7 @@ class ArtifactService:
             document_strategy=self.document_strategy,
         )
         audit["document_ir_validation"] = ir_validation
+        audit["layout_budget"] = layout_budget
         audit["template_preflight"] = template_preflight
         audit["table_contract_normalization"] = {
             "converted_count": sum(
@@ -981,7 +990,10 @@ class ArtifactService:
             if table_audit.get("blank_requested_tables"):
                 details.append("空白必填表格：" + "、".join(table_audit["blank_requested_tables"]))
             if table_audit.get("unchanged_requested_tables"):
-                details.append("表格寫入前後無差異：" + "、".join(table_audit["unchanged_requested_tables"]))
+                details.append(
+                    "表格寫入後未符合要求："
+                    + "、".join(table_audit["unchanged_requested_tables"])
+                )
             if table_audit.get("missing_required_fields"):
                 details.append(
                     "必填欄位空白：" + "、".join(

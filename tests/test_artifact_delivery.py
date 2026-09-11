@@ -2,7 +2,10 @@ from copy import deepcopy
 
 import pytest
 
-from src.bdbu_agent.artifact_delivery import artifact_download_policy
+from src.bdbu_agent.artifact_delivery import (
+    artifact_download_policy,
+    categorize_artifact_findings,
+)
 from src.bdbu_agent.document_findings import (
     document_placeholder_locations,
     is_unresolved_document_value,
@@ -55,6 +58,42 @@ def test_explicit_source_gap_disclosure_is_not_misclassified_as_placeholder():
     assert not is_unresolved_document_value("來源文件未提供此欄位資料")
 
 
+def test_artifact_findings_separate_knowledge_from_document_failures():
+    artifact = {
+        "name": "spec_候選.docx",
+        "template_audit": {
+            "warnings": [
+                {
+                    "code": "knowledge_coverage_needs_review",
+                    "severity": "recoverable",
+                    "message": "來源支持度不足",
+                },
+                {
+                    "code": "document_cell_round_trip_failed",
+                    "severity": "blocking",
+                    "message": "表格儲存格未寫入",
+                },
+            ],
+            "qa_levels": {
+                "blocking": [{
+                    "code": "document_cell_round_trip_failed",
+                    "severity": "blocking",
+                    "message": "表格儲存格未寫入",
+                }],
+            },
+        },
+    }
+
+    groups = categorize_artifact_findings(artifact)
+
+    assert [item["code"] for item in groups["knowledge"]] == [
+        "knowledge_coverage_needs_review"
+    ]
+    assert [item["code"] for item in groups["document"]] == [
+        "document_cell_round_trip_failed"
+    ]
+
+
 def test_ui_offers_explicit_draft_without_marking_formal_delivery_passed():
     # Execute just the rendering function: importing app starts model services.
     import ast
@@ -66,6 +105,7 @@ def test_ui_offers_explicit_draft_without_marking_formal_delivery_passed():
                     and n.name == "render_artifact_download")
     st = MagicMock()
     scope = {"st": st, "artifact_download_policy": artifact_download_policy,
+             "categorize_artifact_findings": categorize_artifact_findings,
              "clear_cached_artifact_bytes": lambda *_args: None}
     exec(compile(ast.Module(body=[function], type_ignores=[]), "app.py", "exec"), scope)
     artifact = {"name": "spec_候選.docx", "data": b"verified fixture", "candidate_only": True,

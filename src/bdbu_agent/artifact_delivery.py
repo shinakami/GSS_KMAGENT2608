@@ -3,6 +3,40 @@
 from pathlib import Path
 
 
+_KNOWLEDGE_FINDING_PREFIXES = (
+    "knowledge_", "retrieval_", "citation_", "evidence_", "source_coverage_",
+)
+
+
+def categorize_artifact_findings(artifact: dict) -> dict[str, list[dict]]:
+    """Keep evidence-quality findings separate from binary document defects."""
+    audit = artifact.get("template_audit") or artifact
+    groups: dict[str, list[dict]] = {"knowledge": [], "document": []}
+    seen: set[tuple[str, str, str]] = set()
+    candidates = list(audit.get("warnings") or [])
+    qa = audit.get("qa_levels") or artifact.get("qa_levels") or {}
+    for level in ("blocking", "recoverable", "warnings"):
+        candidates.extend(qa.get(level) or [])
+    for raw in candidates:
+        finding = raw if isinstance(raw, dict) else {
+            "code": "document_warning", "severity": "warning", "message": str(raw)
+        }
+        code = str(finding.get("code") or "document_warning")
+        severity = str(finding.get("severity") or "warning")
+        message = str(finding.get("message") or code)
+        identity = (code, severity, message)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        category = (
+            "knowledge"
+            if code.casefold().startswith(_KNOWLEDGE_FINDING_PREFIXES)
+            else "document"
+        )
+        groups[category].append(dict(finding))
+    return groups
+
+
 def artifact_download_policy(artifact: dict) -> dict:
     audit = artifact.get("template_audit") or artifact
     qa = audit.get("qa_levels") or artifact.get("qa_levels") or {}

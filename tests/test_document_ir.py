@@ -1,4 +1,5 @@
 from src.bdbu_agent.document_ir import (
+    apply_document_layout_budget,
     DocumentBlock,
     DocumentIR,
     DocumentSection,
@@ -11,6 +12,29 @@ from src.bdbu_agent.document_ir import (
     repair_document_ir_contract,
     validate_document_ir,
 )
+
+
+def test_layout_budget_compacts_paragraph_spacing_without_removing_content():
+    document = DocumentIR(sections=[DocumentSection(
+        "overview",
+        blocks=[
+            DocumentBlock("paragraph", text="第一段", source_ids=["K000000000001"]),
+            DocumentBlock("paragraph", text="第二段", source_ids=["K000000000002"]),
+            DocumentBlock("list_item", text="第三段", source_ids=["K000000000003"]),
+            DocumentBlock("table", table_id="facts", headers=["項目"], rows=[["資料"]]),
+            DocumentBlock("paragraph", text="第四段"),
+        ],
+    )])
+
+    audit = apply_document_layout_budget(document, document_strategy="完整內容優先")
+    text = document_ir_to_writer_text(document, ["facts"])
+
+    assert audit["merged_blocks"] == 1
+    assert audit["content_removed"] is False
+    assert all(value in text for value in ["第一段", "第二段", "第三段", "第四段", "資料"])
+    assert document.sections[0].blocks[1].source_ids == [
+        "K000000000002", "K000000000003"
+    ]
 import pytest
 
 

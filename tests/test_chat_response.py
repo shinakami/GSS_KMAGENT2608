@@ -1,5 +1,7 @@
 from io import BytesIO
 from types import SimpleNamespace
+import threading
+import time
 
 from docx import Document
 
@@ -8,6 +10,75 @@ import json
 import pytest
 import re
 import sqlite3
+
+
+def test_completion_open_deadline_includes_synchronous_stream_setup():
+    closed = threading.Event()
+
+    class LateStream:
+        def close(self):
+            closed.set()
+
+    def slow_open():
+        time.sleep(0.08)
+        return LateStream()
+
+    with pytest.raises(TimeoutError, match="first text deadline"):
+        chat_response._call_with_deadline(
+            slow_open,
+            timeout=0.02,
+            cancelled=lambda: False,
+            timeout_message="first text deadline",
+        )
+
+    assert closed.wait(0.5)
+
+
+def test_completion_open_deadline_returns_ready_stream():
+    stream = object()
+    assert chat_response._call_with_deadline(
+        lambda: stream,
+        timeout=0.2,
+        cancelled=lambda: False,
+        timeout_message="too slow",
+    ) is stream
+
+
+def test_document_batch_limits_expand_only_for_high_context(monkeypatch):
+    monkeypatch.delenv("BDBU_DOCUMENT_MAX_BATCH_SECTIONS", raising=False)
+    monkeypatch.delenv("BDBU_DOCUMENT_BATCH_COMPLEXITY", raising=False)
+
+    assert chat_response._document_batch_limits(12_000, "完整內容優先") == (4, 10)
+    assert chat_response._document_batch_limits(60_000, "完整內容優先") == (6, 18)
+    assert chat_response._document_batch_limits(60_000, "嚴格版面") == (2, 7)
+
+
+def test_document_batch_limits_allow_bounded_operator_override(monkeypatch):
+    monkeypatch.setenv("BDBU_DOCUMENT_MAX_BATCH_SECTIONS", "99")
+    monkeypatch.setenv("BDBU_DOCUMENT_BATCH_COMPLEXITY", "2")
+
+    assert chat_response._document_batch_limits(60_000, "完整內容優先") == (10, 4)
+
+
+def test_document_layout_budget_preserves_facts_and_tightens_table_sections():
+    prose = chat_response._document_section_layout_budget(
+        {"section_id": "overview", "tables": []}, "完整內容優先"
+    )
+    table = chat_response._document_section_layout_budget(
+        {
+            "section_id": "requirements",
+            "tables": [{"table_id": "t1", "writable": True, "fields": [{"field_id": "id"}]}],
+        },
+        "版面優先",
+    )
+
+    assert prose == {
+        "max_consecutive_text_blocks": 2,
+        "target_body_characters": 900,
+        "preserve_required_facts": True,
+    }
+    assert table["target_body_characters"] == 520
+    assert table["preserve_required_facts"] is True
 
 
 def test_knowledge_ids_are_immutable_across_structure_model_placeholders():
@@ -817,8 +888,9 @@ def test_long_document_chapters_are_validated_and_checkpointed_as_document_ir(mo
         knowledge_search_many_batch=fake_search_many_batch,
     )
 
-    # One single-section pilot proves the contract before the two bulk batches.
-    assert len(model_calls) == 3
+    # One single-section pilot proves the contract before one high-context
+    # bulk batch; the former four-section plan required an extra model call.
+    assert len(model_calls) == 2
     assert [len(items) for items in batch_search_calls] == [7, 7]
     assert len(requests) == 1
     assert requests[0].document_ir is not None
@@ -1346,9 +1418,9 @@ def test_grounding_model_repair_is_capped_for_large_documents(monkeypatch, tmp_p
         knowledge_search_many=fake_search_many,
     )
 
-    # Twelve sections become one pilot plus three adaptive batches and at most
-    # two local hard repairs.
-    assert len(model_calls) == 6
+    # High-context packing reduces the base batches while the two local hard
+    # repairs remain independently capped.
+    assert len(model_calls) == 5
     assert result["artifacts"][0]["data"] == b"bounded-repairs"
 
 

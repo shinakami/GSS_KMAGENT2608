@@ -398,11 +398,120 @@ def _document_timeout(name: str, default: float) -> float:
         return default
 
 
+def _document_batch_limits(max_input_tokens: int, document_strategy: str) -> tuple[int, int]:
+    """Choose larger safe batches for high-context models with env overrides."""
+    available = max(0, int(max_input_tokens or 0))
+    if document_strategy == "嚴格版面":
+        default_sections, default_complexity = 2, 7
+    elif available >= 32_000:
+        default_sections, default_complexity = 6, 18
+    elif available >= 16_000:
+        default_sections, default_complexity = 5, 14
+    else:
+        default_sections, default_complexity = 4, 10
+
+    def configured(name: str, default: int, lower: int, upper: int) -> int:
+        try:
+            return max(lower, min(upper, int(os.getenv(name, str(default)))))
+        except (TypeError, ValueError):
+            return default
+
+    return (
+        configured("BDBU_DOCUMENT_MAX_BATCH_SECTIONS", default_sections, 1, 10),
+        configured("BDBU_DOCUMENT_BATCH_COMPLEXITY", default_complexity, 4, 32),
+    )
+
+
+def _document_section_layout_budget(section: dict, document_strategy: str) -> dict:
+    """Return a soft page budget that never authorizes content removal."""
+    has_tables = bool(_section_tables(section))
+    if document_strategy in {"嚴格版面", "摘要優先"}:
+        blocks, characters = 1, 360 if has_tables else 520
+    elif document_strategy == "版面優先":
+        blocks, characters = 2, 520 if has_tables else 700
+    else:
+        blocks, characters = 2, 700 if has_tables else 900
+    return {
+        "max_consecutive_text_blocks": blocks,
+        "target_body_characters": characters,
+        "preserve_required_facts": True,
+    }
+
+
 def _env_enabled(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
         return default
     return raw.strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def _call_with_deadline(
+    factory: Callable[[], object],
+    *,
+    timeout: float,
+    cancelled: Callable[[], bool],
+    timeout_message: str,
+) -> object:
+    """Bound synchronous SDK setup before a streaming iterator is returned.
+
+    OpenAI-compatible clients may block in ``completions.create`` while they
+    wait for response headers. Starting the first-text timer only after that
+    call returned made a configured 180-second deadline take many additional
+    minutes. A late stream is closed by its worker so it cannot retain a
+    model-service lease after the caller has already timed out.
+    """
+    results: queue.Queue = queue.Queue(maxsize=1)
+    abandoned = threading.Event()
+
+    def run() -> None:
+        try:
+            value = factory()
+        except Exception as exc:
+            if not abandoned.is_set():
+                results.put(("error", exc))
+            return
+        if abandoned.is_set():
+            try:
+                getattr(value, "close", lambda: None)()
+            except Exception:
+                pass
+            return
+        results.put(("value", value))
+        # Cover the narrow race where the deadline expires after the check
+        # above but before the queue item becomes visible to the caller.
+        if abandoned.is_set():
+            try:
+                getattr(value, "close", lambda: None)()
+            except Exception:
+                pass
+
+    threading.Thread(target=run, name="bdbu-completion-open", daemon=True).start()
+    deadline = time.monotonic() + max(0.001, float(timeout))
+    while True:
+        if cancelled():
+            abandoned.set()
+            raise ChatJobCancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            abandoned.set()
+            try:
+                kind, payload = results.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                if kind == "value":
+                    try:
+                        getattr(payload, "close", lambda: None)()
+                    except Exception:
+                        pass
+            raise TimeoutError(timeout_message)
+        try:
+            kind, payload = results.get(timeout=min(0.25, remaining))
+        except queue.Empty:
+            continue
+        if kind == "error":
+            raise payload
+        return payload
 
 
 def _document_generation_instruction(
@@ -417,6 +526,7 @@ def _document_generation_instruction(
         {
             "section_id": item["section_id"],
             "title": item.get("title", ""),
+            "layout_budget": _document_section_layout_budget(item, document_strategy),
             "tables": [
                 {
                     "table_id": table.get("table_id"),
@@ -465,7 +575,9 @@ def _document_generation_instruction(
             "Never output TODO, TBD, PLACEHOLDER, 待填入, 待補 or 待確認. If an optional "
             "field is not supported by the supplied evidence, use an empty string. If a required field or "
             "required table has no supporting value, state 來源文件未提供此欄位資料 instead of "
-            "inventing a fact. "
+            "inventing a fact. Follow each layout_budget by combining related prose in the same text "
+            "block. The character target is a soft page budget, not permission to omit requirements: "
+            "retain every necessary fact, number, code and citation, and remove repetition instead. "
             f"Strategy: {strategy}\nContracts: {json.dumps(contracts, ensure_ascii=False)}\n"
             + schema_instruction
             + repair_instruction
@@ -933,6 +1045,7 @@ def generate_response(
         maximum_queue_wait = 0.0
         final_integrity = {"complete": True, "status": "complete", "issues": []}
         while True:
+            request_started = time.monotonic()
             completion_kwargs = {
                 "model": model_override or model,
                 "fallback_models": [] if model_override else fallback_models,
@@ -940,6 +1053,9 @@ def generate_response(
                 "temperature": response_temperature,
                 "stream": True,
                 "structured_output": structured_output,
+                # Bound the SDK connection/read layer in addition to the
+                # application-level first-text deadline below.
+                "timeout": min(request_timeout, reasoning_timeout),
             }
             if response_format is not None:
                 completion_kwargs["response_format"] = response_format
@@ -953,14 +1069,28 @@ def generate_response(
                     f"模型服務忙碌；目前排隊第 {position} 位，已等待 {int(waited)} 秒",
                 )
 
-            stream = create_completion(
-                client,
-                reasoning_override or reasoning_level,
+            request_cancelled = threading.Event()
+            register_cancel_handler(request_cancelled.set)
+
+            def call_cancelled() -> bool:
+                return request_cancelled.is_set() or cancelled()
+
+            stream = _call_with_deadline(
+                lambda: create_completion(
+                    client,
+                    reasoning_override or reasoning_level,
+                    cancelled=call_cancelled,
+                    priority=model_priority if call_priority is None else call_priority,
+                    queue_update=queue_progress,
+                    context_update=context_update,
+                    **completion_kwargs,
+                ),
+                timeout=first_token_timeout,
                 cancelled=cancelled,
-                priority=model_priority if call_priority is None else call_priority,
-                queue_update=queue_progress,
-                context_update=context_update,
-                **completion_kwargs,
+                timeout_message=(
+                    f"模型在 {first_token_timeout:.0f} 秒內未回傳第一個文字"
+                    "（仍在建立串流連線）"
+                ),
             )
             close_stream = getattr(stream, "close", lambda: None)
             register_cancel_handler(close_stream)
@@ -978,7 +1108,9 @@ def generate_response(
                     events.put(("finished", finished))
 
             threading.Thread(target=read_stream, name="bdbu-stream-reader", daemon=True).start()
-            started = time.monotonic()
+            # Include context budgeting, queue admission and HTTP response
+            # header wait in the configured first-text/reasoning deadline.
+            started = request_started
             last_event = started
             last_notice = started
             reasoning_activity = False
@@ -1210,13 +1342,16 @@ def generate_response(
         # Validate immutable structure before retrieving evidence for every
         # chapter. Evidence is compactable later; system/JSON contracts are not.
         model_budget = budget_for_model(model, structured=True, document=True)
+        maximum_batch_sections, target_batch_complexity = _document_batch_limits(
+            model_budget.max_input_tokens, document_strategy
+        )
         preflight_batches = [
             batch
             for sections in template_sections
             for batch in adaptive_section_batches(
                 sections,
-                max_sections=4 if document_strategy != "嚴格版面" else 2,
-                target_complexity=10 if document_strategy != "嚴格版面" else 7,
+                max_sections=maximum_batch_sections,
+                target_complexity=target_batch_complexity,
             )
         ]
         for batch_no, batch in enumerate(preflight_batches, 1):
@@ -1264,7 +1399,8 @@ def generate_response(
             report,
             "模型批次預檢",
             24,
-            f"已驗證 {len(preflight_batches)} 個章節批次的必要結構均可放入模型 context",
+            f"已驗證 {len(preflight_batches)} 個章節批次的必要結構均可放入模型 context；"
+            f"每批最多 {maximum_batch_sections} 章、複雜度預算 {target_batch_complexity}",
         )
 
         def degraded_pack(section: dict, exc: Exception | None = None) -> dict:
@@ -1522,6 +1658,9 @@ def generate_response(
                     {
                         "section_id": item["section_id"],
                         "title": item.get("title", ""),
+                        "layout_budget": _document_section_layout_budget(
+                            item, document_strategy
+                        ),
                         "tables": [
                             {
                                 "table_id": table.get("table_id"),
@@ -1969,11 +2108,10 @@ def generate_response(
                 f"待生成 {total_sections - completed_sections} 章",
             )
 
-            maximum_batch_sections = 4 if document_strategy != "嚴格版面" else 2
             batches = adaptive_section_batches(
                 pending,
                 max_sections=maximum_batch_sections,
-                target_complexity=10 if document_strategy != "嚴格版面" else 7,
+                target_complexity=target_batch_complexity,
             )
             pilot_enabled = _env_enabled("BDBU_DOCUMENT_PILOT_SECTION", True)
             if pilot_enabled and len(pending) > maximum_batch_sections:
@@ -1985,7 +2123,7 @@ def generate_response(
                 batches = [pilot, *adaptive_section_batches(
                     pending[1:],
                     max_sections=maximum_batch_sections,
-                    target_complexity=10 if document_strategy != "嚴格版面" else 7,
+                    target_complexity=target_batch_complexity,
                 )]
                 emit_progress(
                     report,

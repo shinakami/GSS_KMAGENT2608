@@ -2241,6 +2241,23 @@ def _usable_table_width(root: ET._Element, table: ET._Element) -> int:
     return _usable_page_width(root, table)
 
 
+def _enable_repeating_table_header(table: ET._Element) -> bool:
+    """Repeat a records-table header after automatic Word page breaks."""
+    rows = table.findall(f"{{{WORD_NS}}}tr")
+    if len(rows) < 2:
+        return False
+    first = rows[0]
+    properties = first.find(f"{{{WORD_NS}}}trPr")
+    if properties is None:
+        properties = ET.Element(f"{{{WORD_NS}}}trPr")
+        first.insert(0, properties)
+    marker = properties.find(f"{{{WORD_NS}}}tblHeader")
+    if marker is None:
+        marker = ET.SubElement(properties, f"{{{WORD_NS}}}tblHeader")
+    marker.set(f"{{{WORD_NS}}}val", "1")
+    return True
+
+
 def _normalize_table_geometry(
     table: ET._Element,
     usable_width: int,
@@ -2321,8 +2338,10 @@ def _apply_generated_tables(
         "written_rows": 0, "inserted_rows": 0, "written_cells": 0,
         "inserted_tables": 0,
         "unmatched_tables": [], "unmatched_fields": [], "strategy_omitted_rows": 0,
-        "blank_requested_tables": [], "unchanged_requested_tables": [],
+        "blank_requested_tables": [], "optional_blank_tables": [],
+        "unchanged_requested_tables": [], "verified_unchanged_tables": [],
         "changed_tables": [], "written_nonempty_cells": 0, "geometry": [],
+        "repeating_header_tables": [],
         "missing_required_fields": [], "min_rows_failures": [],
         "row_width_mismatches": [], "duplicate_headers": [],
     }
@@ -2346,7 +2365,11 @@ def _apply_generated_tables(
             for incoming in incoming_rows_all
             for value in incoming.values()
         ):
-            audit["blank_requested_tables"].append(target["table_id"])
+            destination = (
+                "blank_requested_tables" if target.get("required")
+                else "optional_blank_tables"
+            )
+            audit[destination].append(target["table_id"])
             continue
         table = elements_by_path.get(str(target.get("xml_path") or ""))
         if table is None:
@@ -2444,7 +2467,11 @@ def _apply_generated_tables(
                 _table_content_signature(instance) != before_signature for instance in form_instances
             )
             if not changed_instance:
-                audit["unchanged_requested_tables"].append(target["table_id"])
+                # Writing an application-owned value that is already present
+                # is an idempotent success, not evidence that the table was
+                # skipped.  Cell/round-trip QA below still verifies the exact
+                # requested values at their contracted coordinates.
+                audit["verified_unchanged_tables"].append(target["table_id"])
             else:
                 audit["changed_tables"].append(target["table_id"])
             for occurrence, instance in enumerate(form_instances):
@@ -2511,9 +2538,11 @@ def _apply_generated_tables(
         audit["matched_tables"] += 1
         after_signature = _table_content_signature(table)
         if after_signature == before_signature:
-            audit["unchanged_requested_tables"].append(target["table_id"])
+            audit["verified_unchanged_tables"].append(target["table_id"])
         else:
             audit["changed_tables"].append(target["table_id"])
+        if _enable_repeating_table_header(table):
+            audit["repeating_header_tables"].append(target["table_id"])
         audit["geometry"].append({
             "table_id": target["table_id"],
             **(
@@ -2527,7 +2556,7 @@ def _apply_generated_tables(
     audit["required_failures"] = sorted(set(
         audit["unmatched_tables"]
         + audit["blank_requested_tables"]
-        + audit["unchanged_requested_tables"]
+        + [item["table_id"] for item in audit["unmatched_fields"]]
         + [item["table_id"] for item in audit["missing_required_fields"]]
         + [item["table_id"] for item in audit["min_rows_failures"]]
         + [item["table_id"] for item in audit["row_width_mismatches"]]
@@ -2796,7 +2825,6 @@ def apply_generated_content_to_docx(
         omitted_targeted_blocks += len(table_audit.get("unmatched_tables", []))
         omitted_targeted_blocks += len(table_audit.get("unmatched_fields", []))
         omitted_targeted_blocks += len(table_audit.get("blank_requested_tables", []))
-        omitted_targeted_blocks += len(table_audit.get("unchanged_requested_tables", []))
         omitted_targeted_blocks += len(table_audit.get("missing_required_fields", []))
         omitted_targeted_blocks += len(table_audit.get("min_rows_failures", []))
         omitted_targeted_blocks += len(table_audit.get("row_width_mismatches", []))

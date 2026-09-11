@@ -451,6 +451,60 @@ def test_blank_generated_table_is_not_counted_as_successful_write():
     assert mapping["required_failures"] == [contract["table_id"]]
 
 
+def test_optional_unchanged_table_is_verified_without_blocking_delivery():
+    document = Document()
+    document.add_heading("文件資訊", level=1)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "版次"
+    table.cell(0, 1).text = "修訂說明"
+    table.cell(1, 0).text = "0.1"
+    table.cell(1, 1).text = "初版草稿"
+    source = BytesIO()
+    document.save(source)
+    contract = extract_docx_template_schema(source.getvalue())["tables"][0]
+    contract["required"] = False
+    for field in contract["fields"]:
+        field["required"] = False
+
+    _output, audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n"
+        "版次 | 修訂說明\n--- | ---\n0.1 | 初版草稿\n[[END_TABLE]]",
+    )
+
+    mapping = audit["table_mapping"]
+    assert mapping["matched_tables"] == 1
+    assert mapping["verified_unchanged_tables"] == [contract["table_id"]]
+    assert mapping["unchanged_requested_tables"] == []
+    assert mapping["required_failures"] == []
+    assert audit["omitted_targeted_blocks"] == 0
+
+
+def test_optional_blank_table_is_diagnostic_not_a_blocker():
+    document = Document()
+    document.add_heading("文件資訊", level=1)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "制定人"
+    table.cell(0, 1).text = "核准人"
+    table.cell(1, 0).text = "既有資料"
+    source = BytesIO()
+    document.save(source)
+    contract = extract_docx_template_schema(source.getvalue())["tables"][0]
+    assert contract["required"] is False
+
+    _output, audit = apply_generated_content_to_docx(
+        source.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n"
+        "制定人 | 核准人\n--- | ---\n | \n[[END_TABLE]]",
+    )
+
+    mapping = audit["table_mapping"]
+    assert mapping["optional_blank_tables"] == [contract["table_id"]]
+    assert mapping["blank_requested_tables"] == []
+    assert mapping["required_failures"] == []
+    assert audit["omitted_targeted_blocks"] == 0
+
+
 def test_writer_scales_changed_table_to_page_width_and_persists_anchors():
     document = Document()
     document.add_heading("需求清單", level=1)
@@ -474,6 +528,34 @@ def test_writer_scales_changed_table_to_page_width_and_persists_anchors():
     assert audit_docx_layout(output)["overwide_tables"] == []
     assert audit_docx_permanent_anchors(output, schema)["status"] == "pass"
     assert extract_docx_section_map(output)[0]["source"] == "bookmark"
+
+
+def test_records_table_repeats_header_when_it_flows_to_another_page():
+    document = Document()
+    document.add_heading("需求清單", level=1)
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "需求編號"
+    table.cell(0, 1).text = "需求說明"
+    stream = BytesIO()
+    document.save(stream)
+    contract = extract_docx_template_schema(stream.getvalue())["tables"][0]
+
+    output, audit = apply_generated_content_to_docx(
+        stream.getvalue(),
+        f"[[TABLE:{contract['table_id']}]]\n"
+        "需求編號 | 需求說明\n--- | ---\n"
+        + "\n".join(f"REQ-{index:02d} | 說明 {index}" for index in range(1, 41))
+        + "\n[[END_TABLE]]",
+    )
+
+    from lxml import etree
+    with ZipFile(BytesIO(output)) as archive:
+        root = etree.fromstring(archive.read("word/document.xml"))
+    markers = root.xpath(
+        "//*[local-name()='tbl'][1]/*[local-name()='tr'][1]/*[local-name()='trPr']/*[local-name()='tblHeader']"
+    )
+    assert markers
+    assert audit["table_mapping"]["repeating_header_tables"] == [contract["table_id"]]
 
 
 def test_table_width_uses_its_own_section_and_unchanged_table_grid_is_not_rewritten():

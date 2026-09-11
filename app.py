@@ -10,7 +10,10 @@ from openai import OpenAI
 
 from src.bdbu_agent.custom_agent_workspace import render_custom_agent_workspace
 from src.bdbu_agent.artifact_builder import FORMAT_INFO, wants_artifact
-from src.bdbu_agent.artifact_delivery import artifact_download_policy
+from src.bdbu_agent.artifact_delivery import (
+    artifact_download_policy,
+    categorize_artifact_findings,
+)
 from src.bdbu_agent.document_loader import SUPPORTED_TYPES, save_uploaded_file
 from src.bdbu_agent.ocr_service import (
     clear_pdf_ocr_status_cache,
@@ -176,7 +179,7 @@ def render_embedding_rebuild_control() -> None:
 def render_artifact_download(artifact: dict, key: str) -> None:
     """Avoid reading persisted artifact bytes until the user asks for them."""
     audit = artifact.get("template_audit") or artifact
-    warnings = audit.get("warnings") or []
+    finding_groups = categorize_artifact_findings(artifact)
     completeness = audit.get("pdf_delivery_completeness") or audit.get("delivery_completeness")
     qa_categories = audit.get("qa_categories") or artifact.get("qa_categories")
     qa_levels = audit.get("qa_levels") or artifact.get("qa_levels")
@@ -187,9 +190,14 @@ def render_artifact_download(artifact: dict, key: str) -> None:
             f"內容 QA 未通過：{completeness.get('missing_units', 0)} 個內容單位未完成或位置錯誤；"
             "已保留任務檢查點，請修復或續跑後再產製。"
         )
-    if warnings:
-        with st.expander(f"⚠️ 文件產製警告（{len(warnings)}）"):
-            st.json(warnings)
+    if finding_groups["knowledge"]:
+        with st.expander(f"📚 知識依據 QA（{len(finding_groups['knowledge'])}）"):
+            st.caption("檢索、引用與來源支持度；這不等同於 Word／PDF 寫入失敗。")
+            st.json(finding_groups["knowledge"])
+    if finding_groups["document"]:
+        with st.expander(f"⚠️ 文件輸出 QA（{len(finding_groups['document'])}）"):
+            st.caption("DocumentIR、範本定位、表格寫入、渲染與 PDF 轉換結果。")
+            st.json(finding_groups["document"])
     if qa_levels:
         counts = qa_levels.get("counts", {})
         label = (
