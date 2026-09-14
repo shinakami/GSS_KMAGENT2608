@@ -451,6 +451,7 @@ def _call_with_deadline(
     timeout: float,
     cancelled: Callable[[], bool],
     timeout_message: str,
+    excluded_elapsed: Callable[[], float] | None = None,
 ) -> object:
     """Bound synchronous SDK setup before a streaming iterator is returned.
 
@@ -458,7 +459,9 @@ def _call_with_deadline(
     wait for response headers. Starting the first-text timer only after that
     call returned made a configured 180-second deadline take many additional
     minutes. A late stream is closed by its worker so it cannot retain a
-    model-service lease after the caller has already timed out.
+    model-service lease after the caller has already timed out.  Time spent
+    waiting for the local admission queue does not consume the model's
+    first-text budget.
     """
     results: queue.Queue = queue.Queue(maxsize=1)
     abandoned = threading.Event()
@@ -491,7 +494,8 @@ def _call_with_deadline(
         if cancelled():
             abandoned.set()
             raise ChatJobCancelled()
-        remaining = deadline - time.monotonic()
+        excluded = max(0.0, float(excluded_elapsed())) if excluded_elapsed else 0.0
+        remaining = deadline + excluded - time.monotonic()
         if remaining <= 0:
             abandoned.set()
             try:
@@ -1042,7 +1046,7 @@ def generate_response(
         stall_timeout = max(60.0, min(180.0, request_timeout / 2))
         reasoning_observed = False
         first_text_seconds: float | None = None
-        maximum_queue_wait = 0.0
+        total_queue_wait = 0.0
         final_integrity = {"complete": True, "status": "complete", "issues": []}
         while True:
             request_started = time.monotonic()
@@ -1059,15 +1063,35 @@ def generate_response(
             }
             if response_format is not None:
                 completion_kwargs["response_format"] = response_format
+            queue_wait_finished = 0.0
+            queue_wait_started: float | None = None
+            queue_state_lock = threading.Lock()
+
             def queue_progress(position: int, waited: float) -> None:
-                nonlocal maximum_queue_wait
-                maximum_queue_wait = max(maximum_queue_wait, float(waited))
+                nonlocal total_queue_wait, queue_wait_finished, queue_wait_started
+                with queue_state_lock:
+                    if position == 0:
+                        queue_wait_finished += max(0.0, float(waited))
+                        total_queue_wait += max(0.0, float(waited))
+                        queue_wait_started = None
+                    elif queue_wait_started is None:
+                        queue_wait_started = time.monotonic() - max(0.0, float(waited))
+                if position == 0:
+                    return
                 emit_progress(
                     report,
                     "等待模型佇列",
                     30 if call_priority == MODEL_PRIORITY_DOCUMENT else 40,
-                    f"模型服務忙碌；目前排隊第 {position} 位，已等待 {int(waited)} 秒",
+                    f"等待本機模型執行槽；目前排隊第 {position} 位，已等待 {int(waited)} 秒",
                 )
+
+            def queue_elapsed() -> float:
+                with queue_state_lock:
+                    active = (
+                        max(0.0, time.monotonic() - queue_wait_started)
+                        if queue_wait_started is not None else 0.0
+                    )
+                    return queue_wait_finished + active
 
             request_cancelled = threading.Event()
             register_cancel_handler(request_cancelled.set)
@@ -1091,6 +1115,7 @@ def generate_response(
                     f"模型在 {first_token_timeout:.0f} 秒內未回傳第一個文字"
                     "（仍在建立串流連線）"
                 ),
+                excluded_elapsed=queue_elapsed,
             )
             close_stream = getattr(stream, "close", lambda: None)
             register_cancel_handler(close_stream)
@@ -1108,9 +1133,9 @@ def generate_response(
                     events.put(("finished", finished))
 
             threading.Thread(target=read_stream, name="bdbu-stream-reader", daemon=True).start()
-            # Include context budgeting, queue admission and HTTP response
-            # header wait in the configured first-text/reasoning deadline.
-            started = request_started
+            # Queue admission is tracked separately; only model setup and
+            # stream processing consume the first-text/reasoning deadline.
+            started = request_started + queue_elapsed()
             last_event = started
             last_notice = started
             reasoning_activity = False
@@ -1242,7 +1267,7 @@ def generate_response(
             "continuations": continuation_count,
             "continuation_causes": continuation_causes,
             "reasoning_activity_observed": reasoning_observed,
-            "queue_wait_seconds": round(maximum_queue_wait, 3),
+            "queue_wait_seconds": round(total_queue_wait, 3),
             "first_text_seconds": first_text_seconds,
             "total_seconds": round(time.perf_counter() - call_started, 3),
             "output_characters": len("".join(all_chunks)),

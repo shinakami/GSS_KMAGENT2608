@@ -44,6 +44,23 @@ def test_completion_open_deadline_returns_ready_stream():
     ) is stream
 
 
+def test_completion_open_deadline_excludes_local_queue_wait():
+    started = time.monotonic()
+    stream = object()
+
+    def queued_open():
+        time.sleep(0.08)
+        return stream
+
+    assert chat_response._call_with_deadline(
+        queued_open,
+        timeout=0.03,
+        cancelled=lambda: False,
+        timeout_message="model setup timed out",
+        excluded_elapsed=lambda: min(0.07, time.monotonic() - started),
+    ) is stream
+
+
 def test_document_batch_limits_expand_only_for_high_context(monkeypatch):
     monkeypatch.delenv("BDBU_DOCUMENT_MAX_BATCH_SECTIONS", raising=False)
     monkeypatch.delenv("BDBU_DOCUMENT_BATCH_COMPLEXITY", raising=False)

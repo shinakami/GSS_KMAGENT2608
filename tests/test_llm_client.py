@@ -467,6 +467,36 @@ def test_priority_aging_allows_old_document_request_to_progress(tmp_path, monkey
     assert acquired[0] == "document"
 
 
+def test_default_aging_promotes_document_after_four_minutes(tmp_path, monkeypatch):
+    database = tmp_path / "default-aging.sqlite3"
+    monkeypatch.setenv("BDBU_MODEL_QUEUE_DB", str(database))
+    blocker = _CrossProcessModelLease(service_key="endpoint")
+    blocker.acquire(priority=MODEL_PRIORITY_STANDARD, cancelled=None, queue_update=None)
+    gate = _ModelServiceQueue("endpoint")
+    acquired = []
+
+    def contend(label, priority):
+        lease = gate.acquire(priority, None, None)
+        acquired.append(label)
+        gate.release(lease)
+
+    document = threading.Thread(target=contend, args=("document", MODEL_PRIORITY_DOCUMENT))
+    document.start()
+    _wait_for_ticket_count(database, 1)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE model_queue_tickets SET created_at=? WHERE priority=?",
+            (time.time() - 241, MODEL_PRIORITY_DOCUMENT),
+        )
+    interactive = threading.Thread(target=contend, args=("interactive", MODEL_PRIORITY_INTERACTIVE))
+    interactive.start()
+    _wait_for_ticket_count(database, 2)
+    blocker.release()
+    document.join(timeout=3)
+    interactive.join(timeout=3)
+    assert acquired == ["document", "interactive"]
+
+
 def test_lease_heartbeat_detects_that_owner_was_fenced_out(tmp_path, monkeypatch):
     database = tmp_path / "lost-lease.sqlite3"
     monkeypatch.setenv("BDBU_MODEL_QUEUE_DB", str(database))

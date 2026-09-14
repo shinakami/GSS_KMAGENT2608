@@ -178,3 +178,32 @@ def test_cross_process_lease_serializes_independent_queue_instances(tmp_path):
     assert acquired.wait(timeout=2)
     second.release()
     thread.join(timeout=2)
+
+
+def test_queue_reports_exact_wait_on_acquisition_without_false_busy_notice(tmp_path, monkeypatch):
+    monkeypatch.setattr(_CrossProcessModelLease, "POLL_SECONDS", 0.01)
+    database = tmp_path / "queue-duration.sqlite3"
+    blocker = _CrossProcessModelLease(database, service_key="endpoint")
+    waiter = _CrossProcessModelLease(database, service_key="endpoint")
+    blocker.acquire(priority=MODEL_PRIORITY_DOCUMENT, cancelled=None, queue_update=None)
+    updates = []
+    finished = threading.Event()
+
+    def run_waiter():
+        waiter.acquire(
+            priority=MODEL_PRIORITY_DOCUMENT,
+            cancelled=None,
+            queue_update=lambda position, waited: updates.append((position, waited)),
+        )
+        finished.set()
+
+    thread = threading.Thread(target=run_waiter)
+    thread.start()
+    time.sleep(0.08)
+    blocker.release()
+    assert finished.wait(timeout=2)
+    waiter.release()
+    thread.join(timeout=2)
+    assert len(updates) == 1
+    assert updates[0][0] == 0
+    assert updates[0][1] >= 0.06

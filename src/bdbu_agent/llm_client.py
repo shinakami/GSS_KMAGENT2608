@@ -65,16 +65,19 @@ class _ModelServiceQueue:
 class _CrossProcessModelLease:
     """SQLite-backed endpoint lease shared by every Streamlit process.
 
-    The in-memory queue keeps threads in one process ordered; this lease closes
-    the old gap where ports 8501/8502/8503 could all call the same model server.
-    A heartbeat releases crashed owners after a short, bounded interval.
+    The durable ticket order covers threads and separate Streamlit processes,
+    including ports 8501/8502/8503 calling the same model server. A heartbeat
+    releases crashed owners after a short, bounded interval.
     """
 
     LEASE_SECONDS = 20.0
     STALE_TICKET_SECONDS = 30.0
     POLL_SECONDS = 0.25
     AGING_INTERVAL_SECONDS = 30.0
-    AGING_STEP = 5
+    # A waiting document used to need about eight minutes to catch up with a
+    # newly arrived interactive request. Four minutes keeps chat responsive
+    # while preventing sustained chat traffic from starving document work.
+    AGING_STEP = 10
 
     def __init__(
         self,
@@ -219,7 +222,9 @@ class _CrossProcessModelLease:
         sequence_ns = time.time_ns()
         created_at = time.time()
         started = time.monotonic()
-        next_notice = started
+        # A momentary occupied slot is normal during hand-off.  Do not show
+        # "service busy" for requests that enter the endpoint within a second.
+        next_notice = started + 1.0
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO model_queue_tickets
@@ -305,6 +310,13 @@ class _CrossProcessModelLease:
                         )
                     raise
             if acquired:
+                if queue_update:
+                    try:
+                        # Position zero is the final, exact queue duration.
+                        # Periodic notices alone undercount waits below 10 s.
+                        queue_update(0, time.monotonic() - started)
+                    except Exception:
+                        pass
                 self._stop = threading.Event()
                 # Publish the local deadline before the heartbeat can run.  A
                 # scheduler hand-off immediately after Thread.start() could
