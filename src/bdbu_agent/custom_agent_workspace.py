@@ -512,7 +512,12 @@ def render_custom_agent_workspace(
 
     selected_model = profile["model"] if profile.get("model") in available_models else active_model
     allowed_tools = set(profile["tools"])
-    history = as_model_messages(messages[-13:-1])
+    history = as_model_messages(
+        messages[:-1],
+        current_prompt=prompt,
+        max_total_chars=100_000,
+        max_message_chars=32_000,
+    )
     system_content = (
         f"你是使用者定義的 BDBU Agent。\n\n{profile['instructions']}\n\n"
         "持續完成任務並驗證成果；只能使用應用程式實際提供的工具。"

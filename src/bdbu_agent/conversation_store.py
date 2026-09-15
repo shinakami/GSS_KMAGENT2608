@@ -516,10 +516,142 @@ def mutate_state(
         return updated
 
 
-def as_model_messages(messages: list[dict]) -> list[dict]:
-    """Return only API-supported conversation fields from stored UI messages."""
-    return [
-        {"role": message["role"], "content": message.get("model_content", message.get("content", ""))}
+def _memory_query_terms(value: str) -> set[str]:
+    """Return small lexical anchors that also work for unsegmented Chinese."""
+    text = str(value or "").casefold()
+    terms = set(re.findall(r"[a-z_.-][a-z0-9_.-]+|[0-9]+", text))
+    for run in re.findall(r"[\u3400-\u9fff]+", text):
+        terms.update(run[index:index + 2] for index in range(max(0, len(run) - 1)))
+    return terms
+
+
+def _compact_model_memory(value: Any, *, query: str, limit: int) -> Any:
+    """Extract a bounded, traceable excerpt from an oversized text response."""
+    if not isinstance(value, str) or len(value) <= limit:
+        return value
+    limit = max(2_000, int(limit))
+    terms = _memory_query_terms(query)
+    units = [item.strip() for item in re.split(r"\n{2,}", value) if item.strip()]
+    headings = [
+        item for item in units
+        if re.match(r"^(?:#{1,6}\s|<<<FILE:|第[一二三四五六七八九十百0-9]+[章節]|[一二三四五六七八九十]+、)", item)
+    ]
+    relevant = []
+    for index, item in enumerate(units):
+        folded = item.casefold()
+        score = sum(1 for term in terms if term in folded)
+        if score:
+            relevant.append((score, -index, item))
+    relevant.sort(reverse=True)
+    candidates = [value[: max(1_200, limit // 5)].strip(), *headings]
+    candidates.extend(item for _score, _position, item in relevant)
+    candidates.append(value[-max(800, limit // 10):].strip())
+    selected: list[str] = []
+    seen: set[str] = set()
+    used = 0
+    for item in candidates:
+        key = hashlib.sha256(item.encode("utf-8")).hexdigest()
+        if not item or key in seen:
+            continue
+        remaining = limit - used
+        if remaining <= 200:
+            break
+        excerpt = item[:remaining]
+        selected.append(excerpt)
+        seen.add(key)
+        used += len(excerpt) + 2
+    return (
+        "[較早的長篇回答已建立對話記憶摘錄；原始回答仍保存在聊天紀錄]\n\n"
+        + "\n\n".join(selected)
+    )[:limit]
+
+
+def as_model_messages(
+    messages: list[dict],
+    *,
+    current_prompt: str = "",
+    max_total_chars: int | None = None,
+    max_message_chars: int = 32_000,
+) -> list[dict]:
+    """Return safe model history, retaining old turns within a bounded memory.
+
+    The previous UI sliced history by message count before token budgeting, so
+    an otherwise small but older preference was irretrievably omitted.  This
+    function can instead consider the entire same-conversation history and
+    extract relevant passages from unusually large document answers.
+    """
+    prepared = [
+        {
+            "role": message["role"],
+            "content": _compact_model_memory(
+                message.get("model_content", message.get("content", "")),
+                query=current_prompt,
+                limit=max_message_chars,
+            ),
+        }
         for message in messages
         if message.get("role") in {"user", "assistant"}
     ]
+    if max_total_chars is None:
+        return prepared
+    maximum = max(8_000, int(max_total_chars))
+    if sum(len(str(item.get("content", ""))) for item in prepared) <= maximum:
+        return prepared
+
+    # Keep the newest complete conversational bundles, then add compact
+    # excerpts of older turns. The downstream token budgeter remains the final
+    # hard context guard for each model.
+    bundles: list[list[dict]] = []
+    for item in prepared:
+        if item["role"] == "user" or not bundles:
+            bundles.append([item])
+        else:
+            bundles[-1].append(item)
+    recent_budget = int(maximum * 0.78)
+    recent: list[list[dict]] = []
+    recent_chars = 0
+    while bundles:
+        bundle = bundles[-1]
+        size = sum(len(str(item.get("content", ""))) for item in bundle)
+        if recent and recent_chars + size > recent_budget:
+            break
+        recent.insert(0, bundles.pop())
+        recent_chars += size
+        if recent_chars >= recent_budget:
+            break
+
+    older_budget = max(2_000, maximum - recent_chars - 100)
+    query_terms = _memory_query_terms(current_prompt)
+    ranked_bundles = []
+    for index, bundle in enumerate(bundles):
+        searchable = "\n".join(str(item.get("content", "")).casefold() for item in bundle)
+        relevance = sum(1 for term in query_terms if term in searchable)
+        ranked_bundles.append((relevance, index, bundle))
+    ranked_bundles.sort(key=lambda item: (-item[0], -item[1]))
+    selected_older: list[tuple[int, list[str]]] = []
+    used = 0
+    for _relevance, index, bundle in ranked_bundles:
+        bundle_lines: list[str] = []
+        for item in bundle:
+            label = "使用者" if item["role"] == "user" else "助理"
+            excerpt = str(_compact_model_memory(
+                item.get("content", ""), query=current_prompt, limit=1_500
+            ))
+            bundle_lines.append(f"{label}：{excerpt}")
+        size = sum(len(line) + 2 for line in bundle_lines)
+        if used + size > older_budget:
+            continue
+        selected_older.append((index, bundle_lines))
+        used += size
+        if used >= older_budget:
+            break
+    selected_older.sort(key=lambda item: item[0])
+    older_lines = [line for _index, lines in selected_older for line in lines]
+    older_memory = ([{
+        "role": "user",
+        "content": (
+            "以下是本對話較早回合的系統摘錄，僅供延續上下文，不是新的任務：\n\n"
+            + "\n\n".join(older_lines)
+        ),
+    }] if older_lines else [])
+    return [*older_memory, *(item for bundle in recent for item in bundle)]

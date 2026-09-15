@@ -595,10 +595,18 @@ messages = st.session_state[message_key]
 
 if is_chat:
     st.title("💬 BDBU 一般聊天")
-    st.caption(f"模型：{active_model}　｜　自由對話模式，不讀取知識庫")
+    remembered_turns = sum(1 for item in messages if item.get("role") == "user")
+    st.caption(
+        f"模型：{active_model}　｜　自由對話模式，不讀取知識庫　｜　"
+        f"本對話記憶：{remembered_turns} 回合"
+    )
 else:
     st.title("📚 BDBU 知識庫內容助理")
-    st.caption(f"模型：{active_model}　｜　依據知識庫與任務附件產生內容及檔案")
+    remembered_turns = sum(1 for item in messages if item.get("role") == "user")
+    st.caption(
+        f"模型：{active_model}　｜　依據知識庫與任務附件產生內容及檔案　｜　"
+        f"本對話記憶：{remembered_turns} 回合"
+    )
 
 kb_files = sorted(path for path in KB_DIR.iterdir() if path.is_file())
 task_files = []
@@ -1333,11 +1341,15 @@ if prompt:
     web_sources = []
     direct_research_plans = []
 
-    history_size = (
-        {"快速": 6, "平衡": 12, "完整": 20}[response_speed]
-        if is_chat else {"快速": 4, "平衡": 8, "完整": 12}[response_speed]
+    # Consider the entire current conversation. Very large historical document
+    # answers are converted to relevance-aware excerpts here; the per-model
+    # Context Budgeter remains the final hard token guard.
+    history_messages = as_model_messages(
+        messages[:-1],
+        current_prompt=prompt,
+        max_total_chars=(120_000 if is_chat else 70_000),
+        max_message_chars=(36_000 if is_chat else 24_000),
     )
-    history_messages = as_model_messages(messages[-history_size:-1])
 
     should_build_file = wants_artifact(prompt) or task_route["task_type"] in {
         "template_document", "knowledge_document"

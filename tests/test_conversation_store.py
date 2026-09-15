@@ -83,6 +83,67 @@ def test_model_messages_exclude_ui_only_metadata():
     ]
 
 
+def test_model_messages_keep_old_same_conversation_turns_without_count_slice():
+    messages = []
+    for index in range(20):
+        messages.extend([
+            {"role": "user", "content": f"偏好設定 {index}"},
+            {"role": "assistant", "content": f"已記住 {index}"},
+        ])
+
+    history = as_model_messages(
+        messages,
+        current_prompt="我先前的偏好設定是什麼？",
+        max_total_chars=20_000,
+    )
+
+    assert history[0]["content"] == "偏好設定 0"
+    assert history[-1]["content"] == "已記住 19"
+
+
+def test_model_messages_compact_long_document_answer_around_followup_topic():
+    long_answer = (
+        "文件摘要\n\n" + ("一般內容。" * 8_000)
+        + "\n\n## 系統安全設計\n\n身分驗證採用多因素驗證與最小權限。"
+        + ("附錄內容。" * 8_000)
+    )
+    history = as_model_messages(
+        [
+            {"role": "user", "content": "請產出規格書"},
+            {"role": "assistant", "content": long_answer},
+        ],
+        current_prompt="請說明系統安全設計的身分驗證",
+        max_total_chars=30_000,
+        max_message_chars=8_000,
+    )
+
+    assert len(history[1]["content"]) <= 8_000
+    assert "系統安全設計" in history[1]["content"]
+    assert "身分驗證" in history[1]["content"]
+    assert "原始回答仍保存在聊天紀錄" in history[1]["content"]
+
+
+def test_model_messages_bound_total_history_and_retain_older_memory():
+    messages = []
+    for index in range(12):
+        messages.extend([
+            {"role": "user", "content": f"需求 {index} " + "甲" * 1_000},
+            {"role": "assistant", "content": f"結果 {index} " + "乙" * 1_000},
+        ])
+
+    history = as_model_messages(
+        messages,
+        current_prompt="需求 0",
+        max_total_chars=10_000,
+        max_message_chars=4_000,
+    )
+
+    assert sum(len(str(item["content"])) for item in history) <= 10_000
+    assert "較早回合" in history[0]["content"]
+    assert "需求 0" in history[0]["content"]
+    assert "結果 11" in history[-1]["content"]
+
+
 def test_workbench_state_round_trip_preserves_outputs(tmp_path):
     state = {"task": "建立報告", "steps": [{"status": "complete", "artifacts": [{"data": b"report"}]}]}
 
