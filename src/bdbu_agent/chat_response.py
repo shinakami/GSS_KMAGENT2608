@@ -892,6 +892,15 @@ def generate_response(
         model_context_audits.append(snapshot)
 
     docx_templates = list(docx_templates)
+    # Skills annotate the existing deterministic pipeline, never bypass it.
+    if should_build_file and knowledge_enabled:
+        from .skill_registry import select_skill
+        document_skill = select_skill(prompt, route=str((task_route or {}).get("task_type") or "knowledge_document"), templates=bool(docx_templates))
+        request_messages = [
+            {"role": "system", "content": document_skill.prompt()
+             + "\n本次由應用程式文件管線執行產製，不要求模型自行呼叫工具。遵守既有結構化輸出契約。"},
+            *request_messages,
+        ]
     long_document_irs: dict[str, object] = {}
     long_document_template_indexes: dict[str, int] = {}
     document_knowledge_packs: list[dict] = []

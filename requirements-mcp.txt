@@ -1,0 +1,2 @@
+# Optional MCP adapter; isolate the SDK API from breaking v2 changes.
+mcp>=1.28,<2

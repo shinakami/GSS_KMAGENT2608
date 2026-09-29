@@ -1,4 +1,5 @@
 .env
+config/mcp.local.json
 .venv/
 __pycache__/
 *.pyc

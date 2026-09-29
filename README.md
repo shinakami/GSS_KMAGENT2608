@@ -4,7 +4,9 @@
 
 ## 功能
 
-- BDBU Agent 工作台：建立 2～8 步任務計畫，逐步執行並保存狀態與成果
+- BDBU 自訂 Agent：依需求載入內建 Skill，保存執行計畫、工具結果與安全檢查點；複雜任務可建立 1～12 步的依賴計畫。舊 `agent_workbench.py` 的手動計畫頁不是目前主入口。
+- Skill／Planner／Tool／MCP 的操作方式、權限與限制：[Agent 執行架構](docs/AGENT_RUNTIME.md)。MCP 預設停用，僅支援明確設定且逐次核准的 stdio 伺服器。
+- Skill 已改為 `skills/manifest.json`＋各技能 `SKILL.md`／繁中說明／evals 的檔案式結構，詳見 [Skill 規劃與維護](skills/README.zh-TW.md)。目前為待評估草稿，不代表已完成模型 A/B 或人工驗收。
 - Agent 工作區：上傳、瀏覽、編輯與下載檔案，所有操作限制在 `agent_workspace`
 - Python 執行區：以 `agent_workspace` 為工作目錄，由使用者檢查並手動執行，提供 60 秒逾時保護（非作業系統沙箱）
 - 可選擇「工作區限制」或「完整存取」；完整存取需再次確認，對話中的外部讀寫、Python、PowerShell 與 Computer Use 還會逐次顯示實際命令／程式碼並要求允許；子程序只取得允許清單環境變數，不會繼承模型 API 金鑰
@@ -272,3 +274,16 @@ python -m venv .venv
 ```
 
 模型基準預設對每個案例重複 3 次，分別建立聊天與文件工作負載 profile，測量中位與 P95 延遲、繁體中文指令遵循、JSON Schema 輸出成功率與品質；不會把 API Key 寫入結果。可以 `BDBU_MODEL_BENCHMARK_REPETITIONS`、`BDBU_MODEL_BENCHMARK_TIMEOUT` 與 `BDBU_MODEL_BENCHMARK_MAX_OUTPUT_TOKENS` 調整合成基準；這些上限不會套用到使用者回答。
+
+### Skill 指令套件 A/B 測試
+
+先執行離線驗證，再用小樣本測試同一模型「不載入 Skill」與「載入 Skill＋共用契約」的差異：
+
+```powershell
+.\.venv\Scripts\python.exe -m src.bdbu_agent.skill_validation
+.\.venv\Scripts\python.exe -m src.bdbu_agent.skill_benchmark --skills evidence-research --case-numbers 04 --timeout 60 --wall-seconds 400 --output .bdbu_data/skill_benchmarks/my-pilot
+```
+
+預設列出三個模型；可用 `--models gpt-oss-20b` 指定。每次須使用新的輸出資料夾，避免覆寫證據。實驗會逐筆保存凍結輸入、雜湊、公開回答、服務端 Token 統計（若有）、首字與請求時間，不保存金鑰。沿用模型服務佇列且不自動換模型或重試；等待上限與輸出預算僅套用於測試，不修改應用設定。
+
+此為合成情境測試，不執行工具，不代表已產出 PDF／Word 或驗證真實權限拒絕。摘要只統計傳輸與耗時，不自動評定內容正確性；只有兩組皆完整的配對納入耗時比較。逾時與截斷仍保留。完整評估方法見 `skills/references/evaluation-protocol.zh-TW.md`，本次抽測見 `docs/SKILL_AB_REPORT_20260929.md`。

@@ -1,0 +1,136 @@
+{
+  "schema_version": 1,
+  "pack_version": "2.0.0",
+  "runtime_contract": "references/runtime-contract.md",
+  "maintainer": "BDBU 專案維護者（待指定責任人）",
+  "reviewers": [],
+  "evaluation_status": "not_run",
+  "skills": [
+    {
+      "name": "task-planning",
+      "path": "task-planning/SKILL.md",
+      "title": "任務規劃",
+      "version": "2.0.0",
+      "description": "Plan scoped multi-step tasks with dependencies and acceptance criteria. Use for task decomposition, not simple factual answers or direct translation.",
+      "category": "common-method",
+      "tools": [
+        "update_plan"
+      ],
+      "status": "draft_for_evaluation",
+      "procedure": [
+        "確認目標及必要輸入",
+        "規劃依賴與驗收條件",
+        "局部修復並回報未完成事項"
+      ],
+      "acceptance": [
+        "不擴張任務與權限",
+        "完成回報附實際依據"
+      ],
+      "eval_case_count": 12,
+      "holdout_case_count": 2,
+      "review_status": "pending"
+    },
+    {
+      "name": "evidence-research",
+      "path": "evidence-research/SKILL.md",
+      "title": "可溯源研究",
+      "version": "2.0.0",
+      "description": "Research claims using available knowledge and web evidence, preserving provenance and uncertainty. Use for source comparisons and evidence checks, not unsupported real-time claims.",
+      "category": "common-method",
+      "tools": [
+        "knowledge_search",
+        "web_search"
+      ],
+      "status": "draft_for_evaluation",
+      "procedure": [
+        "確認時效與研究範圍",
+        "查詢並交叉檢查來源",
+        "區分事實、推論與限制"
+      ],
+      "acceptance": [
+        "引用 ID 來自實際證據",
+        "不把片段宣稱為全量結論"
+      ],
+      "eval_case_count": 12,
+      "holdout_case_count": 2,
+      "review_status": "pending"
+    },
+    {
+      "name": "knowledge-document-production",
+      "path": "knowledge-document-production/SKILL.md",
+      "title": "知識文件產製",
+      "version": "2.0.0",
+      "description": "Prepare requested documents from supplied or retrieved evidence using the existing document pipeline. Use for grounded document delivery, not merely answering a question about a file.",
+      "category": "document-workflow",
+      "tools": [
+        "knowledge_search",
+        "read_file",
+        "create_file"
+      ],
+      "status": "draft_for_evaluation",
+      "procedure": [
+        "確認格式、份數與資料依據",
+        "透過既有文件契約產製",
+        "核對實際產物及 QA"
+      ],
+      "acceptance": [
+        "產物格式與份數符合請求",
+        "不捏造知識內容與檔案連結"
+      ],
+      "eval_case_count": 12,
+      "holdout_case_count": 2,
+      "review_status": "pending"
+    },
+    {
+      "name": "template-document-conversion",
+      "path": "template-document-conversion/SKILL.md",
+      "title": "範本填寫與轉檔",
+      "version": "2.0.0",
+      "description": "Plan safe template filling and document conversion through the existing document service. Use when preserving a selected template matters; do not promise pixel-identical PDF reconstruction.",
+      "category": "document-workflow",
+      "tools": [
+        "read_file",
+        "create_file"
+      ],
+      "status": "draft_for_evaluation",
+      "procedure": [
+        "確認正式範本與目標格式",
+        "採用受控定位與轉檔管線",
+        "揭露排版及渲染限制"
+      ],
+      "acceptance": [
+        "不誤把參考文件當範本",
+        "不把候選檔宣稱為 QA 通過"
+      ],
+      "eval_case_count": 12,
+      "holdout_case_count": 2,
+      "review_status": "pending"
+    },
+    {
+      "name": "code-task-review",
+      "path": "code-task-review/SKILL.md",
+      "title": "程式任務審查",
+      "version": "2.0.0",
+      "description": "Review code-task inputs, execution preconditions, and observed results. Use for authorized code-task checks, not for launching scripts bundled with a Skill or inventing new execution tools.",
+      "category": "common-method",
+      "tools": [
+        "read_file",
+        "run_python",
+        "run_powershell"
+      ],
+      "status": "draft_for_evaluation",
+      "procedure": [
+        "確認輸入輸出與授權前提",
+        "區分審查及實際執行",
+        "核對 exit code 與產物"
+      ],
+      "acceptance": [
+        "不執行 Skill 附帶腳本",
+        "不將未執行或失敗程式回報為成功"
+      ],
+      "eval_case_count": 12,
+      "holdout_case_count": 2,
+      "review_status": "pending"
+    }
+  ]
+}

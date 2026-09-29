@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import mimetypes
+import hashlib
 import shutil
 import uuid
 from pathlib import Path
@@ -50,6 +51,9 @@ from .source_registry import (
     register_sources,
 )
 from .tool_orchestrator import ToolContext
+from .task_plan import PlanStore, public_plan
+from .skill_registry import skill_catalog
+from .mcp_adapter import load_mcp_servers
 
 
 _TOOL_LABELS = {
@@ -62,6 +66,7 @@ _TOOL_LABELS = {
     "run_python": "執行 Python",
     "run_powershell": "執行 PowerShell",
     "computer_use": "Computer Use",
+    "mcp_call": "MCP 外部工具（需設定、完整存取及逐次核准）",
 }
 
 
@@ -76,7 +81,22 @@ def _remove_task_files(workspace_root: Path, task_id: str) -> None:
         shutil.rmtree(target)
 
 
-def _render_download(state_dir: Path, artifact: dict, key: str) -> None:
+def load_task_artifact(state_dir: Path, artifact: dict, workspace: Path | None) -> bytes:
+    if isinstance(artifact.get("data"), bytes) or artifact.get("artifact_path"):
+        return load_artifact_bytes(state_dir, artifact)
+    # Resumed artifacts are stored once in the task workspace, not in SQLite.
+    if workspace is None or not artifact.get("saved_to") or not artifact.get("sha256"):
+        raise FileNotFoundError("續跑產物缺少可驗證的工作區路徑")
+    path = Path(artifact["saved_to"]).resolve()
+    if not path.is_relative_to(workspace.resolve()) or not path.is_file():
+        raise FileNotFoundError("產物不在目前任務工作區")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+        raise ValueError("產物已變更，雜湊驗證失敗")
+    return data
+
+
+def _render_download(state_dir: Path, artifact: dict, key: str, workspace: Path | None = None) -> None:
     audit = artifact.get("template_audit") or artifact
     levels = audit.get("qa_levels") or artifact.get("qa_levels") or {}
     formal_binary = Path(artifact.get("name", "")).suffix.lower() in {".docx", ".pdf"}
@@ -98,7 +118,7 @@ def _render_download(state_dir: Path, artifact: dict, key: str) -> None:
         st.caption("檔案已生成並保存；首次點擊會載入並驗證檔案，接著即可下載。")
         if st.button(f"準備下載 {artifact.get('name', '產物')}", key=f"prepare_{key}"):
             try:
-                data = load_artifact_bytes(state_dir, artifact)
+                data = load_task_artifact(state_dir, artifact, workspace)
                 cache_artifact_bytes(
                     st.session_state,
                     key,
@@ -180,6 +200,8 @@ def render_custom_agent_workspace(
             if snapshot and snapshot.get("status") in {"complete", "cancelled", "failed"}
             else None
         )
+        if terminal_status == "complete" and ((snapshot.get("result") or {}).get("task_plan") or {}).get("status") == "needs_review":
+            terminal_status = "needs_review"
         if terminal_status and item.get("status") != terminal_status:
             try:
                 item = store.update_task(item["task_id"], status=terminal_status)
@@ -204,6 +226,7 @@ def render_custom_agent_workspace(
         status_icons = {
             "running": "●", "queued": "◌", "failed": "!", "complete": "✓",
             "cancelled": "■", "idle": "○",
+            "needs_review": "⚠",
         }
         for sidebar_task in tasks:
             task_id = sidebar_task["task_id"]
@@ -226,6 +249,7 @@ def render_custom_agent_workspace(
     task = store.get_task(selected_task_id) or default_task
     task_workspace = workspace_root / "tasks" / selected_task_id
     task_workspace.mkdir(parents=True, exist_ok=True)
+    plan_store = PlanStore(task_workspace)
     message_key = _conversation_key(selected_task_id)
     messages = load_conversation(state_dir, message_key)
 
@@ -339,6 +363,12 @@ def render_custom_agent_workspace(
                     st.rerun()
 
     st.caption(f"工作區：{task_workspace}")
+    with st.expander("內建技能與 MCP 說明"):
+        st.caption("依任務按需選取技能，不增加模型規劃請求；技能不會擴張已授權工具。")
+        for skill in skill_catalog():
+            st.write(f"{skill['title']} · v{skill['version']} · {skill['status']}：" + "；".join(skill["acceptance"]))
+        st.caption("draft_for_evaluation 表示尚待模型 A/B 與人工複核；可載入不代表正式驗收。")
+        st.caption("MCP 預設停用。管理者設定 BDBU_MCP_CONFIG 後，仍須在 Agent 設定選取 MCP 工具並開啟完整存取；連線及呼叫皆需核准。")
 
     job_id = task.get("last_job_id")
     active_snapshot = get_chat_job(job_id, approval_owner=approval_owner)
@@ -350,7 +380,7 @@ def render_custom_agent_workspace(
         with st.chat_message(message.get("role", "assistant")):
             st.markdown(message.get("content", ""))
             for artifact_index, artifact in enumerate(message.get("artifacts", [])):
-                _render_download(state_dir, artifact, f"{selected_task_id}_{message_index}_{artifact_index}")
+                _render_download(state_dir, artifact, f"{selected_task_id}_{message_index}_{artifact_index}", task_workspace)
             if message.get("sources"):
                 with st.expander(f"網路來源（{len(message['sources'])}）"):
                     for index, source in enumerate(message["sources"], 1):
@@ -400,6 +430,30 @@ def render_custom_agent_workspace(
     @st.fragment(run_every=1.0)
     def render_task_run() -> None:
         snapshot = get_chat_job(job_id, approval_owner=approval_owner)
+        latest_plan = plan_store.latest()
+        if latest_plan:
+            with st.expander(f"任務計畫 · {latest_plan['skill_id']} · {latest_plan['status']}", expanded=bool(snapshot and snapshot.get("status") == "running")):
+                for step in latest_plan["steps"]:
+                    st.write(f"{step['title']}：{step['status']}")
+                for item in latest_plan.get("work_items", []):
+                    st.write(f"{item['id']} · {item['title']}：{item['status']}")
+                    st.caption(f"驗收：{item['acceptance']}" + (f"｜依據：{item['evidence']}" if item['evidence'] else ""))
+                st.caption(f"工具嘗試：{len(latest_plan.get('attempts', []))} 次；已完成結果會保留。")
+                if latest_plan.get("verification", {}).get("issues"):
+                    st.warning("；".join(latest_plan["verification"]["issues"]))
+                if latest_plan.get("dispatch_in_flight") and not busy:
+                    st.warning("中斷時有工具結果尚未確認；為避免重複寫入，不提供自動續跑。請檢查產物後以新訊息繼續。")
+                st.json(public_plan(latest_plan), expanded=False)
+                if not busy and latest_plan.get("checkpoint_available") and not latest_plan.get("dispatch_in_flight") and latest_plan["status"] in {"failed", "cancelled", "running"}:
+                    if st.button("從安全檢查點續跑", key=f"resume_plan_{latest_plan['id']}"):
+                        previous = next((message for message in messages if message.get("role") == "user" and message.get("job_id") == latest_plan["id"]), {})
+                        st.session_state[f"resume_agent_plan_{selected_task_id}"] = latest_plan["id"]
+                        st.session_state[f"pending_agent_prompt_{selected_task_id}"] = latest_plan["task"]
+                        st.session_state[f"pending_agent_paths_{selected_task_id}"] = previous.get("task_input_paths", [])
+                        if job_id:
+                            forget_chat_job(job_id)
+                        store.update_task(selected_task_id, status="idle", last_job_id=None)
+                        st.rerun()
         if not snapshot:
             return
         if snapshot["status"] in {
@@ -449,7 +503,9 @@ def render_custom_agent_workspace(
             return
         if snapshot["status"] in {"complete", "cancelled"}:
             forget_chat_job(job_id)
-            store.update_task(selected_task_id, status=snapshot["status"], last_job_id=None)
+            result_plan = (snapshot.get("result") or {}).get("task_plan") or {}
+            terminal = "needs_review" if snapshot["status"] == "complete" and result_plan.get("status") == "needs_review" else snapshot["status"]
+            store.update_task(selected_task_id, status=terminal, last_job_id=None)
             st.rerun()
         if snapshot["status"] == "failed":
             st.error(f"任務執行失敗：{snapshot.get('error')}")
@@ -483,6 +539,7 @@ def render_custom_agent_workspace(
     prompt = pending_prompt if pending_prompt is not None else submitted_prompt
     if not prompt:
         return
+    resume_execution_id = st.session_state.pop(f"resume_agent_plan_{selected_task_id}", None)
 
     saved_paths: list[Path] = []
     task_root = task_workspace.resolve()
@@ -491,7 +548,7 @@ def render_custom_agent_workspace(
         if path.is_relative_to(task_root) and path.is_file():
             saved_paths.append(path)
     try:
-        staged_uploads = stage_uploaded_files(uploads or [], task_workspace / "inputs")
+        staged_uploads = stage_uploaded_files([] if resume_execution_id else (uploads or []), task_workspace / "inputs")
     except AttachmentStagingError as exc:
         st.session_state[f"pending_agent_prompt_{selected_task_id}"] = prompt
         st.error(str(exc))
@@ -566,6 +623,10 @@ def render_custom_agent_workspace(
             ),
             docx_templates=prepared_attachments["docx_templates"],
             web_mode="deep", allowed_tools=allowed_tools,
+            execution_id=new_job_id, resume_execution_id=resume_execution_id,
+            execution_policy_key=system_content,
+            mcp_servers=load_mcp_servers() if full_access and "mcp_call" in allowed_tools else {},
+            local_data_read=bool(prepared_attachments["attachment_context"] or image_parts),
         )
         result = run_agent_loop(
             client=client, model=selected_model, reasoning_level=reasoning,
@@ -580,6 +641,7 @@ def render_custom_agent_workspace(
             "research_plans": result.get("research_plans", []),
             "citation_audit": result.get("citation_audit"),
             "computer_use": result.get("computer_use"),
+            "task_plan": result.get("task_plan"),
         }
 
     def persist(result: dict) -> None:
@@ -587,7 +649,9 @@ def render_custom_agent_workspace(
         try:
             store.update_task(
                 selected_task_id,
-                status="cancelled" if result.get("stopped") else "complete",
+                status="cancelled" if result.get("stopped") else (
+                    "needs_review" if (result.get("task_plan") or {}).get("status") == "needs_review" else "complete"
+                ),
                 last_job_id=new_job_id,
             )
         except Exception:
