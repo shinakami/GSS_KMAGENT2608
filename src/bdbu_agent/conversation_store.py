@@ -566,7 +566,19 @@ def _compact_model_memory(value: Any, *, query: str, limit: int) -> Any:
     )[:limit]
 
 
-def as_model_messages(
+def as_model_messages(messages: list[dict], *, current_prompt: str = "",
+                      max_total_chars: int | None = None, max_message_chars: int = 32_000) -> list[dict]:
+    # Shared text-memory core; preserve the legacy multimodal path until its
+    # attachment-reference migration can be tested separately.
+    prepared = [{**m, "content": m.get("model_content", m.get("content", ""))} for m in messages]
+    if max_total_chars is None and max_message_chars == 32_000 and all(isinstance(m.get("content"), str) for m in prepared):
+        from .shared_memory import conversation_context
+        return conversation_context(prepared, query=current_prompt, max_chars=max_total_chars or 64000)
+    return _legacy_as_model_messages(messages, current_prompt=current_prompt,
+                                    max_total_chars=max_total_chars, max_message_chars=max_message_chars)
+
+
+def _legacy_as_model_messages(
     messages: list[dict],
     *,
     current_prompt: str = "",
