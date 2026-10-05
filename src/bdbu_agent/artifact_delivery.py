@@ -2,6 +2,59 @@
 
 from pathlib import Path
 import re
+import json
+import unicodedata
+
+
+def parse_delivery_requirements(value: str) -> list[dict]:
+    """User-authored contract, never populated from a model's completion claim."""
+    from .artifact_builder import EXTENSION_TO_FORMAT
+    if not value.strip():
+        return []
+    rows = json.loads(value)
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 30:
+        raise ValueError("交付條件須為 1–30 筆 JSON 陣列")
+    names = set()
+    normalized = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) - {"name", "format", "required_text"}:
+            raise ValueError("交付條件只接受 name、format、required_text")
+        name, fmt, terms = row.get('name'), row.get('format'), row.get('required_text', [])
+        if not isinstance(name, str) or not name or len(name) > 180 or any(c in name for c in '/\\:'):
+            raise ValueError("交付檔名必須是不含路徑的名稱")
+        if not isinstance(fmt, str) or fmt not in EXTENSION_TO_FORMAT or Path(name).suffix.lower() != '.' + fmt:
+            raise ValueError("format 必須為支援的副檔名，且與 name 一致")
+        if name.casefold() in names:
+            raise ValueError("交付檔名不可重複")
+        if not isinstance(terms, list) or len(terms) > 30 or any(not isinstance(t, str) or not t.strip() or len(t) > 500 for t in terms):
+            raise ValueError("required_text 須為最多 30 個非空文字條件")
+        names.add(name.casefold())
+        normalized.append({'name': name, 'format': EXTENSION_TO_FORMAT[fmt], 'required_text': terms})
+    return normalized
+
+
+def _required_content(artifact: dict, terms: list[str], workspace: Path | None) -> dict:
+    from .document_loader import extract_text_from_bytes
+    import hashlib
+    try:
+        data = artifact.get('data')
+        if not isinstance(data, bytes):
+            if workspace is None or not artifact.get('saved_to'):
+                raise ValueError('artifact bytes unavailable')
+            path = Path(artifact['saved_to']).resolve()
+            if not path.is_relative_to(workspace.resolve()) or path.stat().st_size > 100 * 1024 * 1024:
+                raise ValueError('artifact path or size rejected')
+            data = path.read_bytes()
+        if artifact.get('sha256') and hashlib.sha256(data).hexdigest() != artifact['sha256']:
+            raise ValueError('artifact hash mismatch')
+        text = extract_text_from_bytes(artifact['name'], data)
+        normalize = lambda s: ''.join(unicodedata.normalize('NFKC', s).casefold().split())
+        body = normalize(text)
+        missing = [term for term in terms if normalize(term) not in body]
+        return {'status': 'failed' if missing else 'pass', 'missing': missing,
+                'scope': '文字條件核對，不代表語意正確性或排版驗收'}
+    except Exception as exc:
+        return {'status': 'unverified', 'error_type': type(exc).__name__, 'missing': list(terms)}
 
 
 def requested_deliverables(prompt: str) -> list[dict]:
@@ -45,7 +98,7 @@ def delivery_item(artifact: dict | None, *, requested_name: str = "", requested_
     }
 
 
-def delivery_manifest(expected: list[dict], artifacts: list[dict]) -> dict:
+def delivery_manifest(expected: list[dict], artifacts: list[dict], *, workspace: Path | None = None) -> dict:
     remaining = list({str(a.get("saved_to") or a.get("name") or id(a)): a for a in artifacts}.values())
     items = []
     for requirement in expected:
@@ -57,7 +110,15 @@ def delivery_manifest(expected: list[dict], artifacts: list[dict]) -> dict:
                 match = next((a for a in remaining if a.get("requested_format") == requirement.get("format")), None)
         if match is not None:
             remaining.remove(match)
-        items.append(delivery_item(match, requested_name=name, requested_format=str(requirement.get("format") or "")))
+        item = delivery_item(match, requested_name=name, requested_format=str(requirement.get("format") or ""))
+        if requirement.get('required_text'):
+            check = _required_content(match or {}, requirement['required_text'], workspace)
+            item['content_verification'] = check
+            if check['status'] != 'pass' and match:
+                item['status'] = 'candidate'
+                item['candidate_only'] = True
+                item['blocking_findings'].append('required_content_unverified')
+        items.append(item)
     count = sum(x["status"] == "delivered" for x in items)
     return {"status": "pass" if items and count == len(items) else "partial",
             "expected_count": len(items), "delivered_count": count, "items": items,

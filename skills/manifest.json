@@ -4,7 +4,11 @@
   "runtime_contract": "references/runtime-contract.md",
   "maintainer": "BDBU 專案維護者（待指定責任人）",
   "reviewers": [],
-  "evaluation_status": "not_run",
+  "evaluation_status": "partial_ab_completed_human_review_pending",
+  "evaluation_evidence": [
+    "docs/SKILL_AB_REPORT_20260929.md",
+    "docs/SKILL_AB_RETEST_20260929_164519.md"
+  ],
   "skills": [
     {
       "name": "task-planning",

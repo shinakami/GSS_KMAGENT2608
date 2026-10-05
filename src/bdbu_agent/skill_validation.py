@@ -77,7 +77,9 @@ def validate_pack(*, root=SKILLS_ROOT, names: list[str] | None = None) -> dict:
         reports.append({"name": name, "status": skill.status, "skill_sha256": skill.skill_sha256,
                         "contract_sha256": skill.contract_sha256, "counts": counts})
     return {"pack_version": manifest["pack_version"], "validation": "format_and_contract_only",
-            "model_ab": "not_run", "human_review": "pending", "skills": reports}
+            "model_ab": "not_run", "human_review": "pending", "skills": reports,
+            "recorded_evaluation_status": manifest.get("evaluation_status", "unknown"),
+            "recorded_evaluation_evidence": manifest.get("evaluation_evidence", [])}
 
 
 def main():

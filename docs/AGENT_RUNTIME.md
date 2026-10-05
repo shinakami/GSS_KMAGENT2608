@@ -28,7 +28,7 @@
 
 Skill 套件由 `skills/manifest.json` 登錄，`skill_loader.py` 僅載入已登錄名稱，每次最多 3 個不重複 Skill，並追加一次共用契約；`skill_registry.py` 保留 BDBU 自動選取一個 Skill 的路由。不載入 README、rubric、案例答案或任意 Markdown 連結。不是任意下載 SKILL.md 就能執行的插件系統。
 
-模型指令採英文並要求預設繁中回答；人類說明採繁中。五個套件目前均為 `draft_for_evaluation`，尚未完成線上 A/B 與人工複核，能載入不代表已發布。詳見 [Skill 規劃與維護](../skills/README.zh-TW.md)。新版指令與共用契約雜湊會記入任務計畫，舊檢查點若不相容須另開執行，不能靜默使用新版指令續跑。
+模型指令採英文並要求預設繁中回答；人類說明採繁中。五個套件目前均為 `draft_for_evaluation`，部分線上 A/B 已完成，仍待人工複核；評測證據登錄在 manifest，能載入不代表已發布。離線驗證的 `model_ab: not_run` 僅指當次命令未呼叫模型，歷史評測另列於 `recorded_evaluation_status`。詳見 [Skill 規劃與維護](../skills/README.zh-TW.md)。新版指令與共用契約雜湊會記入任務計畫，舊檢查點若不相容須另開執行，不能靜默使用新版指令續跑。
 
 技能是流程規範，不授予權限或執行 Skill 腳本；既有程式工具仍由後端及使用者授權控制。Tool 的參數契約同時用於原生呼叫、文字備援與本地驗證；原生模式不再重複塞入文字呼叫協定。工具結果使用 `version/tool/ok/data/error` 封裝，失敗只回饋當前步驟修正，不自動重跑整份工作。
 
@@ -64,4 +64,24 @@ Skill 套件由 `skills/manifest.json` 登錄，`skill_loader.py` 僅載入已�
 .\.venv\Scripts\python.exe -m pytest tests/test_agent_runtime.py tests/test_agent_loop.py tests/test_tool_orchestrator.py -q
 ```
 
-`test_agent_runtime.py` 包含可選的本地 MCP 真實 stdio 握手／發現／呼叫測試；不連接公司外部系統或模型。三個地端模型對技能與計畫提示的實際遵循率，仍需獨立線上評測。
+`test_agent_runtime.py` 包含可選的本地 MCP 真實 stdio 握手／發現／呼叫測試；不連接公司外部系統或模型。`test_runtime_acceptance.py` 補上參數拒絕、工具失敗、逾時、取消及實際檔案內容驗收。需安裝 MCP 依賴才會執行真實 stdio 測試。
+
+### 使用者交付契約
+
+自訂 Agent 設定的「交付驗收條件」可填 JSON，例如：
+
+```json
+[{"name":"report.txt","format":"txt","required_text":["每日缺貨告警"]}]
+```
+
+系統會核對實際檔名、格式與可抽取文字，缺漏或無法驗證時標記待核對，不以模型宣稱完成作為證據。文字條件是正規化後的包含比對，並非語意正確性或排版保證；契約不得超過 30 個檔案，每檔最多 30 條必要文字。此欄位為目前任務的介面設定，重新整理後應再次確認。
+
+線上驗收預設不執行；明確設定後才使用 `.env` 的服務與 `gpt-oss-20b`，測試資料為合成文字：
+
+```powershell
+$env:BDBU_RUN_LIVE_AGENT='1'
+.\.venv\Scripts\python.exe -m pytest tests/test_runtime_acceptance.py -m live_model -q
+Remove-Item Env:BDBU_RUN_LIVE_AGENT
+```
+
+此案例驗證讀檔、建檔及交付契約，不代表三模型所有文件格式或排版均已驗收。

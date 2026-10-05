@@ -134,8 +134,16 @@ def call_mcp(config: dict, request: dict, *, cancelled) -> str:
             raise ChatJobCancelled()
         # Entire connection lifecycle (including handshake and discovery) is bounded.
         async def operation():
-            async with asyncio.timeout(config.get("timeout", 60)):
-                return await _exchange(config, request)
+            deadline = asyncio.timeout(config.get("timeout", 60))
+            try:
+                async with deadline:
+                    return await _exchange(config, request)
+            except Exception:
+                # SDK TaskGroup cleanup can replace cancellation with an
+                # ExceptionGroup; retain the actual lifecycle timeout cause.
+                if deadline.expired():
+                    raise TimeoutError("MCP 連線或工具執行逾時") from None
+                raise
         task = asyncio.create_task(operation())
         try:
             while not task.done():

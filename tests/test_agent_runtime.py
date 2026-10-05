@@ -150,6 +150,17 @@ def test_plan_marks_missing_delivery_for_review(tmp_path, monkeypatch):
     assert result["task_plan"]["verification"]["issues"]
 
 
+def test_plan_rejects_claimed_completion_when_required_content_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_loop, "_stream_text", lambda **_kw: "已完成所有要求")
+    ctx = context(tmp_path, task="請輸出報告",
+                  expected_deliverables=[{"name": "report.txt", "format": "txt", "required_text": ["每日缺貨告警"]}])
+    ctx.artifacts.append({"name": "report.txt", "data": b"empty report"})
+    result = run(ctx)
+    assert result["task_plan"]["status"] == "needs_review"
+    assert result["delivery_contract"]["delivered_count"] == 0
+    assert result["delivery_contract"]["items"][0]["content_verification"]["missing"] == ["每日缺貨告警"]
+
+
 def test_workspace_lease_is_exclusive(tmp_path):
     with execution_lease(tmp_path):
         with pytest.raises(RuntimeError):

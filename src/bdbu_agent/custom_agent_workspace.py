@@ -290,6 +290,10 @@ def render_custom_agent_workspace(
                     "文件產製策略", ["完整內容優先", "版面優先", "摘要優先", "嚴格版面"],
                     key=f"agent_document_strategy_{selected_task_id}",
                 )
+                delivery_spec = st.text_area(
+                    "交付驗收條件（選填 JSON）", key=f"agent_delivery_spec_{selected_task_id}",
+                    help='例如 [{"name":"report.pdf","format":"pdf","required_text":["每日缺貨告警"]}]；從實際文件核對文字，不以模型自述判定。',
+                )
                 st.divider()
                 st.caption("刪除後會移除這個任務的對話、附件與工作區檔案。")
                 confirm_task_delete = st.checkbox(
@@ -390,6 +394,14 @@ def render_custom_agent_workspace(
                     st.dataframe([{key: item.get(key, "") for key in (
                         "requested_name", "requested_format", "actual_name", "actual_format", "status"
                     )} for item in delivery.get("items", [])], use_container_width=True)
+                    for item in delivery.get("items", []):
+                        check = item.get("content_verification") or {}
+                        if check and check.get("status") != "pass":
+                            st.warning(
+                                f"{item.get('requested_name', '')} 必要內容未通過驗收："
+                                + "、".join(check.get("missing", []))
+                                + "。此產物須核對，不屬於正式交付。"
+                            )
             for artifact_index, artifact in enumerate(message.get("artifacts", [])):
                 _render_download(state_dir, artifact, f"{selected_task_id}_{message_index}_{artifact_index}", task_workspace)
             if message.get("sources"):
@@ -550,6 +562,12 @@ def render_custom_agent_workspace(
     prompt = pending_prompt if pending_prompt is not None else submitted_prompt
     if not prompt:
         return
+    from .artifact_delivery import parse_delivery_requirements
+    try:
+        expected_deliverables = parse_delivery_requirements(delivery_spec)
+    except ValueError as exc:
+        st.error(f"交付驗收條件無效：{exc}。請修正後重新送出訊息。")
+        return
     resume_execution_id = st.session_state.pop(f"resume_agent_plan_{selected_task_id}", None)
 
     saved_paths: list[Path] = []
@@ -634,6 +652,7 @@ def render_custom_agent_workspace(
             ),
             docx_templates=prepared_attachments["docx_templates"],
             document_strategy=document_strategy,
+            expected_deliverables=expected_deliverables,
             web_mode="deep", allowed_tools=allowed_tools,
             execution_id=new_job_id, resume_execution_id=resume_execution_id,
             execution_policy_key=system_content,

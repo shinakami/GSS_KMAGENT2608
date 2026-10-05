@@ -1,6 +1,18 @@
 from pathlib import Path
+import sys
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def restore_python_entrypoint_after_ui_test():
+    """AppTest replaces __main__; Windows spawn must not replay the tested app."""
+    original = sys.modules.get("__main__")
+    try:
+        yield
+    finally:
+        if original is not None:
+            sys.modules["__main__"] = original
 
 
 @pytest.fixture(autouse=True)
