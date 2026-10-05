@@ -12,6 +12,7 @@ from typing import Callable
 from openai import OpenAI
 
 from .chat_jobs import ChatJobCancelled, emit_progress
+from .artifact_delivery import delivery_manifest, requested_deliverables
 from .llm_client import create_completion
 from .model_adapter import capabilities_for_model, create_native_agent_turn, native_tools_unsupported
 from .response_integrity import audit_response_completeness, join_response_continuation
@@ -130,6 +131,8 @@ def _run_persisted_agent_loop(**kwargs) -> dict:
     """Persist the workflow lifecycle; never automatically replay ambiguous calls."""
     context = kwargs["context"]
     model = kwargs["model"]
+    if not context.expected_deliverables:
+        context.expected_deliverables = requested_deliverables(context.task)
     skill = select_skill(context.task, templates=bool(context.docx_templates))
     context.skill_snapshot = skill
     store = PlanStore(context.workspace)
@@ -143,6 +146,7 @@ def _run_persisted_agent_loop(**kwargs) -> dict:
         for field in ("artifacts", "sources", "trace", "research_plans", "local_data_read"):
             setattr(context, field, saved[field])
         context.computer_result = saved.get("computer_result")
+        context.knowledge_chunks = saved.get("knowledge_chunks", [])
         kwargs["max_rounds"] = plan.get("round_limit", kwargs["max_rounds"])
         kwargs["messages"] = saved["messages"]
     else:
@@ -162,6 +166,16 @@ def _run_persisted_agent_loop(**kwargs) -> dict:
         plan["steps"][2]["status"] = "running"
         store.save(plan)
         issues = []
+        expected = context.expected_deliverables or [
+            {"name": a.get("requested_name", a.get("name", "")), "format": a.get("requested_format", "")}
+            for a in context.artifacts
+        ]
+        if expected:
+            contract = delivery_manifest(expected, context.artifacts)
+            result["delivery_contract"] = contract
+            if contract["status"] != "pass":
+                issues.append(f"正式交付未完成：{contract['delivered_count']}/{contract['expected_count']}")
+                result["content"] += "\n\n交付核對：正式完成 " + str(contract['delivered_count']) + "/" + str(contract['expected_count']) + " 份；候選或失敗檔案不算正式交付。"
         for artifact in context.artifacts:
             path = artifact.get("saved_to")
             if not path or not Path(path).is_file():

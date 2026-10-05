@@ -62,6 +62,8 @@ def execution_fingerprint(context, model: str) -> str:
         "skill_sha256": skill.skill_sha256, "runtime_contract_sha256": skill.contract_sha256,
         "mcp": context.mcp_servers,
         "policy": context.execution_policy_key,
+        "document_strategy": context.document_strategy,
+        "expected_deliverables": context.expected_deliverables,
         "base_url": str(getattr(context.client, "base_url", "")),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -240,6 +242,7 @@ def checkpoint(context, messages: list[dict], *, native: bool, next_round: int) 
         "trace": context.trace, "research_plans": context.research_plans,
         "local_data_read": context.local_data_read,
         "computer_result": context.computer_result,
+        "knowledge_chunks": context.knowledge_chunks,
     })
     plan["dispatch_in_flight"] = False
     PlanStore(context.workspace).save(plan)

@@ -1,6 +1,67 @@
 """Keep formal approval separate from explicit draft access."""
 
 from pathlib import Path
+import re
+
+
+def requested_deliverables(prompt: str) -> list[dict]:
+    """Conservative explicit output count/format extraction; never infer input filenames."""
+    from .artifact_builder import infer_formats, wants_artifact
+    if not wants_artifact(prompt):
+        return []
+    formats = infer_formats(prompt)
+    count = len(formats)
+    match = re.search(r"(?:輸出|產生|產出|生成|交付|製作)\s*([1-9]\d?|[一二兩三四五六七八九十])\s*[份個張]", prompt)
+    if match and len(formats) == 1:
+        value = match.group(1)
+        count = int(value) if value.isdigit() else {"一": 1, "二": 2, "兩": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}[value]
+    return [{"name": "", "format": formats[min(i, len(formats) - 1)]} for i in range(count)] if formats else []
+
+
+def delivery_item(artifact: dict | None, *, requested_name: str = "", requested_format: str = "") -> dict:
+    """One truthful delivery record shared by tools, UI pipelines and verification."""
+    from .artifact_builder import FORMAT_INFO, EXTENSION_TO_FORMAT
+    artifact = artifact or {}
+    audit = artifact.get("template_audit") or artifact
+    levels = audit.get("qa_levels") or artifact.get("qa_levels") or {}
+    gate = audit.get("quality_gate") or artifact.get("quality_gate") or {}
+    actual_name = str(artifact.get("name") or "")
+    actual_ext = Path(actual_name).suffix.lstrip(".").lower()
+    expected_ext = FORMAT_INFO.get(requested_format, (requested_format.lstrip("."), ""))[0]
+    if not expected_ext:
+        expected_ext = Path(requested_name).suffix.lstrip(".").lower()
+    candidate = bool(audit.get("candidate_only") or artifact.get("candidate_only")
+                     or levels.get("status") == "blocked"
+                     or levels.get("candidate_downloadable") is False
+                     or gate.get("status") == "failed"
+                     or (expected_ext and expected_ext.lower() != actual_ext))
+    return {
+        "requested_name": requested_name, "requested_format": requested_format,
+        "actual_name": actual_name, "actual_format": EXTENSION_TO_FORMAT.get(actual_ext, actual_ext),
+        "status": "failed" if not artifact else "candidate" if candidate else "delivered",
+        "candidate_only": candidate, "qa_levels": levels, "quality_gate": gate,
+        "blocking_findings": [str(x.get("code") or "unknown") for x in levels.get("blocking", []) if isinstance(x, dict)],
+        "warnings": audit.get("warnings", artifact.get("warnings", [])),
+    }
+
+
+def delivery_manifest(expected: list[dict], artifacts: list[dict]) -> dict:
+    remaining = list({str(a.get("saved_to") or a.get("name") or id(a)): a for a in artifacts}.values())
+    items = []
+    for requirement in expected:
+        name = str(requirement.get("name") or "")
+        match = next((a for a in remaining if name and (a.get("requested_name") == name or a.get("name") == name)), None)
+        if match is None and not name:
+            match = next((a for a in remaining if delivery_item(a, requested_format=requirement.get("format", ""))["status"] == "delivered"), None)
+            if match is None:
+                match = next((a for a in remaining if a.get("requested_format") == requirement.get("format")), None)
+        if match is not None:
+            remaining.remove(match)
+        items.append(delivery_item(match, requested_name=name, requested_format=str(requirement.get("format") or "")))
+    count = sum(x["status"] == "delivered" for x in items)
+    return {"status": "pass" if items and count == len(items) else "partial",
+            "expected_count": len(items), "delivered_count": count, "items": items,
+            "unmatched_artifacts": [a.get("name") for a in remaining]}
 
 
 _KNOWLEDGE_FINDING_PREFIXES = (

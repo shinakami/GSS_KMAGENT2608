@@ -2506,7 +2506,9 @@ def generate_response(
             source_registrar=source_registrar,
             docx_templates=docx_templates,
             web_mode=(task_route or {}).get("web_mode", "deep"),
+            document_strategy=document_strategy,
             knowledge_retrieval_mode=knowledge_retrieval_mode,
+            knowledge_chunks=list(knowledge_chunks or []),
         )
         agent_result = run_agent_loop(
             client=client,
@@ -3198,36 +3200,11 @@ replacement 只能使用下方證據直接支持的內容；無法支持時不�
         }
         for item in delivered_artifacts
     ]
-    delivery_items = []
-    for expected in expected_delivery:
-        requested_name = str(expected.get("name") or "")
-        requested_format = str(expected.get("format") or "")
-        artifact = next(
-            (item for item in delivered_artifacts if item.get("requested_name") == requested_name),
-            None,
-        )
-        audit = (artifact or {}).get("template_audit") or {}
-        expected_ext = FORMAT_INFO.get(requested_format, (Path(requested_name).suffix.lstrip("."), ""))[0]
-        actual_ext = Path(str((artifact or {}).get("name") or "")).suffix.lstrip(".").casefold()
-        formal = bool(
-            artifact
-            and not audit.get("candidate_only")
-            and (audit.get("quality_gate") or {}).get("status") != "failed"
-            and (not expected_ext or actual_ext == str(expected_ext).casefold())
-        )
-        qa_levels = audit.get("qa_levels") or {}
-        blocking_codes = [
-            str(item.get("code") or "unknown")
-            for item in qa_levels.get("blocking", [])
-            if isinstance(item, dict)
-        ]
-        delivery_items.append({
-            "requested_name": requested_name,
-            "requested_format": requested_format,
-            "actual_name": str((artifact or {}).get("name") or ""),
-            "status": "delivered" if formal else ("candidate" if artifact else "failed"),
-            "blocking_findings": blocking_codes,
-        })
+    from .artifact_delivery import delivery_manifest, requested_deliverables
+    explicit_requirements = requested_deliverables(prompt)
+    if len(explicit_requirements) > len(expected_delivery):
+        expected_delivery = [*expected_delivery, *explicit_requirements[len(expected_delivery):]]
+    delivery_items = delivery_manifest(expected_delivery, delivered_artifacts)["items"]
     delivery_complete = bool(delivery_items) and all(
         item["status"] == "delivered" for item in delivery_items
     )

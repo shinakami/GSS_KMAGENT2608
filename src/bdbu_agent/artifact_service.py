@@ -147,6 +147,12 @@ def audit_visual_fidelity(reference_preview: dict, output_preview: dict) -> dict
                 "body_anomalies": body_anomalies,
             })
         page_count_match = len(reference_images) == len(output_images)
+        for index in range(len(page_results), max(len(reference_images), len(output_images))):
+            page_results.append({
+                "page": index + 1, "same_geometry": False,
+                "chrome_change_ratio": 1.0,
+                "body_anomalies": ["page_missing_from_one_side"],
+            })
         geometry_match = all(item["same_geometry"] for item in page_results)
         max_chrome_change = max((item["chrome_change_ratio"] for item in page_results), default=0.0)
         anomaly_pages = [item["page"] for item in page_results if item.get("body_anomalies")]
@@ -733,6 +739,11 @@ class ArtifactService:
     def _capability_warnings(request: ArtifactRequest) -> list[dict]:
         findings: list[dict] = []
         target = FORMAT_INFO.get(request.format_label, (Path(request.name).suffix.lstrip("."), ""))[0]
+        if target in {"pptx", "xlsx"}:
+            findings.append({
+                "code": "office_visual_review_required", "severity": "warning",
+                "message": "此格式已執行結構檢查，但未完成逐頁／列印版面驗收；不保證沿用任意既有範本。",
+            })
         for constraint in request.capability_constraints:
             if constraint.get("capability") != "content_rebuild_only":
                 continue
@@ -1439,7 +1450,7 @@ class ArtifactService:
             suffix = Path(name).suffix.lower()
             if request.capability_constraints:
                 artifact["capability_constraints"] = list(request.capability_constraints)
-                artifact.setdefault("warnings", []).extend(self._capability_warnings(request))
+            artifact.setdefault("warnings", []).extend(self._capability_warnings(request))
             document = (
                 request.document_ir or parse_document_ir(prepared_content)
                 if suffix in structured_suffixes

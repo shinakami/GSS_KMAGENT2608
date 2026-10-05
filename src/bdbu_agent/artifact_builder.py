@@ -449,6 +449,7 @@ def _safe_spreadsheet_cell(value: object) -> str:
 
 
 def _xlsx(text: str) -> bytes:
+    from openpyxl.styles import Alignment
     wb = Workbook()
     ws = wb.active
     ws.title = "產出資料"
@@ -464,6 +465,14 @@ def _xlsx(text: str) -> bytes:
     for column in ws.columns:
         letter = column[0].column_letter
         ws.column_dimensions[letter].width = min(60, max(12, max(len(str(c.value or "")) for c in column) + 2))
+    for sheet in wb.worksheets:
+        for row in sheet:
+            for cell in row:
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+        sheet.freeze_panes = "A2"
+        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.page_setup.fitToWidth = 1
+        sheet.page_setup.fitToHeight = 0
     output = BytesIO()
     wb.save(output)
     return output.getvalue()
@@ -479,7 +488,28 @@ def _pptx(text: str) -> bytes:
             continue
         title = normalize_document_text(lines[0])
         body = [normalize_document_text(line) for line in lines[1:]]
-        chunks = [body[index:index + 10] for index in range(0, len(body), 10)] or [[]]
+        # Budget approximate display rows, not just source newline count.
+        # Keep every character; split oversized paragraphs across slides.
+        chunks, chunk, used = [], [], 0
+        for line in body:
+            pieces, piece, width = [], "", 0
+            for char in line:
+                units = 2 if ord(char) > 255 else 1
+                if width + units > 420:
+                    pieces.append(piece)
+                    piece, width = "", 0
+                piece += char
+                width += units
+            pieces.append(piece)
+            for piece in pieces:
+                rows = max(1, (sum(2 if ord(c) > 255 else 1 for c in piece) + 59) // 60)
+                if chunk and used + rows > 10:
+                    chunks.append(chunk)
+                    chunk, used = [], 0
+                chunk.append(piece)
+                used += rows
+        if chunk or not chunks:
+            chunks.append(chunk)
         expanded.extend((title if index == 0 else f"{title}（續 {index + 1}）", chunk) for index, chunk in enumerate(chunks))
     if len(expanded) > 200:
         raise ValueError(f"PPTX 需要 {len(expanded)} 張投影片，超過 200 張安全上限；請改用 Word 或 PDF")

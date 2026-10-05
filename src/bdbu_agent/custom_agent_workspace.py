@@ -286,6 +286,10 @@ def render_custom_agent_workspace(
                         disabled=not full_access, key=f"agent_computer_{selected_task_id}",
                         help="只代表本任務可提出操作；每次實際桌面操作仍需核准。",
                     )
+                document_strategy = st.selectbox(
+                    "文件產製策略", ["完整內容優先", "版面優先", "摘要優先", "嚴格版面"],
+                    key=f"agent_document_strategy_{selected_task_id}",
+                )
                 st.divider()
                 st.caption("刪除後會移除這個任務的對話、附件與工作區檔案。")
                 confirm_task_delete = st.checkbox(
@@ -379,6 +383,13 @@ def render_custom_agent_workspace(
     for message_index, message in enumerate(messages):
         with st.chat_message(message.get("role", "assistant")):
             st.markdown(message.get("content", ""))
+            delivery = message.get("delivery_contract")
+            if delivery:
+                st.caption(f"正式交付：{delivery['delivered_count']}/{delivery['expected_count']} 份")
+                with st.expander("逐份交付核對"):
+                    st.dataframe([{key: item.get(key, "") for key in (
+                        "requested_name", "requested_format", "actual_name", "actual_format", "status"
+                    )} for item in delivery.get("items", [])], use_container_width=True)
             for artifact_index, artifact in enumerate(message.get("artifacts", [])):
                 _render_download(state_dir, artifact, f"{selected_task_id}_{message_index}_{artifact_index}", task_workspace)
             if message.get("sources"):
@@ -622,6 +633,7 @@ def render_custom_agent_workspace(
                 state_dir.parent / "sources.sqlite3", message_key, items
             ),
             docx_templates=prepared_attachments["docx_templates"],
+            document_strategy=document_strategy,
             web_mode="deep", allowed_tools=allowed_tools,
             execution_id=new_job_id, resume_execution_id=resume_execution_id,
             execution_policy_key=system_content,
@@ -642,6 +654,7 @@ def render_custom_agent_workspace(
             "citation_audit": result.get("citation_audit"),
             "computer_use": result.get("computer_use"),
             "task_plan": result.get("task_plan"),
+            "delivery_contract": result.get("delivery_contract"),
         }
 
     def persist(result: dict) -> None:

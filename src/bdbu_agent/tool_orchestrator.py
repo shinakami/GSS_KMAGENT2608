@@ -15,6 +15,7 @@ from openai import OpenAI
 
 from .artifact_builder import EXTENSION_TO_FORMAT, FORMAT_INFO
 from .artifact_service import ArtifactRequest, ArtifactService
+from .artifact_delivery import delivery_item
 from .chat_jobs import ChatJobCancelled, emit_progress
 from .computer_use import run_computer_task
 from .document_loader import extract_text
@@ -67,6 +68,9 @@ class ToolContext:
     runtime_plan: dict | None = None
     execution_policy_key: str = ""
     skill_snapshot: object | None = None
+    document_strategy: str = "完整內容優先"
+    knowledge_chunks: list[dict] = field(default_factory=list)
+    expected_deliverables: list[dict] = field(default_factory=list)
 
 
 TOOL_SPECS = {
@@ -418,7 +422,9 @@ def _knowledge_search(context: ToolContext, query: str, top_k: int) -> str:
         retrieval_mode=context.knowledge_retrieval_mode,
         cancelled=context.cancelled,
     )
-    return "\n\n".join(f"來源：{item['source']}\n{item['text']}" for item in selected) or "知識庫沒有符合內容"
+    known = {item.get("knowledge_id") for item in context.knowledge_chunks}
+    context.knowledge_chunks.extend(item for item in selected if item.get("knowledge_id") not in known)
+    return "\n\n".join(f"來源：{item['source']} [{item.get('knowledge_id', '')}]\n{item['text']}" for item in selected) or "知識庫沒有符合內容"
 
 
 def _format_label(value: str, name: str) -> str:
@@ -596,11 +602,15 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
         )
         result = json.dumps(execution, ensure_ascii=False)
     elif name == "create_file":
+        from .knowledge_grounding import audit_knowledge_grounding
         requested_name = Path(str(arguments.get("name") or "knowledge_output")).name
         label = _format_label(str(arguments.get("format") or ""), requested_name)
         service = ArtifactService(
             workspace=context.workspace,
             docx_templates=context.docx_templates,
+            document_strategy=context.document_strategy,
+            knowledge_audit=(audit_knowledge_grounding(str(arguments.get("content") or ""), context.knowledge_chunks)
+                             if context.knowledge_enabled and (context.knowledge_chunks or "知識庫" in context.task) else None),
             report=context.report,
             cancelled=context.cancelled,
         )
@@ -610,11 +620,15 @@ def execute_tool(context: ToolContext, name: str, arguments: dict) -> str:
             content=str(arguments.get("content") or ""),
             template=str(arguments.get("template") or ""),
         ))
+        artifact["requested_name"] = requested_name
+        artifact["requested_format"] = label
         context.artifacts.append(artifact)
+        delivery = delivery_item(artifact, requested_name=requested_name, requested_format=label)
         result = json.dumps({
             "saved_to": artifact.get("saved_to"),
             "name": artifact["name"],
-            "format": label,
+            "format": delivery["actual_format"],
+            "delivery": delivery,
             "qa": artifact.get("qa"),
         }, ensure_ascii=False)
     else:

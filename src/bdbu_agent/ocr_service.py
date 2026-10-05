@@ -112,6 +112,7 @@ def _cached_ocr_status(cache_key: tuple[str, ...]) -> dict:
         cache_key[:5]
     )
     tesseract = _resolve_tool("tesseract", configured_tesseract, [
+        str(Path.home() / "AppData/Local/Programs/Tesseract-OCR/tesseract.exe"),
         "C:/Program Files/Tesseract-OCR/tesseract.exe",
         "C:/Program Files (x86)/Tesseract-OCR/tesseract.exe",
         "/opt/homebrew/bin/tesseract",
